@@ -6,6 +6,8 @@
 package sniffing
 
 import (
+	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -27,4 +29,40 @@ func TestSniffUdpAfterClose(t *testing.T) {
 	if _, err := s.SniffQuic(); err != ErrNotApplicable {
 		t.Fatalf("SniffQuic after Close: %v, want ErrNotApplicable", err)
 	}
+}
+
+func TestSnifferConcurrentCloseAndAllocSafety(t *testing.T) {
+	const workers = 16
+	const iters = 100
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range iters {
+				client, server := net.Pipe()
+				cs := NewConnSniffer(server, 50*time.Millisecond)
+
+				var closeWG sync.WaitGroup
+				closeWG.Add(3)
+				go func() {
+					defer closeWG.Done()
+					_ = cs.Close()
+				}()
+				go func() {
+					defer closeWG.Done()
+					_ = cs.Close()
+				}()
+				go func() {
+					defer closeWG.Done()
+					var buf [16]byte
+					_, _ = cs.Read(buf[:])
+				}()
+				closeWG.Wait()
+				_ = client.Close()
+			}
+		}()
+	}
+	wg.Wait()
 }

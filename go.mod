@@ -112,8 +112,10 @@ require (
 )
 
 // Use optimized quic-go with B-tree node pooling + upstream cherry-picks on enhanced-with-fixes baseline.
-// Published fork includes cancellable DATAGRAMs, queue observations and MTU-safe Initial packets.
-replace github.com/olicesx/quic-go => github.com/Fan-chou/quic-go v0.0.0-20261117013931-85c44dfd15e2
+// Published fork includes cancellable DATAGRAMs, queue observations, MTU-safe Initial packets,
+// sliding CRYPTO buffer limits, strict old-key phase checks, flow-control-aware stream scheduling,
+// zero-window DATA_BLOCKED signaling, and peer max_datagram_frame_size enforcement.
+replace github.com/olicesx/quic-go => github.com/Fan-chou/quic-go v0.0.0-20261126134803-83220d7c8854
 
 //replace github.com/cilium/ebpf v0.22.0
 //replace github.com/daeuniverse/dae-config-dist/go/dae_config => /path/to/antlrProjects/dae-config/build/go/dae_config

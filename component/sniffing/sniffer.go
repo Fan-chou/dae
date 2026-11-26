@@ -26,18 +26,10 @@ type readResult struct {
 	err error
 }
 
-// snifferPool recycles *Sniffer structs across connections/packets to avoid
-// per-connection struct and dataReady channel allocation.
-//
-// Pooling safety: a Sniffer is only returned to the pool in Close when no async
-// reader goroutine is lingering (s.readerLingering is false). A lingering reader
-// (only possible on the timeout path where r ignores deadlines) keeps a
-// reference to the pooled bytes.Buffer; to avoid use-after-pool-put on that rare
-// path, such sniffers are deliberately dropped and left for GC instead of being
-// recycled.
-var snifferPool = sync.Pool{
-	New: func() any { return &Sniffer{} },
-}
+// Sniffer instances are not recycled through a sync.Pool: they embed sync.Once
+// and sync.RWMutex and callers (such as ConnSniffer and concurrent Read/Close
+// paths) may retain a *Sniffer across Close. The large payload buffers (s.buf
+// and quicPlaintexts) are still pooled individually.
 
 type Sniffer struct {
 	// Stream
@@ -76,8 +68,7 @@ type Sniffer struct {
 	readerLingering bool
 }
 
-// reset prepares s for reuse from snifferPool. All per-connection state is
-// re-initialized and a fresh pooled buffer is attached.
+// reset initializes per-connection state and attaches a fresh pooled buffer.
 func (s *Sniffer) reset(stream bool, r io.Reader, conn net.Conn, data []byte, timeout time.Duration) {
 	s.stream = stream
 	s.r = r
@@ -124,13 +115,13 @@ func (s *Sniffer) reset(stream bool, r io.Reader, conn net.Conn, data []byte, ti
 
 func NewStreamSniffer(r io.Reader, timeout time.Duration) *Sniffer {
 	conn, _ := r.(net.Conn)
-	s := snifferPool.Get().(*Sniffer)
+	s := &Sniffer{}
 	s.reset(true, r, conn, nil, timeout)
 	return s
 }
 
 func NewPacketSniffer(data []byte, timeout time.Duration) *Sniffer {
-	s := snifferPool.Get().(*Sniffer)
+	s := &Sniffer{}
 	s.reset(false, nil, nil, data, timeout)
 	return s
 }
@@ -427,9 +418,8 @@ func (s *Sniffer) Read(p []byte) (n int, err error) {
 	<-s.dataReady
 
 	s.readMu.Lock()
-	defer s.readMu.Unlock()
-
 	if s.buf == nil {
+		s.readMu.Unlock()
 		// Closed while this reader was waiting on dataReady. The wait
 		// happens outside readMu, so a concurrent Close() can win the
 		// race: it holds the lock, returns the pooled buffer to the pool
@@ -440,17 +430,26 @@ func (s *Sniffer) Read(p []byte) (n int, err error) {
 
 	if s.dataError != nil {
 		n, _ = s.buf.Read(p)
-		return n, s.dataError
+		dataErr := s.dataError
+		s.readMu.Unlock()
+		return n, dataErr
 	}
 
 	if s.buf.Len() > 0 {
 		// Read buf first.
-		return s.buf.Read(p)
+		n, err = s.buf.Read(p)
+		s.readMu.Unlock()
+		return n, err
 	}
 	if !s.stream {
+		s.readMu.Unlock()
 		return 0, io.EOF
 	}
-	return s.r.Read(p)
+	r := s.r
+	s.readMu.Unlock()
+	// Release readMu before blocking on the underlying reader so a concurrent
+	// Close() can reclaim buffered state without waiting on network I/O.
+	return r.Read(p)
 }
 
 // closeDataReady closes s.dataReady exactly once across all producers
@@ -491,13 +490,6 @@ func (s *Sniffer) Close() (err error) {
 		s.quicPlaintexts = nil
 		s.quicReasm.Reset()
 		s.readMu.Unlock()
-		// Recycle the struct only when no async reader goroutine is lingering.
-		// A lingering reader (timeout path with no deadline support) holds a
-		// reference to the pooled bytes.Buffer and could corrupt it after reuse;
-		// such sniffers are dropped and left for GC instead.
-		if !s.readerLingering {
-			snifferPool.Put(s)
-		}
 	})
 	return nil
 }

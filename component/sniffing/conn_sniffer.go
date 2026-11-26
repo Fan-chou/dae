@@ -110,10 +110,11 @@ func (s *ConnSniffer) TakeRelayPrefix() []byte {
 
 func (s *ConnSniffer) Close() (err error) {
 	var errs []string
-	if err = s.Sniffer.Close(); err != nil {
+	// Close the underlying conn first so any blocked Read unblocks immediately.
+	if err = s.Conn.Close(); err != nil {
 		errs = append(errs, err.Error())
 	}
-	if err = s.Conn.Close(); err != nil {
+	if err = s.Sniffer.Close(); err != nil {
 		errs = append(errs, err.Error())
 	}
 	if len(errs) > 0 {
@@ -133,7 +134,7 @@ func (s *ConnSniffer) WriteTo(w io.Writer) (n int64, err error) {
 	// Flush buffered sniff data (e.g. TLS ClientHello already read).
 	if s.Sniffer != nil {
 		s.readMu.Lock()
-		if s.buf.Len() > 0 {
+		if s.buf != nil && s.buf.Len() > 0 {
 			n, err = s.buf.WriteTo(w)
 			s.readMu.Unlock()
 			if err != nil {
