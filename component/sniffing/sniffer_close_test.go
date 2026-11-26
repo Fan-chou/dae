@@ -6,8 +6,10 @@
 package sniffing
 
 import (
+	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -65,4 +67,74 @@ func TestSnifferConcurrentCloseAndAllocSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+type serialCheckReader struct {
+	inFlight atomic.Int32
+	overlap  atomic.Bool
+	entered  chan struct{}
+	release  chan struct{}
+}
+
+func (r *serialCheckReader) Read(p []byte) (int, error) {
+	if r.inFlight.Add(1) > 1 {
+		r.overlap.Store(true)
+	}
+	defer r.inFlight.Add(-1)
+
+	select {
+	case r.entered <- struct{}{}:
+	default:
+	}
+	<-r.release
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = 'x'
+	return 1, nil
+}
+
+func TestSnifferSerializesUnderlyingReaderWithoutBlockingClose(t *testing.T) {
+	reader := &serialCheckReader{
+		entered: make(chan struct{}, 2),
+		release: make(chan struct{}),
+	}
+	s := NewStreamSniffer(reader, time.Second)
+	s.closeDataReady()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			var buf [1]byte
+			_, _ = s.Read(buf[:])
+		}()
+	}
+
+	// Wait until the first Read is blocked inside the underlying io.Reader.
+	<-reader.entered
+
+	// Close must complete promptly while Read is blocked on the underlying reader.
+	closed := make(chan error, 1)
+	go func() {
+		closed <- s.Close()
+	}()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		close(reader.release)
+		t.Fatal("Close deadlocked while Read was blocked on underlying io.Reader")
+	}
+
+	close(reader.release)
+	wg.Wait()
+
+	if reader.overlap.Load() {
+		t.Fatal("concurrent Sniffer.Read overlapped on underlying io.Reader")
+	}
+	var _ io.Reader = reader
 }

@@ -70,5 +70,11 @@ jobs:
         run: |
           git submodule update --init
           sudo --preserve-env=PATH,HOME,GOROOT,GOPATH,GOMODCACHE,GOCACHE,GOTOOLCHAIN,GOEXPERIMENT \
+            CLANG=clang-$VERSION make ebpf \
+            || (echo "Run 'make ebpf' locally to investigate failures"; exit 1)
+          sudo --preserve-env=PATH,HOME,GOROOT,GOPATH,GOMODCACHE,GOCACHE,GOTOOLCHAIN,GOEXPERIMENT \
+            go test -v -count=1 ./control -run TestProductionProgramsLoadStrictAlignment \
+            || (echo "Strict-alignment BPF load verification failed"; exit 1)
+          sudo --preserve-env=PATH,HOME,GOROOT,GOPATH,GOMODCACHE,GOCACHE,GOTOOLCHAIN,GOEXPERIMENT \
             CLANG=clang-$VERSION make ebpf-test \
             || (echo "Run 'make ebpf-test' locally to investigate failures"; exit 1)

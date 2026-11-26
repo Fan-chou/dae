@@ -43,11 +43,12 @@ type Sniffer struct {
 	dataError     error
 
 	// Common
-	sniffed  string
-	buf      *bytes.Buffer
-	readMu   sync.RWMutex
-	ctxOnce  sync.Once
-	closeMu  sync.Once
+	sniffed      string
+	buf          *bytes.Buffer
+	readMu       sync.RWMutex
+	streamReadMu sync.Mutex
+	ctxOnce      sync.Once
+	closeMu      sync.Once
 	ctx      context.Context
 	cancel   func()
 	deadline time.Time
@@ -417,6 +418,9 @@ func (s *Sniffer) CompactPacketState() {
 func (s *Sniffer) Read(p []byte) (n int, err error) {
 	<-s.dataReady
 
+	s.streamReadMu.Lock()
+	defer s.streamReadMu.Unlock()
+
 	s.readMu.Lock()
 	if s.buf == nil {
 		s.readMu.Unlock()
@@ -447,8 +451,9 @@ func (s *Sniffer) Read(p []byte) (n int, err error) {
 	}
 	r := s.r
 	s.readMu.Unlock()
-	// Release readMu before blocking on the underlying reader so a concurrent
-	// Close() can reclaim buffered state without waiting on network I/O.
+	// Keep streamReadMu held across r.Read so concurrent Read callers remain
+	// serialized on an arbitrary io.Reader, while readMu is released so a
+	// concurrent Close() can reclaim buffered state without waiting on I/O.
 	return r.Read(p)
 }
 
