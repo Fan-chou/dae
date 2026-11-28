@@ -129,7 +129,7 @@ func (c *ControlPlane) prefetchProxyResolveDNSForResult(res *proxyDialResult, do
 		copyRes.Mark = c.soMarkFromDae
 	}
 	key := resolveDNSResultKey(&copyRes, domain, preferV6)
-	if _, _, hit, _ := c.resolveDNSPins.lookupPin(key, time.Now()); hit {
+	if c.resolveDNSPins.shouldSkipSpeculativePrefetch(key, time.Now()) {
 		return
 	}
 	d := copyRes.Dialer

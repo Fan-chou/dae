@@ -548,16 +548,6 @@ func (x *udpRebuildExecutor) commit(ctx context.Context, q udpRebuildCandidate, 
 	if i > j {
 		first, second = b, a
 	}
-	if !first.createMu.TryLock() {
-		return "pool_busy"
-	}
-	defer first.createMu.Unlock()
-	if second != first {
-		if !second.createMu.TryLock() {
-			return "pool_busy"
-		}
-		defer second.createMu.Unlock()
-	}
 	if !first.mu.TryLock() {
 		return "pool_busy"
 	}
@@ -567,6 +557,9 @@ func (x *udpRebuildExecutor) commit(ctx context.Context, q udpRebuildCandidate, 
 			return "pool_busy"
 		}
 		defer second.mu.Unlock()
+	}
+	if a.inflight[old.poolKey] != nil || b.inflight[next.poolKey] != nil {
+		return "pool_busy"
 	}
 	if a.pool[old.poolKey] != old {
 		return "owner_changed"

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/daeuniverse/dae/pkg/config_parser"
 )
@@ -36,6 +37,33 @@ const (
 	maxDecompressedExprSize = 256 << 20
 )
 
+var (
+	orderedZlibWriterPool = sync.Pool{
+		New: func() any {
+			zw, _ := zlib.NewWriterLevel(io.Discard, zlib.BestSpeed)
+			return zw
+		},
+	}
+	orderedEncodeBufPool = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+)
+
+// WrapOrderedExpr embeds an in-memory OrderedExpr directly on a route_expr
+// Function without JSON, zlib, or base64 serialization. Use this on in-process
+// rule expansion paths; EncodeOrderedExpr remains for text/config serialization.
+func WrapOrderedExpr(e *OrderedExpr) (*config_parser.Function, error) {
+	if err := e.Walk(func(*config_parser.Function) error { return nil }); err != nil {
+		return nil, err
+	}
+	return &config_parser.Function{
+		Name:         "route_expr",
+		CompiledExpr: e,
+	}, nil
+}
+
 func EncodeOrderedExpr(e *OrderedExpr) (*config_parser.Function, error) {
 	b, err := json.Marshal(e)
 	if err != nil {
@@ -43,57 +71,91 @@ func EncodeOrderedExpr(e *OrderedExpr) (*config_parser.Function, error) {
 	}
 	val := ""
 	if len(b) >= compressMinBytes {
-		var buf bytes.Buffer
-		zw, err := zlib.NewWriterLevel(&buf, zlib.BestSpeed)
-		if err != nil {
-			return nil, err
+		buf := orderedEncodeBufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		zw := orderedZlibWriterPool.Get().(*zlib.Writer)
+		zw.Reset(buf)
+		_, writeErr := zw.Write(b)
+		closeErr := zw.Close()
+		orderedZlibWriterPool.Put(zw)
+		if writeErr != nil {
+			buf.Reset()
+			orderedEncodeBufPool.Put(buf)
+			return nil, writeErr
 		}
-		if _, err := zw.Write(b); err != nil {
-			return nil, err
-		}
-		if err := zw.Close(); err != nil {
-			return nil, err
+		if closeErr != nil {
+			buf.Reset()
+			orderedEncodeBufPool.Put(buf)
+			return nil, closeErr
 		}
 		val = compressedPrefix + base64.RawURLEncoding.EncodeToString(buf.Bytes())
+		// Avoid retaining huge buffers in the pool after a giant rule-set encode.
+		if buf.Cap() <= 1<<20 {
+			buf.Reset()
+			orderedEncodeBufPool.Put(buf)
+		}
 	} else {
 		val = base64.RawURLEncoding.EncodeToString(b)
 	}
 	return &config_parser.Function{Name: "route_expr", Params: []*config_parser.Param{{Val: val}}}, nil
 }
 
-func decodeOrderedPayload(val string) ([]byte, error) {
+func decodeOrderedExprStream(val string, out *OrderedExpr) error {
 	if !strings.HasPrefix(val, compressedPrefix) {
-		return base64.RawURLEncoding.DecodeString(val)
+		raw, err := base64.RawURLEncoding.DecodeString(val)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(raw, out)
 	}
 	packed, err := base64.RawURLEncoding.DecodeString(val[len(compressedPrefix):])
 	if err != nil {
-		return nil, err
+		return err
 	}
 	zr, err := zlib.NewReader(bytes.NewReader(packed))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer zr.Close()
-	data, err := io.ReadAll(io.LimitReader(zr, maxDecompressedExprSize+1))
-	if err != nil {
-		return nil, err
+	buf := orderedEncodeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 1<<20 {
+			buf.Reset()
+			orderedEncodeBufPool.Put(buf)
+		}
+	}()
+	if _, err := io.Copy(buf, io.LimitReader(zr, maxDecompressedExprSize+1)); err != nil {
+		return err
 	}
-	if len(data) > maxDecompressedExprSize {
-		return nil, fmt.Errorf("route_expr expands beyond %d bytes", maxDecompressedExprSize)
+	if buf.Len() > maxDecompressedExprSize {
+		return fmt.Errorf("route_expr expands beyond %d bytes", maxDecompressedExprSize)
 	}
-	return data, nil
+	return json.Unmarshal(buf.Bytes(), out)
 }
 
 func DecodeOrderedExpr(f *config_parser.Function) (*OrderedExpr, error) {
+	if f == nil {
+		return nil, fmt.Errorf("route_expr requires one expression")
+	}
+	if f.CompiledExpr != nil {
+		e, ok := f.CompiledExpr.(*OrderedExpr)
+		if !ok || e == nil {
+			return nil, fmt.Errorf("invalid compiled route_expr")
+		}
+		if err := e.Walk(func(*config_parser.Function) error { return nil }); err != nil {
+			return nil, err
+		}
+		if f.Not {
+			return &OrderedExpr{Op: "not", Children: []*OrderedExpr{e}}, nil
+		}
+		return e, nil
+	}
 	if len(f.Params) != 1 || f.Params[0].Key != "" {
 		return nil, fmt.Errorf("route_expr requires one expression")
 	}
 	var e OrderedExpr
-	data, err := decodeOrderedPayload(f.Params[0].Val)
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(data, &e); err != nil {
+	if err := decodeOrderedExprStream(f.Params[0].Val, &e); err != nil {
 		return nil, err
 	}
 	if err := e.Walk(func(*config_parser.Function) error { return nil }); err != nil {

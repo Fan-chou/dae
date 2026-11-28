@@ -608,6 +608,7 @@ func NewControlPlaneWithContextOptions(
 	baseOutboundCount := len(outbounds)
 	groupSelectionStore := groupSelectionStoreFromContext(ctx)
 	groupSelectionMembers := make(map[string][]string)
+	defaultInitSelectGroups := 0
 	healthDialers := &outbound.HealthDialerCache{}
 	for _, d := range dialerSet.AllDialers() {
 		healthDialers.Remember(d)
@@ -672,7 +673,9 @@ func NewControlPlaneWithContextOptions(
 			if log.IsLevelEnabled(logrus.DebugLevel) {
 				log.Debugf(`Nested group "%v" has %d ordered members.`, group.Name, len(members))
 			}
-			applyPersistedGroupSelection(groupSelectionStore, group, policy, memberIdentities, log)
+			if applyPersistedGroupSelection(groupSelectionStore, group, policy, memberIdentities, log) {
+				defaultInitSelectGroups++
+			}
 			dialerGroup, err := outbound.NewNestedDialerGroupWithRuntimeOptions(
 				finalOption,
 				group.Name,
@@ -738,7 +741,9 @@ func NewControlPlaneWithContextOptions(
 				memberIdentities = append(memberIdentities, d.Property().Name)
 			}
 		}
-		applyPersistedGroupSelection(groupSelectionStore, group, policy, memberIdentities, log)
+		if applyPersistedGroupSelection(groupSelectionStore, group, policy, memberIdentities, log) {
+			defaultInitSelectGroups++
+		}
 		builtGroups[group.Name] = outbound.NewDialerGroupWithRuntimeOptions(
 			finalOption,
 			group.Name,
@@ -758,6 +763,9 @@ func NewControlPlaneWithContextOptions(
 		if len(group.SelectionMembers) > 0 {
 			groupSelectionMembers[group.Name] = append([]string(nil), memberIdentities...)
 		}
+	}
+	if defaultInitSelectGroups > 0 && log != nil {
+		log.Infof("Mihomo select groups initialized to first member (count=%d)", defaultInitSelectGroups)
 	}
 	for _, plan := range groupPlans {
 		outbounds = append(outbounds, builtGroups[plan.group.Name])

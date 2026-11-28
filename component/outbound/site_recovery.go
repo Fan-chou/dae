@@ -126,8 +126,11 @@ func (t *siteStickyTable) deferRecovery(e *siteStickyEntry, r *stickyRecovery, n
 	if e.recoveryFailures == 2 {
 		delay = 5 * time.Minute
 	}
-	if e.recoveryFailures >= 3 {
+	if e.recoveryFailures == 3 {
 		delay = 10 * time.Minute
+	}
+	if e.recoveryFailures >= 4 {
+		delay = 30 * time.Minute
 	}
 	e.nextRecovery = now.Add(delay)
 	e.recovery = nil
@@ -227,7 +230,12 @@ func (g *DialerGroup) initStickyRecoveryLog() {
 	logger, name := g.log, g.Name
 	// Capture only logger and identity, not the owning group and its dialers.
 	g.siteSticky.recoveryLog = func(reason, key string, r *stickyRecovery, next time.Time) {
-		logger.WithFields(logrus.Fields{"event": "site_recovery", "group": name, "site": key, "reason": reason, "stable_leaf": dialerName(r.stable), "candidate": dialerName(r.candidate), "deadline": r.deadline, "next_probe_at": next, "load": map[string]any{"class": r.load.Class, "active_connections": r.load.Active, "upload_bytes_per_second": r.load.Upload, "download_bytes_per_second": r.load.Download, "new_connections_per_second": r.load.StartsPerSecond, "upload_reference": r.load.UploadReference, "download_reference": r.load.DownloadReference, "samples": r.load.Samples}, "suppressed_logs": r.suppressed}).Info("Site recovery")
+		entry := logger.WithFields(logrus.Fields{"event": "site_recovery", "group": name, "site": key, "reason": reason, "stable_leaf": dialerName(r.stable), "candidate": dialerName(r.candidate), "deadline": r.deadline, "next_probe_at": next, "load": map[string]any{"class": r.load.Class, "active_connections": r.load.Active, "upload_bytes_per_second": r.load.Upload, "download_bytes_per_second": r.load.Download, "new_connections_per_second": r.load.StartsPerSecond, "upload_reference": r.load.UploadReference, "download_reference": r.load.DownloadReference, "samples": r.load.Samples}, "suppressed_logs": r.suppressed})
+		if reason == "probe_started" {
+			entry.Debug("Site recovery")
+			return
+		}
+		entry.Info("Site recovery")
 	}
 }
 

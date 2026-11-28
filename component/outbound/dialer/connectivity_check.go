@@ -230,6 +230,7 @@ func (d *Dialer) SnapshotLastProbe(typ *NetworkType) DialerProbeObservationSnaps
 
 type collectionUpdate struct {
 	alive             bool
+	revived           bool
 	movingAverage     time.Duration
 	aliveDialerGroups []*AliveDialerSet
 }
@@ -1100,7 +1101,25 @@ func (d *Dialer) markUnavailable(typ *NetworkType) collectionUpdate {
 	return d.markUnavailableInternal(typ, false, false)
 }
 
+func (d *Dialer) isBuiltinStaticDialer() bool {
+	if d == nil || !d.DisableCheck || d.property == nil || d.property.Link != "" {
+		return false
+	}
+	return d.property.Name == "direct" || d.property.Name == "block"
+}
+
 func (d *Dialer) markUnavailableInternal(typ *NetworkType, force bool, isTraffic bool) collectionUpdate {
+	if d.isBuiltinStaticDialer() {
+		d.collectionFineMu.RLock()
+		idx := typ.Index()
+		collection := d.collections[idx]
+		update := collectionUpdate{
+			alive:         collection.Alive.Load(),
+			movingAverage: collection.MovingAverage,
+		}
+		d.collectionFineMu.RUnlock()
+		return update
+	}
 	d.collectionFineMu.Lock()
 	idx := typ.Index()
 	collection := d.collections[idx]
@@ -1205,6 +1224,7 @@ func (d *Dialer) markAvailable(typ *NetworkType, latency time.Duration) (collect
 	wasAlive := collection.Alive.Swap(true)
 	update := collectionUpdate{
 		alive:             true,
+		revived:           !wasAlive,
 		movingAverage:     collection.MovingAverage,
 		aliveDialerGroups: d.snapshotAliveDialerGroupsLocked(collection),
 	}
@@ -1236,6 +1256,7 @@ func (d *Dialer) markAvailableTraffic(typ *NetworkType) collectionUpdate {
 	wasAlive := collection.Alive.Swap(true)
 	update := collectionUpdate{
 		alive:             true,
+		revived:           !wasAlive,
 		movingAverage:     collection.MovingAverage,
 		aliveDialerGroups: d.snapshotAliveDialerGroupsLocked(collection),
 	}
@@ -1398,7 +1419,11 @@ func (d *Dialer) check(opts *CheckOption, isResuscitation bool, cycle *cycleResu
 			"mov_avg": update.movingAverage.Truncate(time.Millisecond),
 		}
 		if isResuscitation {
-			d.Log.WithFields(fields).Infof("%s resuscitated by emergency probe", strings.ToUpper(string(opts.networkType.L4Proto)))
+			if update.revived {
+				d.Log.WithFields(fields).Infof("%s resuscitated by emergency probe", strings.ToUpper(string(opts.networkType.L4Proto)))
+			} else {
+				d.Log.WithFields(fields).Debugf("%s verified by on-demand probe", strings.ToUpper(string(opts.networkType.L4Proto)))
+			}
 		} else {
 			d.Log.WithFields(fields).Debugln("Connectivity Check")
 		}

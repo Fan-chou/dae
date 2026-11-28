@@ -40,12 +40,13 @@ type groupSelectionStateFile struct {
 // GroupSelectionApplyResult describes how a persisted selection was applied.
 // Index is -1 when the group has no current members.
 type GroupSelectionApplyResult struct {
-	GroupName       string
-	RequestedMember string
-	SelectedMember  string
-	Index           int
-	UsedFallback    bool
-	Warning         string
+	GroupName          string
+	RequestedMember    string
+	SelectedMember     string
+	Index              int
+	UsedFallback       bool
+	DefaultInitialized bool
+	Warning            string
 }
 
 // GroupSelectionStore persists Mihomo select choices by logical group/member
@@ -199,6 +200,7 @@ func (s *GroupSelectionStore) Apply(groupName string, members []string) GroupSel
 		}
 		result.Warning = "persisted member is no longer present; using first member"
 	} else if result.Warning == "" {
+		result.DefaultInitialized = true
 		result.Warning = "no persisted member; using first member"
 	}
 

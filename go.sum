@@ -17,10 +17,10 @@ cloud.google.com/go/storage v1.5.0/go.mod h1:tpKbwo567HUNpVclU5sGELwQWBDZ8gh0Zeo
 dmitri.shuralyov.com/gpu/mtl v0.0.0-20190408044501-666a987793e9/go.mod h1:H6x//7gZCb22OMCxBHrMx7a5I7Hp++hsVxbQ4BYO7hU=
 github.com/BurntSushi/toml v0.3.1/go.mod h1:xHWCNGjB5oqiDr8zfno3MHue2Ht5sIBksp03qcyfWMU=
 github.com/BurntSushi/xgb v0.0.0-20160522181843-27f122750802/go.mod h1:IVnqGOEym/WlBOVXweHU+Q+/VP0lqqI8lqeDx9IjBqo=
-github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261125134637-7e43ae6457d9 h1:Sgbr8zs9g67zudoSKQbNkS7KSox+TE2xlYHfOTPcA6w=
-github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261125134637-7e43ae6457d9/go.mod h1:Uz4Vs5q6xBnrYgFQOOZJxcryIVYNd6Y1Bnr56/6etgE=
-github.com/Fan-chou/quic-go v0.0.0-20261126141258-240620c709a8 h1:8bh/V0aB2Az3L0EFSSudxCFN89RyGYfFWfu7kZZHyQ4=
-github.com/Fan-chou/quic-go v0.0.0-20261126141258-240620c709a8/go.mod h1:SQhVTKPkAs94Gq2i/129OGfYy/X/j/6O7UHFc020PD8=
+github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261128022514-5efd32b89011 h1:fBExWKzUmOXuy3S7bITCnUUqlfRNXtZfVvNBLMbUxoY=
+github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261128022514-5efd32b89011/go.mod h1:MjZOREZ31KKhwD964vfVuCEZ849+sgr6+yrESELcw3U=
+github.com/Fan-chou/quic-go v0.0.0-20261128021935-7a14f5c5bc31 h1:G/ByxtwrQQBfwic4025ItfqRMYrfEtmgzGj0TyVSYdg=
+github.com/Fan-chou/quic-go v0.0.0-20261128021935-7a14f5c5bc31/go.mod h1:SQhVTKPkAs94Gq2i/129OGfYy/X/j/6O7UHFc020PD8=
 github.com/Masterminds/semver/v3 v3.4.0 h1:Zog+i5UMtVoCU8oKka5P7i9q9HgrJeGzI9SA1Xbatp0=
 github.com/Masterminds/semver/v3 v3.4.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
 github.com/STARRY-S/zip v0.2.3 h1:luE4dMvRPDOWQdeDdUxUoZkzUIpTccdKdhHHsQJ1fm4=

@@ -1,0 +1,257 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Copyright (c) 2026, daeuniverse Organization <dae@v2raya.org>
+ */
+
+package control
+
+import (
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/outbound"
+	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/sirupsen/logrus"
+)
+
+type sizedPacketConnStub struct {
+	netproxy.PacketConn
+	maxPayload int
+}
+
+func (s *sizedPacketConnStub) MaxUnfragmentedPayload(string) int {
+	return s.maxPayload
+}
+
+func TestBuildICMPPacketTooBigPackets(t *testing.T) {
+	client4 := netip.MustParseAddrPort("192.168.124.10:51000")
+	dest4 := netip.MustParseAddrPort("1.1.1.1:443")
+	payload := make([]byte, 1452)
+	msg4 := buildIPv4ICMPFragNeeded(client4, dest4, payload, 1380)
+	if msg4[0] != icmp4DestUnreach || msg4[1] != icmp4FragNeededCode {
+		t.Fatalf("icmp4 type/code = %d/%d, want %d/%d", msg4[0], msg4[1], icmp4DestUnreach, icmp4FragNeededCode)
+	}
+	if mtu := binary.BigEndian.Uint16(msg4[6:8]); mtu != 1380 {
+		t.Fatalf("icmp4 next-hop mtu = %d, want 1380", mtu)
+	}
+	if sum := internetChecksum16(msg4); sum != 0 {
+		t.Fatalf("icmp4 checksum verification = %#x, want 0", sum)
+	}
+
+	client6 := netip.MustParseAddrPort("[2001:db8::10]:51000")
+	dest6 := netip.MustParseAddrPort("[2606:4700:4700::1111]:443")
+	msg6 := buildIPv6ICMPPacketTooBig(client6, dest6, payload, 1380)
+	if msg6[0] != icmp6PacketTooBig || msg6[1] != 0 {
+		t.Fatalf("icmp6 type/code = %d/%d, want %d/0", msg6[0], msg6[1], icmp6PacketTooBig)
+	}
+	if mtu := binary.BigEndian.Uint32(msg6[4:8]); mtu != 1380 {
+		t.Fatalf("icmp6 mtu = %d, want 1380", mtu)
+	}
+	if sum := icmp6Checksum(dest6.Addr(), client6.Addr(), msg6); sum != 0 {
+		t.Fatalf("icmp6 checksum verification = %#x, want 0", sum)
+	}
+}
+
+func TestEffectiveUDPTunnelMTUClamping(t *testing.T) {
+	v4 := netip.MustParseAddr("192.168.124.10")
+	if got := effectiveUDPTunnelMTU(v4, 1350); got != 1378 {
+		t.Fatalf("v4 mtu = %d, want 1378", got)
+	}
+	if got := effectiveUDPTunnelMTU(v4, 200); got != udpPmtudMinIPv4MTU {
+		t.Fatalf("v4 clamped mtu = %d, want %d", got, udpPmtudMinIPv4MTU)
+	}
+	v6 := netip.MustParseAddr("2001:db8::10")
+	if got := effectiveUDPTunnelMTU(v6, 1000); got != udpPmtudMinIPv6MTU {
+		t.Fatalf("v6 clamped mtu = %d, want %d", got, udpPmtudMinIPv6MTU)
+	}
+	if got := effectiveUDPTunnelMTU(v6, 1350); got != 1398 {
+		t.Fatalf("v6 mtu = %d, want 1398", got)
+	}
+}
+
+func TestUdpEndpointPoolPerKeyInflightAvoidsSameShardHeadOfLineBlocking(t *testing.T) {
+	pool := NewUdpEndpointPool()
+	defer pool.Close()
+
+	// Find two distinct keys that map to the exact same shard index.
+	keyA := UdpEndpointKey{
+		Src: netip.MustParseAddrPort("192.0.2.1:10000"),
+		Dst: netip.MustParseAddrPort("198.51.100.1:443"),
+	}
+	targetShard := pool.shardFor(keyA)
+	var keyB UdpEndpointKey
+	found := false
+	for port := uint16(10001); port < 20000; port++ {
+		cand := UdpEndpointKey{
+			Src: netip.MustParseAddrPort("192.0.2.2:10000"),
+			Dst: netip.AddrPortFrom(netip.MustParseAddr("198.51.100.2"), port),
+		}
+		if pool.shardFor(cand) == targetShard {
+			keyB = cand
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("failed to find colliding shard keys")
+	}
+
+	d := newTestEndpointDialer()
+	group := newTestFixedOutboundGroup(d)
+	blockA := make(chan struct{})
+	startedA := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _, _ = pool.GetOrCreate(keyA, &UdpEndpointOptions{
+			Ctx:     context.Background(),
+			Handler: func(*UdpEndpoint, []byte, netip.AddrPort) error { return nil },
+			GetDialOption: func(ctx context.Context) (*DialOption, error) {
+				close(startedA)
+				<-blockA
+				return nil, context.Canceled
+			},
+		})
+	}()
+
+	<-startedA
+
+	fastStart := time.Now()
+	_, _, errB := pool.GetOrCreate(keyB, &UdpEndpointOptions{
+		Ctx:     context.Background(),
+		Handler: func(*UdpEndpoint, []byte, netip.AddrPort) error { return nil },
+		GetDialOption: func(ctx context.Context) (*DialOption, error) {
+			return &DialOption{
+				Target:   keyB.Dst.String(),
+				Dialer:   d,
+				Outbound: group,
+				Network:  "udp",
+			}, nil
+		},
+	})
+	elapsedB := time.Since(fastStart)
+	close(blockA)
+	wg.Wait()
+
+	// keyB may fail dial on stub dialer, or succeed; either way it must not block behind keyA.
+	_ = errB
+	if elapsedB > 100*time.Millisecond {
+		t.Fatalf("same-shard unrelated key blocked for %v behind slow keyA", elapsedB)
+	}
+}
+
+func TestUdpEndpointPoolPerKeyInflightDeduplicatesConcurrentSameKey(t *testing.T) {
+	pool := NewUdpEndpointPool()
+	defer pool.Close()
+
+	key := UdpEndpointKey{
+		Src: netip.MustParseAddrPort("192.0.2.10:20000"),
+		Dst: netip.MustParseAddrPort("198.51.100.10:443"),
+	}
+	var dialCalls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _, errs[idx] = pool.GetOrCreate(key, &UdpEndpointOptions{
+				Ctx:     context.Background(),
+				Handler: func(*UdpEndpoint, []byte, netip.AddrPort) error { return nil },
+				GetDialOption: func(ctx context.Context) (*DialOption, error) {
+					if dialCalls.Add(1) == 1 {
+						close(started)
+						<-release
+					}
+					return nil, errUdpBlocked
+				},
+			})
+		}(i)
+	}
+	<-started
+	time.Sleep(10 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := dialCalls.Load(); got != 1 {
+		t.Fatalf("GetDialOption calls = %d, want 1", got)
+	}
+	for i, err := range errs {
+		if err != errUdpBlocked {
+			t.Fatalf("caller %d err = %v, want errUdpBlocked", i, err)
+		}
+	}
+	if _, ok := pool.Get(key); ok {
+		t.Fatal("blocked endpoint must not populate pool or negative cache")
+	}
+}
+
+func TestIsBuiltinBlockUdpSelection(t *testing.T) {
+	if !isBuiltinBlockUdpSelection(&proxyDialResult{OutboundIndex: consts.OutboundBlock}) {
+		t.Fatal("OutboundBlock index must be detected as builtin block")
+	}
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	opt := &dialer.GlobalOption{Log: logger}
+	blockInner, prop := dialer.NewBlockDialer(opt, func() {})
+	d := dialer.NewDialerContext(context.Background(), blockInner, opt, dialer.InstanceOption{DisableCheck: true}, prop)
+	t.Cleanup(func() { _ = d.Close() })
+	if !isBuiltinBlockUdpSelection(&proxyDialResult{OutboundIndex: consts.OutboundUserDefinedMin, Dialer: d}) {
+		t.Fatal("builtin block dialer inside user group must be detected")
+	}
+	if shouldCacheUdpEndpointCreateFailure(errUdpBlocked) {
+		t.Fatal("errUdpBlocked must not be cached as negative endpoint failure")
+	}
+	_ = outbound.ErrNoAliveDialer
+	_ = net.ErrClosed
+}
+
+func TestResolveDNSSpeculativeCooldownAndHotRenewal(t *testing.T) {
+	var cache proxyResolveDNSPinCache
+	now := time.Unix(1_700_000_000, 0)
+	key := "node\x008.8.8.8:53\x00tcp-only.example\x004"
+
+	if cache.shouldSkipSpeculativePrefetch(key, now) {
+		t.Fatal("first speculative prefetch should be allowed")
+	}
+	cache.storeCandidate(key, netip.MustParseAddr("198.51.100.1"), now, 60*time.Second, true)
+	if !cache.shouldSkipSpeculativePrefetch(key, now.Add(10*time.Second)) {
+		t.Fatal("fresh cached speculative entry should skip duplicate prefetch")
+	}
+	// After TTL expires unconsumed, speculative entry triggers cooldown.
+	if !cache.shouldSkipSpeculativePrefetch(key, now.Add(65*time.Second)) {
+		t.Fatal("expired unconsumed speculative entry should trigger cooldown skip")
+	}
+	if !cache.shouldSkipSpeculativePrefetch(key, now.Add(10*time.Minute)) {
+		t.Fatal("domain within 30m cooldown must skip speculative prefetch")
+	}
+	// Real UDP demand clears cooldown immediately.
+	cache.clearSpeculativeCooldown(key)
+	if cache.shouldSkipSpeculativePrefetch(key, now.Add(10*time.Minute)) {
+		t.Fatal("real UDP demand must clear speculative cooldown")
+	}
+
+	// Consumed hot entry should request renewal near TTL expiry.
+	hotKey := "node\x008.8.8.8:53\x00quic-hot.example\x004"
+	cache.storeCandidate(hotKey, netip.MustParseAddr("198.51.100.2"), now, 100*time.Second, false)
+	if cache.needsHotRenewal(hotKey, now.Add(50*time.Second)) {
+		t.Fatal("entry at 50% TTL must not renew yet")
+	}
+	if !cache.needsHotRenewal(hotKey, now.Add(85*time.Second)) {
+		t.Fatal("consumed hot entry within last 20% TTL should trigger renewal")
+	}
+}

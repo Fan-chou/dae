@@ -9,6 +9,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -26,7 +27,23 @@ var (
 	UdpRoutingResultCacheTtl      = 300 * time.Millisecond
 	ErrEndpointFailed             = fmt.Errorf("endpoint creation recently failed (negative cache)")
 	errUdpEndpointAdmissionClosed = stderrors.New("udp endpoint admission closed")
+	errUdpBlocked                 = stderrors.New("udp flow blocked by policy")
 )
+
+func isBuiltinBlockUdpSelection(res *proxyDialResult) bool {
+	if res == nil {
+		return false
+	}
+	if res.OutboundIndex == consts.OutboundBlock {
+		return true
+	}
+	if res.Dialer != nil {
+		if prop := res.Dialer.Property(); prop != nil && prop.Link == "" && prop.Name == "block" {
+			return true
+		}
+	}
+	return false
+}
 
 // udpEndpointCreateShardCount is the number of sharded mutexes that guard
 // concurrent endpoint creation. Because a creation lock is held across the
@@ -199,7 +216,9 @@ type UdpEndpoint struct {
 	transportDone  atomic.Value
 	sessionRuntime *UDPFlowRuntime
 	// Keep the established field layout unchanged on the ordinary packet path.
-	pinnedTarget *udpPinnedTargetIdentity
+	pinnedTarget      *udpPinnedTargetIdentity
+	pmtudHintLastNano atomic.Int64
+	pmtudHintsSent    atomic.Int32
 }
 
 // UdpEndpointKey is the pool key. Dst=0 for Full-Cone NAT, non-zero for
@@ -222,10 +241,23 @@ func (ue *UdpEndpoint) markIdentifiedQuic() {
 	}
 }
 
+type udpEndpointCreateFlight struct {
+	done chan struct{}
+	ue   *UdpEndpoint
+	err  error
+}
+
 type udpEndpointPoolShard struct {
 	mu       sync.RWMutex
-	createMu sync.Mutex
 	pool     map[UdpEndpointKey]*UdpEndpoint
+	inflight map[UdpEndpointKey]*udpEndpointCreateFlight
+}
+
+func (s *udpEndpointPoolShard) inflightLocked() map[UdpEndpointKey]*udpEndpointCreateFlight {
+	if s.inflight == nil {
+		s.inflight = make(map[UdpEndpointKey]*udpEndpointCreateFlight)
+	}
+	return s.inflight
 }
 
 // poolLocked returns the shard's endpoint map, creating it on first use.
@@ -706,9 +738,10 @@ func udpCreateBudgetInheritedFromParent(baseCtx, createCtx context.Context) bool
 	return !parentDL.After(createDL)
 }
 
-// createEndpointLocked dials and registers a new UdpEndpoint under the caller's shard lock.
-// The caller MUST hold the shard mutex for key before calling this function.
-func (p *UdpEndpointPool) createEndpointLocked(key UdpEndpointKey, createOption *UdpEndpointOptions) (*UdpEndpoint, error) {
+// createEndpoint dials and registers a new UdpEndpoint for key.
+// Callers serialize per-key creation via shard.inflight rather than holding
+// shard.mu across blocking selection or network dials.
+func (p *UdpEndpointPool) createEndpoint(key UdpEndpointKey, createOption *UdpEndpointOptions) (*UdpEndpoint, error) {
 	started := udpCreateWait.start()
 	defer udpCreateWait.finish(started)
 	if createOption == nil {
@@ -759,10 +792,11 @@ func (p *UdpEndpointPool) createEndpointLocked(key UdpEndpointKey, createOption 
 	udpConn, err := dialOption.Outbound.DialContextWithSelected(dialCtx, dialOption.Dialer, dialOption.Network, dialOption.Target)
 	udpDialWait.finish(dialStarted)
 	if err != nil {
-		if !parentExhausted() {
+		transientClosed := stderrors.Is(err, net.ErrClosed) && (baseCtx == nil || baseCtx.Err() == nil)
+		if !parentExhausted() && !transientClosed {
 			reportUdpEndpointDialCreateFailure(key, dialOption, err)
 		}
-		if !parentExhausted() && shouldForceMarkUnavailableOnProxyDialError(err) &&
+		if !parentExhausted() && (shouldForceMarkUnavailableOnProxyDialError(err) || transientClosed) &&
 			retryRemaining() >= udpEndpointRetryMinRemaining {
 			selectStarted = udpSelectWait.start()
 			retryOption, retryErr := createOption.GetDialOption(createCtx)
@@ -953,7 +987,8 @@ func shouldCacheUdpEndpointCreateFailure(err error) bool {
 	// "No alive dialer" is group-level admission state rather than flow-local
 	// endpoint creation failure. Caching it per flow key can explode memory
 	// under unhealthy-node bursts without preventing any extra dial attempts.
-	if stderrors.Is(err, outbound.ErrNoAliveDialer) || stderrors.Is(err, ErrQuicAdministrativelyProhibited) {
+	if stderrors.Is(err, outbound.ErrNoAliveDialer) || stderrors.Is(err, ErrQuicAdministrativelyProhibited) ||
+		stderrors.Is(err, errUdpBlocked) {
 		return false
 	}
 	if isUdpEndpointTimeoutFailure(err) {
@@ -1062,57 +1097,92 @@ func (p *UdpEndpointPool) GetOrCreate(key UdpEndpointKey, createOption *UdpEndpo
 	}
 	shard.mu.RUnlock()
 
-	// Slow path: serialize creation for the same key using a creation shard lock.
-	var staleToClose *UdpEndpoint
-	shard.createMu.Lock()
-	createMuLocked := true
-	defer func() {
-		// GetOrCreate is called from panic-recovering packet workers. Preserve
-		// unlock and stale cleanup on unwind so one panic cannot strand this shard.
-		if createMuLocked {
-			shard.createMu.Unlock()
+	// Slow path: serialize creation per key via an in-flight table instead of a
+	// shard-wide creation mutex, so unrelated flows hashing to the same shard
+	// never queue behind one slow resolve_dns or proxy dial.
+	var waitCtx context.Context
+	if createOption != nil {
+		waitCtx = createOption.Ctx
+	}
+	for {
+		var staleToClose *UdpEndpoint
+		shard.mu.Lock()
+		if ue, ok := shard.pool[key]; ok {
+			switch p.classifyUdpEndpointHit(ue, createOption) {
+			case udpEndpointHitFailed:
+				shard.mu.Unlock()
+				return nil, false, ErrEndpointFailed
+			case udpEndpointHitUsable:
+				shard.mu.Unlock()
+				return ue, false, nil
+			default:
+				p.deleteShardEntryLocked(shard, key)
+				staleToClose = ue
+			}
 		}
+		if existingFlight := shard.inflight[key]; existingFlight != nil {
+			shard.mu.Unlock()
+			if staleToClose != nil {
+				_ = staleToClose.Close()
+			}
+			if waitCtx != nil {
+				select {
+				case <-existingFlight.done:
+				case <-waitCtx.Done():
+					return nil, false, waitCtx.Err()
+				}
+			} else {
+				<-existingFlight.done
+			}
+			if existingFlight.err != nil {
+				return nil, false, existingFlight.err
+			}
+			if existingFlight.ue != nil {
+				shard.mu.RLock()
+				hitClass := p.classifyUdpEndpointHit(existingFlight.ue, createOption)
+				shard.mu.RUnlock()
+				if hitClass == udpEndpointHitUsable {
+					return existingFlight.ue, false, nil
+				}
+			}
+			continue
+		}
+		flight := &udpEndpointCreateFlight{done: make(chan struct{})}
+		shard.inflightLocked()[key] = flight
+		shard.mu.Unlock()
+
 		if staleToClose != nil {
-			_ = staleToClose.Close()
+			if _, has := p.rebuildOverride(key); has {
+				staleToClose.markDead()
+			}
 		}
-	}()
-	shard.mu.Lock()
-	ue, ok = shard.pool[key]
-	if ok {
-		switch p.classifyUdpEndpointHit(ue, createOption) {
-		case udpEndpointHitFailed:
-			shard.mu.Unlock()
-			return nil, false, ErrEndpointFailed
-		case udpEndpointHitUsable:
-			shard.mu.Unlock()
-			return ue, false, nil
-		default:
-			p.deleteShardEntryLocked(shard, key)
-			staleToClose = ue
-		}
-	}
-	shard.mu.Unlock()
 
-	// Create a new endpoint under the creation lock.
-	if staleToClose != nil {
-		if _, has := p.rebuildOverride(key); has {
-			staleToClose.markDead()
+		var newUe *UdpEndpoint
+		var createErr error
+		func() {
+			defer func() {
+				shard.mu.Lock()
+				if shard.inflight[key] == flight {
+					delete(shard.inflight, key)
+				}
+				flight.ue = newUe
+				flight.err = createErr
+				close(flight.done)
+				shard.mu.Unlock()
+				// Close stale endpoint outside shard.mu: Close waits on the
+				// transport receiver and must not extend any lock hold.
+				if staleToClose != nil {
+					_ = staleToClose.Close()
+					staleToClose = nil
+				}
+			}()
+			newUe, createErr = p.createEndpoint(key, createOption)
+		}()
+		if createErr != nil {
+			return nil, true, createErr
 		}
+		return newUe, true, nil
 	}
-	newUe, createErr := p.createEndpointLocked(key, createOption)
-	shard.createMu.Unlock()
-	createMuLocked = false
-
-	// Close the stale endpoint outside createMu: Close waits on the
-	// transport receiver and must not extend the shard-wide creation hold.
-	if staleToClose != nil {
-		_ = staleToClose.Close()
-		staleToClose = nil
-	}
-	if createErr != nil {
-		return nil, true, createErr
-	}
-	return newUe, true, nil
 }
 
 func (p *UdpEndpointPool) shardFor(key UdpEndpointKey) *udpEndpointPoolShard {

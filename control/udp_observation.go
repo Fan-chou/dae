@@ -209,6 +209,7 @@ func init() {
 			"sniff_budget_rejected":  udpSniffBudgetRejected.Load(),
 			"reply_queue_drops":      udpReplyQueueDrops.Load(),
 			"ingress_drop_oldest":    udpIngressDropOldest.Load(),
+			"pmtud_hints_sent":       udpPmtudHintsSent.Load(),
 		}
 	}))
 }

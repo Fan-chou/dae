@@ -43,21 +43,27 @@ func applyPersistedGroupSelection(
 	policy *outbound.DialerSelectionPolicy,
 	members []string,
 	log *logrus.Logger,
-) {
+) (defaultInitialized bool) {
 	// Native dae groups have no sideband metadata and must retain their exact
 	// fixed(index), random, and latency policy behavior.
 	if store == nil || policy == nil || len(group.SelectionMembers) == 0 {
-		return
+		return false
 	}
 	result := store.Apply(group.Name, members)
-	if result.Warning != "" && log != nil {
+	if result.DefaultInitialized {
+		if log != nil {
+			log.Debugf("Mihomo select group %q: %s", group.Name, result.Warning)
+		}
+		defaultInitialized = true
+	} else if result.Warning != "" && log != nil {
 		log.Warnf("Mihomo select group %q: %s", group.Name, result.Warning)
 	}
 	if result.Index < 0 || result.Index >= len(members) {
-		return
+		return defaultInitialized
 	}
 	policy.Policy = consts.DialerSelectionPolicy_Fixed
 	policy.FixedIndex = result.Index
+	return defaultInitialized
 }
 
 // SetGroupSelection is the user-space setting seam for a converted Mihomo

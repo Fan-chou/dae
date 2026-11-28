@@ -219,7 +219,7 @@ func (d *Dialer) ObserveTTFB(typ *NetworkType, ttfb time.Duration) (slow bool) {
 }
 
 func (d *Dialer) ObserveSilentFailure(typ *NetworkType) {
-	if d == nil || typ == nil {
+	if d == nil || typ == nil || d.isBuiltinStaticDialer() {
 		return
 	}
 	d.health.observeFailure(typ.Index(), time.Now())

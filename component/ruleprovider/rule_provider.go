@@ -4005,7 +4005,7 @@ func expandRule(rule *config_parser.RoutingRule, registry Registry) ([]*config_p
 		if len(root.Children) == 0 {
 			return nil, nil
 		}
-		f, err := routing.EncodeOrderedExpr(root)
+		f, err := routing.WrapOrderedExpr(root)
 		if err != nil {
 			return nil, err
 		}

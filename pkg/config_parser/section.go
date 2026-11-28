@@ -138,7 +138,8 @@ func (p *Param) String(compact bool, quoteVal bool) string {
 }
 
 type Function struct {
-	EvaluationID int `json:"-"` // Cold-path identity for ordered routing compilation.
+	EvaluationID int    `json:"-"` // Cold-path identity for ordered routing compilation.
+	CompiledExpr any    `json:"-"` // In-memory pre-parsed expression for route_expr to avoid JSON/zlib round-trips.
 	Name         string
 	Not          bool
 	Params       []*Param

@@ -115,7 +115,7 @@ require (
 // Published fork includes cancellable DATAGRAMs, queue observations, MTU-safe Initial packets,
 // sliding CRYPTO buffer limits, strict old-key phase checks, flow-control-aware stream scheduling,
 // zero-window DATA_BLOCKED signaling, and peer max_datagram_frame_size enforcement.
-replace github.com/olicesx/quic-go => github.com/Fan-chou/quic-go v0.0.0-20261126141258-240620c709a8
+replace github.com/olicesx/quic-go => github.com/Fan-chou/quic-go v0.0.0-20261128021935-7a14f5c5bc31
 
 //replace github.com/cilium/ebpf v0.22.0
 //replace github.com/daeuniverse/dae-config-dist/go/dae_config => /path/to/antlrProjects/dae-config/build/go/dae_config
@@ -131,4 +131,4 @@ replace github.com/olicesx/quic-go => github.com/Fan-chou/quic-go v0.0.0-2026112
 // the SS2022 UDP replay-window shift fix, the hysteria2 FastOpen deadline
 // handling, the VMess request padding fill (pool residue used to be sent) and
 // the REALITY spiderX parse-error handling.
-replace github.com/daeuniverse/outbound => github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261125134637-7e43ae6457d9
+replace github.com/daeuniverse/outbound => github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261128022514-5efd32b89011

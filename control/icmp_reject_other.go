@@ -15,3 +15,7 @@ import (
 func sendICMPAdminProhibited(_ []byte, client, dest netip.AddrPort, _ uint32) error {
 	return fmt.Errorf("icmp admin-prohibited unsupported on this platform: client=%v dest=%v", client, dest)
 }
+
+func sendICMPPacketTooBig(_ []byte, client, dest netip.AddrPort, _ uint32, _ uint32) error {
+	return fmt.Errorf("icmp packet-too-big unsupported on this platform: client=%v dest=%v", client, dest)
+}

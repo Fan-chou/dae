@@ -36,15 +36,38 @@ func sendICMPAdminProhibited(udpPayload []byte, client, dest netip.AddrPort, soM
 	clientAddr := client.Addr().Unmap()
 	destAddr := dest.Addr().Unmap()
 	if clientAddr.Is4() && destAddr.Is4() {
-		return icmp4AdminSender.send(udpPayload, netip.AddrPortFrom(clientAddr, client.Port()), netip.AddrPortFrom(destAddr, dest.Port()), soMark)
+		c := netip.AddrPortFrom(clientAddr, client.Port())
+		d := netip.AddrPortFrom(destAddr, dest.Port())
+		return icmp4AdminSender.sendMessage(buildIPv4ICMPAdminProhibited(c, d, udpPayload), c, d, soMark)
 	}
 	if clientAddr.Is6() && destAddr.Is6() {
-		return icmp6AdminSender.send(udpPayload, netip.AddrPortFrom(clientAddr, client.Port()), netip.AddrPortFrom(destAddr, dest.Port()), soMark)
+		c := netip.AddrPortFrom(clientAddr, client.Port())
+		d := netip.AddrPortFrom(destAddr, dest.Port())
+		return icmp6AdminSender.sendMessage(buildIPv6ICMPAdminProhibited(c, d, udpPayload), c, d, soMark)
 	}
 	return fmt.Errorf("icmp admin-prohibited requires same address family: client=%v dest=%v", client, dest)
 }
 
-func (s *icmpRawSender) send(udpPayload []byte, client, dest netip.AddrPort, soMark uint32) error {
+func sendICMPPacketTooBig(udpPayload []byte, client, dest netip.AddrPort, nextHopMTU uint32, soMark uint32) error {
+	if !client.IsValid() || !dest.IsValid() {
+		return fmt.Errorf("invalid addr: client=%v dest=%v", client, dest)
+	}
+	clientAddr := client.Addr().Unmap()
+	destAddr := dest.Addr().Unmap()
+	if clientAddr.Is4() && destAddr.Is4() {
+		c := netip.AddrPortFrom(clientAddr, client.Port())
+		d := netip.AddrPortFrom(destAddr, dest.Port())
+		return icmp4AdminSender.sendMessage(buildIPv4ICMPFragNeeded(c, d, udpPayload, uint16(nextHopMTU)), c, d, soMark)
+	}
+	if clientAddr.Is6() && destAddr.Is6() {
+		c := netip.AddrPortFrom(clientAddr, client.Port())
+		d := netip.AddrPortFrom(destAddr, dest.Port())
+		return icmp6AdminSender.sendMessage(buildIPv6ICMPPacketTooBig(c, d, udpPayload, nextHopMTU), c, d, soMark)
+	}
+	return fmt.Errorf("icmp packet-too-big requires same address family: client=%v dest=%v", client, dest)
+}
+
+func (s *icmpRawSender) sendMessage(msg []byte, client, dest netip.AddrPort, soMark uint32) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureLocked(soMark); err != nil {
@@ -59,16 +82,13 @@ func (s *icmpRawSender) send(udpPayload []byte, client, dest netip.AddrPort, soM
 			return err
 		}
 	}
-	var msg []byte
 	var sa unix.Sockaddr
 	if s.inet6 {
-		msg = buildIPv6ICMPAdminProhibited(client, dest, udpPayload)
 		var dstAddr unix.SockaddrInet6
 		clientIP := client.Addr().As16()
 		copy(dstAddr.Addr[:], clientIP[:])
 		sa = &dstAddr
 	} else {
-		msg = buildIPv4ICMPAdminProhibited(client, dest, udpPayload)
 		var dstAddr unix.SockaddrInet4
 		clientIP := client.Addr().As4()
 		copy(dstAddr.Addr[:], clientIP[:])
@@ -76,7 +96,7 @@ func (s *icmpRawSender) send(udpPayload []byte, client, dest netip.AddrPort, soM
 	}
 	if err := unix.Sendto(s.fd, msg, 0, sa); err != nil {
 		s.resetLocked()
-		return fmt.Errorf("send ICMP admin-prohibited to %v: %w", client, err)
+		return fmt.Errorf("send ICMP to %v: %w", client, err)
 	}
 	return nil
 }

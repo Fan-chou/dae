@@ -408,22 +408,30 @@ type resolveDNSMetrics struct {
 	pooledReuses     atomic.Uint64
 }
 
+const (
+	resolveDNSSpeculativeCooldown    = 30 * time.Minute
+	resolveDNSSpeculativeCooldownMax = 2048
+	resolveDNSHotRenewMinWindow      = 15 * time.Second
+)
+
 type proxyResolveDNSPin struct {
 	ip          netip.Addr
 	expires     time.Time
 	staleUntil  time.Time
+	freshTTL    time.Duration
 	refreshing  bool
 	speculative bool
 	negative    bool
 }
 
 type proxyResolveDNSPinCache struct {
-	mu              sync.Mutex
-	entries         map[string]proxyResolveDNSPin
-	sf              singleflight.Group
-	background      map[string]bool
-	backgroundNodes map[*dialer.Dialer]int
-	metrics         resolveDNSMetrics
+	mu               sync.Mutex
+	entries          map[string]proxyResolveDNSPin
+	sf               singleflight.Group
+	background       map[string]bool
+	backgroundNodes  map[*dialer.Dialer]int
+	prefetchCooldown map[string]time.Time
+	metrics          resolveDNSMetrics
 }
 
 func proxyResolveDNSPinKey(d *dialer.Dialer, dns netip.AddrPort, domain string, preferV6 bool) string {
@@ -460,9 +468,119 @@ func (c *proxyResolveDNSPinCache) lookupPin(key string, now time.Time) (ip netip
 	}
 	if now.After(ent.staleUntil) {
 		delete(c.entries, key)
+		if ent.speculative {
+			c.recordSpeculativeCooldownLocked(key, now)
+		}
 		return netip.Addr{}, false, false, false
 	}
 	return ent.ip, true, true, false
+}
+
+func (c *proxyResolveDNSPinCache) recordSpeculativeCooldownLocked(key string, now time.Time) {
+	if key == "" {
+		return
+	}
+	if c.prefetchCooldown == nil {
+		c.prefetchCooldown = make(map[string]time.Time)
+	}
+	if len(c.prefetchCooldown) >= resolveDNSSpeculativeCooldownMax {
+		for k, until := range c.prefetchCooldown {
+			if !now.Before(until) {
+				delete(c.prefetchCooldown, k)
+			}
+		}
+		if len(c.prefetchCooldown) >= resolveDNSSpeculativeCooldownMax {
+			var oldestKey string
+			var oldestUntil time.Time
+			for k, until := range c.prefetchCooldown {
+				if oldestKey == "" || until.Before(oldestUntil) {
+					oldestKey, oldestUntil = k, until
+				}
+			}
+			if oldestKey != "" {
+				delete(c.prefetchCooldown, oldestKey)
+			}
+		}
+	}
+	c.prefetchCooldown[key] = now.Add(resolveDNSSpeculativeCooldown)
+}
+
+func (c *proxyResolveDNSPinCache) clearSpeculativeCooldown(key string) {
+	if c == nil || key == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.prefetchCooldown, key)
+	c.mu.Unlock()
+}
+
+func (c *proxyResolveDNSPinCache) shouldSkipSpeculativePrefetch(key string, now time.Time) bool {
+	if c == nil || key == "" {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if until, ok := c.prefetchCooldown[key]; ok {
+		if now.Before(until) {
+			return true
+		}
+		delete(c.prefetchCooldown, key)
+	}
+	ent, ok := c.entries[key]
+	if !ok {
+		return false
+	}
+	if ent.negative {
+		if !now.After(ent.expires) {
+			return true
+		}
+		delete(c.entries, key)
+		return false
+	}
+	if !ent.ip.IsValid() {
+		return false
+	}
+	if !now.After(ent.expires) {
+		return true
+	}
+	// An expired speculative entry that was never consumed by UDP indicates a
+	// TCP-only domain; cool it down rather than repeating speculative lookups.
+	if ent.speculative {
+		delete(c.entries, key)
+		c.recordSpeculativeCooldownLocked(key, now)
+		return true
+	}
+	// A consumed entry in its stale window can be refreshed on real UDP demand,
+	// or still holds a valid stale IP; no need for a speculative TCP prefetch.
+	if !now.After(ent.staleUntil) {
+		return true
+	}
+	delete(c.entries, key)
+	return false
+}
+
+func (c *proxyResolveDNSPinCache) needsHotRenewal(key string, now time.Time) bool {
+	if c == nil || key == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.entries[key]
+	if !ok || ent.negative || ent.speculative || ent.refreshing || !ent.ip.IsValid() || ent.freshTTL <= 0 {
+		return false
+	}
+	remaining := ent.expires.Sub(now)
+	if remaining <= 0 {
+		return false
+	}
+	window := ent.freshTTL / 5
+	if window < resolveDNSHotRenewMinWindow {
+		window = resolveDNSHotRenewMinWindow
+	}
+	if window >= ent.freshTTL {
+		return false
+	}
+	return remaining <= window
 }
 
 func (c *proxyResolveDNSPinCache) lookupFreshOrStale(key string, now time.Time) (ip netip.Addr, stale bool, ok bool) {
@@ -525,7 +643,9 @@ func (c *proxyResolveDNSPinCache) storeIfUnset(key string, ip netip.Addr, now ti
 		ip:         ip,
 		expires:    now.Add(fresh),
 		staleUntil: now.Add(fresh + consts.ResolveDNSStaleTTL),
+		freshTTL:   fresh,
 	}
+	delete(c.prefetchCooldown, key)
 }
 
 func (c *proxyResolveDNSPinCache) evictForInsertLocked(now time.Time, speculative bool) bool {
@@ -535,6 +655,9 @@ func (c *proxyResolveDNSPinCache) evictForInsertLocked(now time.Time, speculativ
 	for k, ent := range c.entries {
 		if now.After(ent.staleUntil) {
 			delete(c.entries, k)
+			if ent.speculative {
+				c.recordSpeculativeCooldownLocked(k, now)
+			}
 		}
 	}
 	if len(c.entries) < resolveDNSPinCacheMax {
@@ -553,6 +676,9 @@ func (c *proxyResolveDNSPinCache) evictForInsertLocked(now time.Time, speculativ
 	}
 	if victim == "" {
 		return false
+	}
+	if ent, ok := c.entries[victim]; ok && ent.speculative {
+		c.recordSpeculativeCooldownLocked(victim, now)
 	}
 	delete(c.entries, victim)
 	return true
@@ -600,6 +726,10 @@ func (c *proxyResolveDNSPinCache) storeCandidate(key string, ip netip.Addr, now 
 		speculative: speculative,
 		expires:     now.Add(fresh),
 		staleUntil:  now.Add(fresh + consts.ResolveDNSStaleTTL),
+		freshTTL:    fresh,
+	}
+	if !speculative {
+		delete(c.prefetchCooldown, key)
 	}
 }
 
@@ -743,6 +873,7 @@ func (c *ControlPlane) applyProxyResolveDNS(ctx context.Context, p *proxyDialPar
 	}
 	preferV6 := p.Dest.Addr().Is6() && !p.Dest.Addr().Is4In6()
 	key := resolveDNSResultKey(res, domain, preferV6)
+	c.resolveDNSPins.clearSpeculativeCooldown(key)
 	now := time.Now()
 	if cachedIP, stale, hit, negative := c.resolveDNSPins.lookupPin(key, now); hit {
 		if negative {
@@ -763,6 +894,13 @@ func (c *ControlPlane) applyProxyResolveDNS(ctx context.Context, p *proxyDialPar
 			}
 		} else {
 			c.resolveDNSPins.metrics.hits.Add(1)
+			if c.resolveDNSPins.needsHotRenewal(key, now) && c.resolveDNSPins.tryMarkStaleRefresh(key) {
+				if allow, halfOpen := res.Dialer.AllowResolveDNS(now); allow {
+					c.refreshProxyResolveDNSResult(res, domain, preferV6, halfOpen, false)
+				} else {
+					c.resolveDNSPins.clearRefreshing(key)
+				}
+			}
 		}
 		c.pinProxyResolveDNSTarget(res, cachedIP, p.Dest.Port())
 		res.ResolveDNSPinned = true

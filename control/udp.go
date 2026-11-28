@@ -1210,6 +1210,9 @@ getNew:
 				if c.shouldRejectProxiedQuic(res.Dialer, quicIdentified) {
 					return nil, ErrQuicAdministrativelyProhibited
 				}
+				if isBuiltinBlockUdpSelection(res) {
+					return nil, errUdpBlocked
+				}
 				if shouldRejectNewUdpDialSelection(res) {
 					if res.Outbound != nil {
 						res.Outbound.HandleNoAliveDialer(
@@ -1264,8 +1267,13 @@ getNew:
 				return nil
 			}
 			if stderrors.Is(err, ob.ErrNoAliveDialer) || stderrors.Is(err, ErrEndpointFailed) ||
-				stderrors.Is(err, errUdpEndpointAdmissionClosed) {
-				// Already emitted a rate-limited diagnostic log above, or hit negative cache.
+				stderrors.Is(err, errUdpEndpointAdmissionClosed) || stderrors.Is(err, errUdpBlocked) {
+				// Already emitted a rate-limited diagnostic log above, hit negative cache,
+				// or matched an explicit block outbound policy.
+				return nil
+			}
+			if c.ctx != nil && c.ctx.Err() != nil &&
+				(stderrors.Is(err, net.ErrClosed) || stderrors.Is(err, context.Canceled)) {
 				return nil
 			}
 			if c.allowConnectionErrorLog(now) {
@@ -1300,6 +1308,7 @@ getNew:
 	dialTarget = ue.dialTargetForWrite(realDst)
 
 	for packetIndex < len(payloads) {
+		c.maybeSendUDPPmtudHint(ue, payloads[packetIndex], realSrc, realDst, dialTarget, nowNano)
 		_, err = flowDecision.writeToVisible(ue, payloads[packetIndex], dialTarget, realDst)
 		if err != nil {
 			if isUdpEndpointWriteTolerated(err) {

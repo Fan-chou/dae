@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -472,6 +473,10 @@ func (m *reloadManager) startControlPlaneRetirement(
 			successor.RunReloadRetirementCleanup(staleBeforeNs)
 		}
 		supervisor.markRetirementComplete(task.generation)
+		// Return freed pages from the retired control plane and routing tables
+		// to the OS promptly so memory-constrained routers do not retain two
+		// generations of RSS after reload.
+		debug.FreeOSMemory()
 		if log != nil {
 			log.Warnln("[Reload] Retired old control plane")
 		}

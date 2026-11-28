@@ -54,6 +54,16 @@ const (
 	// Inner TCP handshake on UDP/QUIC outbounds is local stream-open, often
 	// ~1ms. Ignore those samples so the TCP-slot baseline tracks probe RTT.
 	nodeHealthUDPTransportMinBaseline = 10 * time.Millisecond
+	// Handshake observation ignores sub-10ms local/pooled stream opens (e.g.
+	// AnyTLS session reuse) and requires a meaningful absolute increase over
+	// baseline before requesting an on-demand probe.
+	nodeHealthHandshakeMinSample   = 10 * time.Millisecond
+	nodeHealthHandshakeMinDelta    = 80 * time.Millisecond
+	// Origin TTFB includes proxy RTT plus origin handshake and first response
+	// generation; compare against probe RTT with both relative and absolute
+	// headroom so healthy low-RTT nodes are not flagged as slow_first_byte.
+	nodeHealthTTFBSlowFactor  = 2.0
+	nodeHealthTTFBMinHeadroom = 80 * time.Millisecond
 	nodeHealthMaxStepUp               = 1.25
 	nodeHealthLossPenaltyScale        = 2000 * time.Millisecond
 	nodeHealthDegradePenalty          = 500 * time.Millisecond
@@ -342,13 +352,18 @@ func (h *nodeHealth) observeProbe(idx int, success bool, latency time.Duration, 
 // Business dial duration is not an HTTP probe RTT. Keep its baseline private;
 // it may request a probe but must neither degrade nor recover node health.
 func (h *nodeHealth) observeHandshake(idx int, sample time.Duration) bool {
+	if sample < nodeHealthHandshakeMinSample {
+		return false
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if idx < 0 || idx >= len(h.handshakes) || sample <= 0 {
+	if idx < 0 || idx >= len(h.handshakes) {
 		return false
 	}
 	s := &h.handshakes[idx]
-	slow := s.baselineSamples >= nodeHealthBaselineMinN && sample > time.Duration(float64(s.baseline)*h.tcpSlowFactor(idx))
+	slow := s.baselineSamples >= nodeHealthBaselineMinN &&
+		sample > time.Duration(float64(s.baseline)*h.tcpSlowFactor(idx)) &&
+		sample-s.baseline >= nodeHealthHandshakeMinDelta
 	if slow {
 		s.rttSlowStreak++
 	} else {
@@ -392,13 +407,27 @@ func (h *nodeHealth) ttfbSlow(idx int, ttfb time.Duration) bool {
 	if slot == nil {
 		return false
 	}
+	// Prefer the active-probe end-to-end RTT baseline over the private
+	// business-dial handshake baseline, because pooled/0-RTT transports
+	// (AnyTLS, Shadowsocks) finish local Dial far faster than origin TTFB.
 	base := slot
-	if h.handshakes[idx].baselineSamples >= nodeHealthBaselineMinN {
+	if base.baselineSamples < nodeHealthBaselineMinN &&
+		h.handshakes[idx].baselineSamples >= nodeHealthBaselineMinN &&
+		h.handshakes[idx].baseline >= nodeHealthHandshakeMinSample {
 		base = &h.handshakes[idx]
 	}
-	return base.baselineSamples >= nodeHealthBaselineMinN &&
-		base.baseline > 0 &&
-		ttfb > time.Duration(float64(base.baseline)*h.tcpSlowFactor(idx))
+	if base.baselineSamples < nodeHealthBaselineMinN || base.baseline <= 0 {
+		return false
+	}
+	factor := nodeHealthTTFBSlowFactor
+	if h.relaxedTCP(idx) && nodeHealthUDPTransportDegradeFactor > factor {
+		factor = nodeHealthUDPTransportDegradeFactor
+	}
+	threshold := time.Duration(float64(base.baseline) * factor)
+	if minThreshold := base.baseline + nodeHealthTTFBMinHeadroom; minThreshold > threshold {
+		threshold = minThreshold
+	}
+	return ttfb > threshold
 }
 
 func (h *nodeHealth) tcpSlowFactor(idx int) float64 {
