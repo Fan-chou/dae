@@ -21,8 +21,12 @@ import (
 // prefix but LookBack finds no name. Fail-closed: never dial the fake address.
 var ErrUnnamedFakeIP = errors.New("unnamed FakeIP")
 
-const unnamedFakeIPLogInterval = time.Minute
-const unnamedFakeIPLogBuckets = 256
+const (
+	unnamedFakeIPLogInterval    = time.Minute
+	unnamedFakeIPLogMaxInterval = 30 * time.Minute
+	unnamedFakeIPLogResetAfter  = 2 * unnamedFakeIPLogMaxInterval
+	unnamedFakeIPLogBuckets     = 256
+)
 
 var (
 	unnamedFakeIPUDPHits atomic.Uint64
@@ -30,9 +34,10 @@ var (
 )
 
 type unnamedFakeIPLogSlot struct {
-	addr     netip.Addr
-	lastUnix int64
-	hits     uint64
+	addr       netip.Addr
+	lastAt     time.Time
+	interval   time.Duration
+	suppressed uint64
 }
 
 type unnamedFakeIPLogGate struct {
@@ -47,24 +52,59 @@ func unnamedFakeIPLogBucket(addr netip.Addr) uint32 {
 	return sum.Sum32() % unnamedFakeIPLogBuckets
 }
 
-func (g *unnamedFakeIPLogGate) allow(addr netip.Addr, now time.Time) (hits uint64, ok bool) {
+func nextUnnamedFakeIPLogInterval(current time.Duration) time.Duration {
+	if current <= 0 {
+		return unnamedFakeIPLogInterval
+	}
+	next := current * 2
+	if next > unnamedFakeIPLogMaxInterval {
+		return unnamedFakeIPLogMaxInterval
+	}
+	return next
+}
+
+// allow rate-limits repeated unnamed FakeIP warnings per bucket with exponential
+// backoff for persistent destinations. When allowed, hits reports the total
+// occurrences since the previous emitted log (including the current one), and
+// interval reports the cooldown applied until the next emission.
+func (g *unnamedFakeIPLogGate) allow(addr netip.Addr, now time.Time) (hits uint64, interval time.Duration, ok bool) {
 	if !addr.IsValid() {
-		return 0, true
+		return 1, 0, true
 	}
 	idx := unnamedFakeIPLogBucket(addr)
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	slot := &g.slots[idx]
-	nowUnix := now.UnixNano()
-	if slot.lastUnix != 0 && nowUnix-slot.lastUnix < int64(unnamedFakeIPLogInterval) {
-		slot.hits++
-		return slot.hits, false
+	if !slot.lastAt.IsZero() {
+		cooldown := slot.interval
+		if cooldown <= 0 {
+			cooldown = unnamedFakeIPLogInterval
+		}
+		elapsed := now.Sub(slot.lastAt)
+		if elapsed < cooldown {
+			slot.suppressed++
+			return slot.suppressed + 1, cooldown, false
+		}
+		if slot.addr == addr {
+			hits = slot.suppressed + 1
+			if elapsed >= unnamedFakeIPLogResetAfter {
+				interval = unnamedFakeIPLogInterval
+			} else {
+				interval = nextUnnamedFakeIPLogInterval(cooldown)
+			}
+			slot.lastAt = now
+			slot.interval = interval
+			slot.suppressed = 0
+			return hits, interval, true
+		}
 	}
+
 	slot.addr = addr
-	slot.lastUnix = nowUnix
-	slot.hits = 1
-	return slot.hits, true
+	slot.lastAt = now
+	slot.interval = unnamedFakeIPLogInterval
+	slot.suppressed = 0
+	return 1, slot.interval, true
 }
 
 var unnamedFakeIPLogs unnamedFakeIPLogGate
@@ -82,11 +122,11 @@ func (c *ControlPlane) logUnnamedFakeIP(proto string, src, dst netip.AddrPort, e
 	} else {
 		unnamedFakeIPTCPHits.Add(1)
 	}
-	hits, ok := unnamedFakeIPLogs.allow(dst.Addr(), time.Now())
-	if c == nil || c.log == nil || !ok {
+	if c == nil || c.log == nil || !c.log.IsLevelEnabled(logrus.WarnLevel) {
 		return
 	}
-	if !c.log.IsLevelEnabled(logrus.WarnLevel) {
+	hits, interval, ok := unnamedFakeIPLogs.allow(dst.Addr(), time.Now())
+	if !ok {
 		return
 	}
 	fields := logrus.Fields{
@@ -97,6 +137,9 @@ func (c *ControlPlane) logUnnamedFakeIP(proto string, src, dst netip.AddrPort, e
 		"dport":     dst.Port(),
 		"hit_count": hits,
 		"error":     err.Error(),
+	}
+	if interval > 0 {
+		fields["log_interval"] = interval.String()
 	}
 	if store := c.fakeIPStore(); store != nil {
 		active, _ := store.Prefixes()
