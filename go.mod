@@ -114,21 +114,15 @@ require (
 // Use optimized quic-go with B-tree node pooling + upstream cherry-picks on enhanced-with-fixes baseline.
 // Published fork includes cancellable DATAGRAMs, queue observations, MTU-safe Initial packets,
 // sliding CRYPTO buffer limits, strict old-key phase checks, flow-control-aware stream scheduling,
-// zero-window DATA_BLOCKED signaling, and peer max_datagram_frame_size enforcement.
-replace github.com/olicesx/quic-go => github.com/Fan-chou/quic-go v0.0.0-20261128021935-7a14f5c5bc31
+// zero-window DATA_BLOCKED signaling, peer max_datagram_frame_size enforcement, and
+// CongestionControlFactory + detailed congestion/ECN/neutered-packet ackhandler signaling.
+replace github.com/olicesx/quic-go => github.com/Fan-chou/quic-go v0.0.0-20261129050828-f3e2a84ab069
 
 //replace github.com/cilium/ebpf v0.22.0
 //replace github.com/daeuniverse/dae-config-dist/go/dae_config => /path/to/antlrProjects/dae-config/build/go/dae_config
 
 // Published outbound includes UDP lifecycle fixes, actual reply peer attribution,
-// explicit BBR supply state, opt-in TCP MSS and verified UDP recovery capabilities.
-// The current pin adds the upstream Vision TLS 1.3 framing and DirectCopy
-// transition fix, bounds the ServerHello session_id_len in the Vision filter
-// (a hostile length used to panic), and returns the simple-obfs first-request
-// build error instead of dereferencing a nil request. hysteria2 with UDP port
-// hopping over a proxied underlay no longer advertises an OOB/SyscallConn
-// surface it cannot back, which used to abort the quic-go dial. It also carries
-// the SS2022 UDP replay-window shift fix, the hysteria2 FastOpen deadline
-// handling, the VMess request padding fill (pool residue used to be sent) and
-// the REALITY spiderX parse-error handling.
-replace github.com/daeuniverse/outbound => github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261128022514-5efd32b89011
+// explicit BBR supply state, opt-in TCP MSS, verified UDP recovery capabilities,
+// Vision/simple-obfs/SS2022/VMess/REALITY/hysteria2 fixes, and the shared
+// pkg/congestion package with adaptive BBRv3 default across QUIC protocols.
+replace github.com/daeuniverse/outbound => github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261129051044-3c621644d2c6
