@@ -580,8 +580,10 @@ func (c *ControlPlane) handleRetainedUDPEndpoint(data []byte, src, realDst netip
 	if identified || flowDecision.HasConfirmedQuicState() || ue.SniffedDomain != "" {
 		ue.UpdateNatTimeout(QuicNatTimeout)
 	}
+	dialTarget := ue.dialTargetForWrite(realDst)
 	ue.TrackUdpConnStateTuplePair(src, realDst)
-	_, err := flowDecision.writeToVisible(ue, data, ue.dialTargetForWrite(realDst), realDst)
+	c.maybeSendUDPPmtudHint(ue, data, src, realDst, dialTarget, 0)
+	_, err := flowDecision.writeToVisible(ue, data, dialTarget, realDst)
 	if err != nil {
 		if isUdpEndpointWriteTolerated(err) {
 			// Transient write failure: drop the datagram, keep the session.
@@ -827,6 +829,7 @@ func (c *ControlPlane) handlePktOwned(lConn *net.UDPConn, data []byte, src, real
 				}
 
 				ue.TrackUdpConnStateTuplePair(realSrc, realDst)
+				c.maybeSendUDPPmtudHint(ue, data, realSrc, realDst, dialTarget, nowNano)
 				_, err = flowDecision.writeToVisible(ue, data, dialTarget, realDst)
 				if err == nil {
 					c.recordUploadTraffic(int64(len(data)))

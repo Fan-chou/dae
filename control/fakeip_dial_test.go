@@ -1299,3 +1299,98 @@ func TestResolveDNSPinWaitCancellationKeepsSharedLookup(t *testing.T) {
 		t.Fatalf("shared lookup: %s %v", ip, err)
 	}
 }
+
+func TestApplyProxyResolveDNSHotRenewalQueriesAndClearsRefreshing(t *testing.T) {
+	d := newTestEndpointDialer()
+	d.SetResolveDNS(netip.MustParseAddrPort("8.8.8.8:53"))
+	cp := testDialControlPlane(newTestFixedOutboundGroup(d))
+
+	t.Run("success refreshes fresh entry and clears refreshing", func(t *testing.T) {
+		key := resolveDNSResultKey(&proxyDialResult{Dialer: d, Mark: cp.soMarkFromDae}, "hot-renew-ok.example", false)
+		now := time.Now()
+		oldIP := netip.MustParseAddr("198.51.100.1")
+		newIP := netip.MustParseAddr("198.51.100.2")
+		cp.resolveDNSPins.mu.Lock()
+		cp.resolveDNSPins.entries = map[string]proxyResolveDNSPin{
+			key: {
+				ip:         oldIP,
+				expires:    now.Add(10 * time.Second),
+				staleUntil: now.Add(5 * time.Minute),
+				freshTTL:   100 * time.Second,
+			},
+		}
+		cp.resolveDNSPins.mu.Unlock()
+
+		var calls atomic.Int32
+		prev := resolveIPViaDialer
+		resolveIPViaDialer = func(context.Context, netproxy.Dialer, netip.AddrPort, string, uint16, string) ([]netip.Addr, time.Duration, error) {
+			calls.Add(1)
+			return []netip.Addr{newIP}, 60 * time.Second, nil
+		}
+		t.Cleanup(func() { resolveIPViaDialer = prev })
+
+		param := &proxyDialParam{
+			Outbound: consts.OutboundUserDefinedMin,
+			Domain:   "hot-renew-ok.example",
+			Src:      netip.MustParseAddrPort("192.0.2.10:40000"),
+			Dest:     netip.MustParseAddrPort("198.51.100.20:443"),
+			Network:  "udp",
+		}
+		res, err := cp.chooseProxyDialer(context.Background(), param)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.DialTarget != "198.51.100.1:443" {
+			t.Fatalf("DialTarget = %q, want cached 198.51.100.1:443", res.DialTarget)
+		}
+
+		waitForCondition(t, 2*time.Second, "hot renewal updates entry and clears refreshing", func() bool {
+			cp.resolveDNSPins.mu.Lock()
+			ent := cp.resolveDNSPins.entries[key]
+			cp.resolveDNSPins.mu.Unlock()
+			return calls.Load() == 1 && ent.ip == newIP && !ent.refreshing && ent.expires.After(now.Add(30*time.Second))
+		})
+	})
+
+	t.Run("failure clears refreshing so stale refresh is not stuck", func(t *testing.T) {
+		key := resolveDNSResultKey(&proxyDialResult{Dialer: d, Mark: cp.soMarkFromDae}, "hot-renew-fail.example", false)
+		now := time.Now()
+		oldIP := netip.MustParseAddr("198.51.100.3")
+		cp.resolveDNSPins.mu.Lock()
+		cp.resolveDNSPins.entries = map[string]proxyResolveDNSPin{
+			key: {
+				ip:         oldIP,
+				expires:    now.Add(10 * time.Second),
+				staleUntil: now.Add(5 * time.Minute),
+				freshTTL:   100 * time.Second,
+			},
+		}
+		cp.resolveDNSPins.mu.Unlock()
+
+		var calls atomic.Int32
+		prev := resolveIPViaDialer
+		resolveIPViaDialer = func(context.Context, netproxy.Dialer, netip.AddrPort, string, uint16, string) ([]netip.Addr, time.Duration, error) {
+			calls.Add(1)
+			return nil, 0, netutils.ErrResolveTimeout
+		}
+		t.Cleanup(func() { resolveIPViaDialer = prev })
+
+		param := &proxyDialParam{
+			Outbound: consts.OutboundUserDefinedMin,
+			Domain:   "hot-renew-fail.example",
+			Src:      netip.MustParseAddrPort("192.0.2.10:40001"),
+			Dest:     netip.MustParseAddrPort("198.51.100.21:443"),
+			Network:  "udp",
+		}
+		if _, err := cp.chooseProxyDialer(context.Background(), param); err != nil {
+			t.Fatal(err)
+		}
+
+		waitForCondition(t, 2*time.Second, "failed hot renewal clears refreshing", func() bool {
+			cp.resolveDNSPins.mu.Lock()
+			ent := cp.resolveDNSPins.entries[key]
+			cp.resolveDNSPins.mu.Unlock()
+			return calls.Load() >= 1 && ent.ip == oldIP && !ent.refreshing
+		})
+	})
+}

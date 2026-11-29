@@ -19,6 +19,7 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/sirupsen/logrus"
 )
@@ -26,11 +27,21 @@ import (
 type sizedPacketConnStub struct {
 	netproxy.PacketConn
 	maxPayload int
+	writes     atomic.Int32
 }
 
 func (s *sizedPacketConnStub) MaxUnfragmentedPayload(string) int {
 	return s.maxPayload
 }
+
+func (s *sizedPacketConnStub) WriteTo(b []byte, _ string) (int, error) {
+	s.writes.Add(1)
+	return len(b), nil
+}
+
+func (s *sizedPacketConnStub) SetWriteDeadline(time.Time) error { return nil }
+
+func (s *sizedPacketConnStub) Close() error { return nil }
 
 func TestBuildICMPPacketTooBigPackets(t *testing.T) {
 	client4 := netip.MustParseAddrPort("192.168.124.10:51000")
@@ -254,4 +265,110 @@ func TestResolveDNSSpeculativeCooldownAndHotRenewal(t *testing.T) {
 	if !cache.needsHotRenewal(hotKey, now.Add(85*time.Second)) {
 		t.Fatal("consumed hot entry within last 20% TTL should trigger renewal")
 	}
+}
+
+func TestUDPPmtudHintRunsOnFastPathAndRetainedEndpoint(t *testing.T) {
+	d := newTestEndpointDialer()
+	group := newTestFixedOutboundGroup(d)
+	cp := testDialControlPlane(group)
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	cp.log = logger
+
+	src := netip.MustParseAddrPort("192.168.124.50:51234")
+	dst := netip.MustParseAddrPort("1.1.1.1:443")
+	smallPkt := make([]byte, 1000)
+	oversizedPkt := make([]byte, 1400)
+
+	t.Run("fast path sniffed endpoint", func(t *testing.T) {
+		conn := &sizedPacketConnStub{maxPayload: 1200}
+		key := UdpEndpointKey{Src: src, Dst: dst}
+		ue := &UdpEndpoint{
+			conn:          conn,
+			Dialer:        d,
+			Outbound:      group,
+			SniffedDomain: "pmtud-fast.example",
+			DialTarget:    "pmtud-fast.example:443",
+			NatTimeout:    time.Minute,
+			poolRef:       DefaultUdpEndpointPool,
+			poolKey:       key,
+		}
+		ue.RefreshTtl()
+		shard := DefaultUdpEndpointPool.shardFor(key)
+		shard.mu.Lock()
+		DefaultUdpEndpointPool.setShardEntryLocked(shard, key, ue)
+		shard.mu.Unlock()
+		t.Cleanup(func() {
+			shard := DefaultUdpEndpointPool.shardFor(key)
+			shard.mu.Lock()
+			DefaultUdpEndpointPool.deleteShardEntryLocked(shard, key)
+			shard.mu.Unlock()
+		})
+
+		rr := &bpfRoutingResult{Outbound: uint8(consts.OutboundUserDefinedMin)}
+		flowSmall := ClassifyUdpFlow(src, dst, smallPkt)
+		if err := cp.handlePktOwned(nil, smallPkt, src, dst, rr, flowSmall, true, ue, key, true); err != nil {
+			t.Fatalf("small fast-path packet failed: %v", err)
+		}
+		if got := ue.pmtudHintsSent.Load(); got != 0 {
+			t.Fatalf("small fast-path packet sent %d PMTUD hints, want 0", got)
+		}
+
+		flowLarge := ClassifyUdpFlow(src, dst, oversizedPkt)
+		if err := cp.handlePktOwned(nil, oversizedPkt, src, dst, rr, flowLarge, true, ue, key, true); err != nil {
+			t.Fatalf("oversized fast-path packet failed: %v", err)
+		}
+		if got := ue.pmtudHintsSent.Load(); got != 1 {
+			t.Fatalf("oversized fast-path packet sent %d PMTUD hints, want 1", got)
+		}
+		if got := conn.writes.Load(); got != 2 {
+			t.Fatalf("fast-path conn writes = %d, want 2", got)
+		}
+	})
+
+	t.Run("retained reload endpoint", func(t *testing.T) {
+		m := NewSessionManager(context.Background())
+		t.Cleanup(func() { _ = m.Close() })
+		cp.sessionManager = m
+
+		conn := &sizedPacketConnStub{maxPayload: 1200}
+		ue := &UdpEndpoint{
+			conn:          conn,
+			Dialer:        d,
+			Outbound:      group,
+			SniffedDomain: "pmtud-retained.example",
+			DialTarget:    "pmtud-retained.example:443",
+			NatTimeout:    time.Minute,
+			poolKey:       UdpEndpointKey{Src: src, Dst: dst},
+		}
+		ue.RefreshTtl()
+		staleFlow := &UDPFlowRuntime{
+			manager:  m,
+			endpoint: ue,
+			binding:  UdpFlowBinding{Route: UdpRouteBinding{PolicyEpoch: routing.PolicyEpoch(1)}},
+		}
+		m.generationsMu.Lock()
+		m.appendUDPFlowSourceLocked(src, staleFlow)
+		m.generationsMu.Unlock()
+
+		rr := &bpfRoutingResult{Outbound: uint8(consts.OutboundUserDefinedMin)}
+		handled, err := cp.handleRetainedUDPEndpoint(smallPkt, src, dst, rr, ClassifyUdpFlow(src, dst, smallPkt))
+		if !handled || err != nil {
+			t.Fatalf("small retained packet handled=%v err=%v", handled, err)
+		}
+		if got := ue.pmtudHintsSent.Load(); got != 0 {
+			t.Fatalf("small retained packet sent %d PMTUD hints, want 0", got)
+		}
+
+		handled, err = cp.handleRetainedUDPEndpoint(oversizedPkt, src, dst, rr, ClassifyUdpFlow(src, dst, oversizedPkt))
+		if !handled || err != nil {
+			t.Fatalf("oversized retained packet handled=%v err=%v", handled, err)
+		}
+		if got := ue.pmtudHintsSent.Load(); got != 1 {
+			t.Fatalf("oversized retained packet sent %d PMTUD hints, want 1", got)
+		}
+		if got := conn.writes.Load(); got != 2 {
+			t.Fatalf("retained conn writes = %d, want 2", got)
+		}
+	})
 }

@@ -17,6 +17,7 @@ on:
     branches:
       - main
       - kdae
+      - fdae
     paths:
       - "**/*.c"
       - "**/*.h"
@@ -32,6 +33,38 @@ on:
 permissions: read-all
 
 jobs:
+  bpf_strict_alignment:
+    name: BPF Strict Alignment Verifier
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d632683dd7b4114ad314bca15554477dd762a938 # v4.2.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Go 1.27
+        uses: ./.github/actions/setup-kdae-go
+        with:
+          go-version: "1.27"
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang-18 llvm-18 iproute2 iputils-ping
+
+      - name: Verify strict-alignment BPF loading
+        run: |
+          git submodule update --init
+          sudo --preserve-env=PATH,HOME,GOROOT,GOPATH,GOMODCACHE,GOCACHE,GOTOOLCHAIN,GOEXPERIMENT \
+            CLANG=clang-18 make ebpf \
+            || (echo "Run 'make ebpf' locally to investigate failures"; exit 1)
+          sudo --preserve-env=PATH,HOME,GOROOT,GOPATH,GOMODCACHE,GOCACHE,GOTOOLCHAIN,GOEXPERIMENT \
+            go test -v -count=1 ./control -run TestProductionProgramsLoadStrictAlignment \
+            || (echo "Strict-alignment BPF load verification failed"; exit 1)
+
   bpf_tests:
     name: BPF Unit Test
     runs-on: ubuntu-latest

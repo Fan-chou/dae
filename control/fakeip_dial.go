@@ -887,7 +887,7 @@ func (c *ControlPlane) applyProxyResolveDNS(ctx context.Context, p *proxyDialPar
 			c.resolveDNSPins.metrics.staleHits.Add(1)
 			if c.resolveDNSPins.tryMarkStaleRefresh(key) {
 				if allow, halfOpen := res.Dialer.AllowResolveDNS(now); allow {
-					c.refreshProxyResolveDNSResult(res, domain, preferV6, halfOpen, true)
+					c.refreshProxyResolveDNSResult(res, domain, preferV6, halfOpen, true, false)
 				} else {
 					c.resolveDNSPins.clearRefreshing(key)
 				}
@@ -896,7 +896,7 @@ func (c *ControlPlane) applyProxyResolveDNS(ctx context.Context, p *proxyDialPar
 			c.resolveDNSPins.metrics.hits.Add(1)
 			if c.resolveDNSPins.needsHotRenewal(key, now) && c.resolveDNSPins.tryMarkStaleRefresh(key) {
 				if allow, halfOpen := res.Dialer.AllowResolveDNS(now); allow {
-					c.refreshProxyResolveDNSResult(res, domain, preferV6, halfOpen, false)
+					c.refreshProxyResolveDNSResult(res, domain, preferV6, halfOpen, true, true)
 				} else {
 					c.resolveDNSPins.clearRefreshing(key)
 				}
@@ -1024,7 +1024,7 @@ func (c *ControlPlane) lookupProxyResolveDNSPinWithProbe(ctx context.Context, re
 			}
 			if stale && c.resolveDNSPins.tryMarkStaleRefresh(key) {
 				if allow, probeHalfOpen := res.Dialer.AllowResolveDNS(time.Now()); allow {
-					c.refreshProxyResolveDNSResult(res, domain, preferV6, probeHalfOpen, true)
+					c.refreshProxyResolveDNSResult(res, domain, preferV6, probeHalfOpen, true, false)
 				} else {
 					c.resolveDNSPins.clearRefreshing(key)
 				}
@@ -1097,10 +1097,10 @@ func (c *ControlPlane) lookupProxyResolveDNSPinWithProbe(ctx context.Context, re
 }
 
 func (c *ControlPlane) refreshProxyResolveDNSPin(d *dialer.Dialer, mark uint32, domain string, preferV6 bool) {
-	c.refreshProxyResolveDNSResult(&proxyDialResult{Dialer: d, Mark: mark}, domain, preferV6, false, false)
+	c.refreshProxyResolveDNSResult(&proxyDialResult{Dialer: d, Mark: mark}, domain, preferV6, false, false, false)
 }
 
-func (c *ControlPlane) refreshProxyResolveDNSResult(res *proxyDialResult, domain string, preferV6 bool, halfOpen bool, ownsRefreshing bool) {
+func (c *ControlPlane) refreshProxyResolveDNSResult(res *proxyDialResult, domain string, preferV6 bool, halfOpen bool, ownsRefreshing bool, forceRefresh bool) {
 	key := resolveDNSResultKey(res, domain, preferV6)
 	if !c.resolveDNSPins.startBackgroundTask(key, res.Dialer, false) {
 		if ownsRefreshing {
@@ -1118,7 +1118,7 @@ func (c *ControlPlane) refreshProxyResolveDNSResult(res *proxyDialResult, domain
 			defer c.resolveDNSPins.clearRefreshing(key)
 		}
 		v, _, _ := c.resolveDNSPins.sf.Do(key, func() (any, error) {
-			if !halfOpen {
+			if !halfOpen && !forceRefresh {
 				if ip, stale, hit, neg := c.resolveDNSPins.lookupPin(key, time.Now()); hit && !neg && !stale {
 					return resolveDNSFlightResult{ip: ip, queried: false, healthRecorded: false}, nil
 				}
