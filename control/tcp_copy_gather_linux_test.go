@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/dae/component/sniffing"
 )
 
 type gatherTestConn struct {
@@ -404,5 +406,99 @@ func TestGatherWritevPartialRetryAndRawTCPPreference(t *testing.T) {
 	}
 	if writevCalls == 0 || string(p) != "headbody" {
 		t.Fatalf("writev calls=%d output=%q", writevCalls, p)
+	}
+}
+
+func TestConnSnifferGatherWriteContinuesViaUnderlyingTCP(t *testing.T) {
+	inClient, inServer := offloadTCPPair(t)
+	outClient, outServer := offloadTCPPair(t)
+
+	reqHead := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	reqTail := bytes.Repeat([]byte("payload-chunk-"), 1024)
+
+	if _, err := inClient.Write(reqHead); err != nil {
+		t.Fatal(err)
+	}
+
+	sniffer := sniffing.NewConnSniffer(inServer, 2*time.Second)
+	host, err := sniffer.SniffTcp()
+	if err != nil || host != "example.com" {
+		t.Fatalf("SniffTcp = (%q, %v), want (example.com, nil)", host, err)
+	}
+
+	var accounted atomic.Int64
+	copyDone := make(chan error, 1)
+	go func() {
+		_, err, ok := tryRelayGatherWrite(context.Background(), outClient, sniffer, func(n int64) { accounted.Add(n) }, nil)
+		if !ok {
+			copyDone <- errors.New("expected gather write to handle ConnSniffer")
+			return
+		}
+		_ = outClient.CloseWrite()
+		copyDone <- err
+	}()
+
+	if _, err := inClient.Write(reqTail); err != nil {
+		t.Fatal(err)
+	}
+	if err := inClient.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := io.ReadAll(outServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-copyDone; err != nil {
+		t.Fatalf("tryRelayGatherWrite err = %v", err)
+	}
+
+	want := append(append([]byte(nil), reqHead...), reqTail...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("relayed len=%d want=%d", len(got), len(want))
+	}
+	if accounted.Load() != int64(len(want)) {
+		t.Fatalf("accounted=%d want=%d", accounted.Load(), len(want))
+	}
+}
+
+func TestConnSnifferGatherWritePreservesLatchedEOF(t *testing.T) {
+	inClient, inServer := offloadTCPPair(t)
+	outClient, outServer := offloadTCPPair(t)
+
+	reqHead := []byte("GET / HTTP/1.1\r\nHost: eof.example.com\r\n\r\n")
+	if _, err := inClient.Write(reqHead); err != nil {
+		t.Fatal(err)
+	}
+	if err := inClient.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+
+	sniffer := sniffing.NewConnSniffer(inServer, 2*time.Second)
+	host, err := sniffer.SniffTcp()
+	if err != nil || host != "eof.example.com" {
+		t.Fatalf("SniffTcp = (%q, %v), want (eof.example.com, nil)", host, err)
+	}
+
+	copyDone := make(chan error, 1)
+	go func() {
+		n, err, ok := tryRelayGatherWrite(context.Background(), outClient, sniffer, nil, nil)
+		if !ok || n != int64(len(reqHead)) {
+			copyDone <- errors.New("unexpected gather write result")
+			return
+		}
+		_ = outClient.CloseWrite()
+		copyDone <- err
+	}()
+
+	got, err := io.ReadAll(outServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-copyDone; err != nil {
+		t.Fatalf("tryRelayGatherWrite err = %v", err)
+	}
+	if !bytes.Equal(got, reqHead) {
+		t.Fatalf("got=%q want=%q", got, reqHead)
 	}
 }

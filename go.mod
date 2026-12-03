@@ -125,4 +125,4 @@ replace github.com/olicesx/quic-go => github.com/Fan-chou/quic-go v0.0.0-2026112
 // explicit BBR supply state, opt-in TCP MSS, verified UDP recovery capabilities,
 // Vision/simple-obfs/SS2022/VMess/REALITY/hysteria2 fixes, and the shared
 // pkg/congestion package with adaptive BBRv3 default across QUIC protocols.
-replace github.com/daeuniverse/outbound => github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261129072719-189c5fe0306a
+replace github.com/daeuniverse/outbound => github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261203131145-f8c87374a766

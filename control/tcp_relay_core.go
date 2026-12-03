@@ -135,76 +135,105 @@ func (c *relayCore) run(ctx context.Context) error {
 		})
 	}
 
-	// LIFO on return: close watchDone before canceling the derived context,
-	// so a normally completed relay doesn't close already-finished sockets.
+	// LIFO on return: close watchDone before stopping the cancel callback and
+	// canceling the derived context, so a normally completed relay never spawns
+	// a cancel-nudge goroutine or closes already-finished sockets.
 	defer cancel()
-	defer close(watchDone)
-
-	// The watchdog stays alive after ctx cancel so quic-go (hy2/tuic) Reads
-	// that ignore a single SetReadDeadline/Close still get repeated nudges.
-	// Application-idle force-close is optional (idleTimeout > 0); production
-	// leaves it off and relies on kernel TCP keepalive.
-	c.lastActiveNano.Store(time.Now().UnixNano())
 	idleTimeout := c.idleTimeout
-	checkPeriod := c.idleCheckPeriod
-	if checkPeriod <= 0 {
-		checkPeriod = relayIdleCheckInterval
-	}
-	go func() {
-		ctxDone := ctx.Done()
-		ctxCanceled := false
-		ticker := time.NewTicker(checkPeriod)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-watchDone:
-				return
-			case <-ctxDone:
-				if relayDone.Load() {
+	if idleTimeout > 0 {
+		// Application-idle force-close requires a periodic watchdog; after
+		// cancellation it switches into repeated-nudge mode for quic-go Reads.
+		c.lastActiveNano.Store(time.Now().UnixNano())
+		checkPeriod := c.idleCheckPeriod
+		if checkPeriod <= 0 {
+			checkPeriod = relayIdleCheckInterval
+		}
+		defer close(watchDone)
+		go func() {
+			ctxDone := ctx.Done()
+			ctxCanceled := false
+			ticker := time.NewTicker(checkPeriod)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-watchDone:
 					return
-				}
-				// Close once on cancellation, then disable this closed-channel
-				// case so a stuck QUIC relay cannot spin before the next nudge.
-				forceClose()
-				ctxCanceled = true
-				ctxDone = nil
-				ticker.Reset(relayCancelNudgeInterval)
-			case <-ticker.C:
-				if ctxCanceled {
-					// Keep nudging after cancellation — quic-go may need
-					// multiple deadline pokes to unblock a parked Read.
-					nudgeReads()
-					continue
-				}
-				if idleTimeout > 0 && time.Since(time.Unix(0, c.lastActiveNano.Load())) > idleTimeout {
-					// Idle reclaim enters the same nudge mode as external
-					// cancellation; a QUIC Read may survive the first Close.
-					cancel()
+				case <-ctxDone:
+					if relayDone.Load() {
+						return
+					}
+					// Close once on cancellation, then disable this closed-channel
+					// case so a stuck QUIC relay cannot spin before the next nudge.
 					forceClose()
 					ctxCanceled = true
 					ctxDone = nil
 					ticker.Reset(relayCancelNudgeInterval)
+				case <-ticker.C:
+					if ctxCanceled {
+						// Keep nudging after cancellation — quic-go may need
+						// multiple deadline pokes to unblock a parked Read.
+						nudgeReads()
+						continue
+					}
+					if time.Since(time.Unix(0, c.lastActiveNano.Load())) > idleTimeout {
+						// Idle reclaim enters the same nudge mode as external
+						// cancellation; a QUIC Read may survive the first Close.
+						cancel()
+						forceClose()
+						ctxCanceled = true
+						ctxDone = nil
+						ticker.Reset(relayCancelNudgeInterval)
+					}
 				}
 			}
-		}
-	}()
-
-	runDirection := func(dir relayDirection) {
-		// Coalesce activity refreshes to ~4Hz per direction: the watchdog
-		// only needs second-level granularity, and per-chunk atomic stores
-		// on the shared lastActiveNano word showed measurable cross-core
-		// contention under multi-core relaying.
-		var lastRefreshNano int64
-		const refreshInterval = int64(250 * time.Millisecond)
-		onActive := func(_ int64) {
-			now := time.Now().UnixNano()
-			if now-lastRefreshNano < refreshInterval {
+		}()
+	} else {
+		// Default path (idleTimeout <= 0): register an allocation-light AfterFunc
+		// instead of spawning a per-connection goroutine and 30s ticker. Only if
+		// ctx cancels while the relay is still live do we run forceClose and the
+		// periodic quic-go nudge loop until watchDone closes.
+		stopCancelWatch := context.AfterFunc(ctx, func() {
+			if relayDone.Load() {
 				return
 			}
-			lastRefreshNano = now
-			c.lastActiveNano.Store(now)
-			if c.halfClosed.Load() {
-				_ = dir.src.SetReadDeadline(time.Now().Add(c.halfCloseTimeout))
+			forceClose()
+			ticker := time.NewTicker(relayCancelNudgeInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-watchDone:
+					return
+				case <-ticker.C:
+					if relayDone.Load() {
+						return
+					}
+					nudgeReads()
+				}
+			}
+		})
+		defer stopCancelWatch()
+		defer close(watchDone)
+	}
+
+	trackActivity := idleTimeout > 0 || c.halfCloseTimeout > 0
+	runDirection := func(dir relayDirection) {
+		// Coalesce activity refreshes to ~4Hz per direction when idle or
+		// half-close tracking is enabled; omit the callback entirely when
+		// neither timer is armed so the copy hot loop skips time.Now() calls.
+		var onActive func(int64)
+		if trackActivity {
+			var lastRefreshNano int64
+			const refreshInterval = int64(250 * time.Millisecond)
+			onActive = func(_ int64) {
+				now := time.Now().UnixNano()
+				if now-lastRefreshNano < refreshInterval {
+					return
+				}
+				lastRefreshNano = now
+				c.lastActiveNano.Store(now)
+				if c.halfClosed.Load() {
+					_ = dir.src.SetReadDeadline(time.Now().Add(c.halfCloseTimeout))
+				}
 			}
 		}
 		_, err := c.copyEngine.Copy(ctx, dir.dst, dir.src, dir.record, onActive)

@@ -32,6 +32,9 @@ type RoutingMatcher struct {
 	// needs records which fact strings any compiled rule can consume, so the
 	// hot path skips building 128-char binary keys nothing will ever read.
 	needs routingMatcherNeeds
+
+	fakeIPLpmCache      fakeIPLpmHitCache
+	fakeIPDecisionCache fakeIPEligibilityCache
 }
 
 type routingMatcherNeeds struct {

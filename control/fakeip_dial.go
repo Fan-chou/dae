@@ -386,7 +386,7 @@ func parseDialTargetIP(target string) (netip.Addr, error) {
 	return netip.ParseAddr(host)
 }
 
-const resolveDNSPinCacheMax = 1024
+const resolveDNSPinCacheMax = 4096
 
 var (
 	errResolveDNSNoRealIP = stderrors.New("no real IP")

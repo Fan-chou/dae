@@ -29,23 +29,29 @@ type relayPrefixSource interface {
 	TakeRelayPrefix() []byte
 }
 
+type relayCleanUnderlyingSource interface {
+	RelayCleanUnderlying() (net.Conn, error, bool)
+}
+
 // The relay capability interfaces are satisfied structurally, so a signature
 // drift in an implementer is not a compile error on its own — it just makes
 // the type assertion fail and silently changes which relay path runs. These
 // assertions pin the intended set of implementers.
 //
 // sniffing.ConnSniffer is intentionally absent from relayContinuationSource:
-// its remainder must be read through Sniffer.Read, so it stays on
-// relayCopyLoop. See ConnSniffer.CopyRelayRemainder.
+// it only hands off to its underlying conn via RelayCleanUnderlying once
+// sniffing is complete, its buffer is empty, and no sniff error is latched.
 var (
-	_ relaySegmentSource      = (*sniffing.ConnSniffer)(nil)
-	_ relayPrefixSource       = (*sniffing.ConnSniffer)(nil)
-	_ relaySegmentSource      = (*bufioConn)(nil)
-	_ relayContinuationSource = (*bufioConn)(nil)
-	_ relayPrefixSource       = (*bufioConn)(nil)
-	_ relaySegmentSource      = (*prefixedConn)(nil)
-	_ relayContinuationSource = (*prefixedConn)(nil)
-	_ relayPrefixSource       = (*prefixedConn)(nil)
+	_ relaySegmentSource         = (*sniffing.ConnSniffer)(nil)
+	_ relayPrefixSource          = (*sniffing.ConnSniffer)(nil)
+	_ relayCleanUnderlyingSource = (*sniffing.ConnSniffer)(nil)
+	_ relaySegmentSource         = (*bufioConn)(nil)
+	_ relayContinuationSource    = (*bufioConn)(nil)
+	_ relayPrefixSource          = (*bufioConn)(nil)
+	_ relaySegmentSource         = (*prefixedConn)(nil)
+	_ relayContinuationSource    = (*prefixedConn)(nil)
+	_ relayPrefixSource          = (*prefixedConn)(nil)
+	_ relayCleanUnderlyingSource = (*prefixedConn)(nil)
 )
 
 const relayConnChainMaxDepth = 8

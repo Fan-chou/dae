@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/outbound/netproxy"
 )
 
 const (
@@ -88,7 +89,26 @@ func (c *prefixedConn) TakeRelaySegments() [][]byte {
 	return [][]byte{prefix}
 }
 
+func (c *prefixedConn) RelayCleanUnderlying() (net.Conn, error, bool) {
+	if c == nil || c.Conn == nil || c.off < len(c.prefix) {
+		return nil, nil, false
+	}
+	return c.Conn, nil, true
+}
+
 func (c *prefixedConn) CopyRelayRemainder(ctx context.Context, dst io.Writer, buf []byte, record func(int64), onActive func(int64)) (int64, error) {
+	if c == nil {
+		return 0, nil
+	}
+	if c.off >= len(c.prefix) {
+		if dstConn, ok := dst.(netproxy.Conn); ok {
+			if dstTCP, ok := unwrapRelayTCPConn(dstConn); ok {
+				if srcTCP, ok := unwrapRelayTCPConn(c.Conn); ok {
+					return relayFastCopy(ctx, dstTCP, srcTCP, record, onActive)
+				}
+			}
+		}
+	}
 	return relayCopyDirect(ctx, dst, c.Conn, buf, record, onActive)
 }
 

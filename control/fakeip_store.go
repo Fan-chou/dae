@@ -104,11 +104,12 @@ type FakeIPStore struct {
 	names    map[string]fakeIPInternID
 	rev4     map[uint32]fakeIPInternID
 	rev6     map[[16]byte]fakeIPInternID
-	seq      uint64
-	durable  uint64
-	syncErr  error
-	wal      *os.File
-	waiters  map[uint64][]chan struct{}
+	seq            uint64
+	durable        uint64
+	syncErr        error
+	wal            *os.File
+	walSyncRunning bool
+	waiters        map[uint64][]chan struct{}
 	maxLive  int
 	maxBytes int
 	diskOK   bool
@@ -219,6 +220,7 @@ func (s *FakeIPStore) Close() error {
 	defer s.mu.Unlock()
 	s.closed = true
 	s.ready = false
+	s.failUndurableWaitersLocked()
 	if s.wal != nil {
 		_ = s.flushSnapshotLocked()
 		err := s.wal.Close()
@@ -244,6 +246,16 @@ func (s *FakeIPStore) LoadWarning() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.loadWarn
+}
+
+func (s *FakeIPStore) HasActiveInet6() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	has := s.active != nil && s.active.inet6.IsValid() && s.active.inet6.Addr().Is6() && !s.active.inet6.Addr().Is4In6()
+	s.mu.RUnlock()
+	return has
 }
 
 func (s *FakeIPStore) Prefixes() (active []netip.Prefix, retired []netip.Prefix) {
@@ -948,44 +960,71 @@ func (s *FakeIPStore) waiterLocked(seq uint64) chan struct{} {
 	}
 	ch := make(chan struct{})
 	s.waiters[seq] = append(s.waiters[seq], ch)
-	go s.syncWal(seq)
+	if !s.walSyncRunning {
+		s.walSyncRunning = true
+		go s.runWalSyncLoop()
+	}
 	return ch
 }
 
-func (s *FakeIPStore) syncWal(seq uint64) {
-	s.mu.Lock()
-	if s.wal == nil {
-		s.failUndurableWaitersLocked()
+// runWalSyncLoop serializes WAL fdatasync calls so concurrent Assign bursts
+// coalesce into group commits instead of racing parallel fdatasync syscalls.
+func (s *FakeIPStore) runWalSyncLoop() {
+	for {
+		s.mu.Lock()
+		if s.wal == nil || s.closed {
+			s.failUndurableWaitersLocked()
+			s.walSyncRunning = false
+			s.mu.Unlock()
+			return
+		}
+		if s.durable >= s.seq {
+			s.broadcastLocked()
+			s.walSyncRunning = false
+			s.mu.Unlock()
+			return
+		}
+		toSync := s.seq
+		fd := int(s.wal.Fd())
 		s.mu.Unlock()
-		return
-	}
-	if s.durable >= seq {
+
+		err := fakeIPFdatasync(fd)
+
+		s.mu.Lock()
+		if s.wal == nil || s.closed {
+			s.failUndurableWaitersLocked()
+			s.walSyncRunning = false
+			s.mu.Unlock()
+			return
+		}
+		if err != nil {
+			s.syncErr = err
+			s.failUndurableWaitersLocked()
+			s.walSyncRunning = false
+			s.mu.Unlock()
+			return
+		}
+		if s.durable < toSync {
+			s.durable = toSync
+			s.syncErr = nil
+		}
 		s.broadcastLocked()
-		s.mu.Unlock()
-		return
-	}
-	toSync := s.seq
-	fd := int(s.wal.Fd())
-	s.mu.Unlock()
-
-	err := fakeIPFdatasync(fd)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		s.syncErr = err
-		s.failUndurableWaitersLocked()
-		return
-	}
-	if s.durable < toSync {
-		s.durable = toSync
-		s.syncErr = nil
+		if s.seq > s.durable {
+			s.mu.Unlock()
+			continue
+		}
 		if err := s.maybeCompactLocked(); err != nil {
 			// Mapping is already durable; snapshot retry happens on Close.
 			_ = err
 		}
+		if s.seq > s.durable {
+			s.mu.Unlock()
+			continue
+		}
+		s.walSyncRunning = false
+		s.mu.Unlock()
+		return
 	}
-	s.broadcastLocked()
 }
 
 func (s *FakeIPStore) failUndurableWaitersLocked() {

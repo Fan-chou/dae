@@ -87,7 +87,14 @@ func tryRelayGatherWrite(ctx context.Context, dst netproxy.Conn, src netproxy.Co
 	}
 	bufPtr := relayCopyBufferPool.Get().(*[]byte)
 	buf := *bufPtr
-	defer relayCopyBufferPool.Put(bufPtr)
+	bufReturned := false
+	returnBuf := func() {
+		if !bufReturned {
+			bufReturned = true
+			relayCopyBufferPool.Put(bufPtr)
+		}
+	}
+	defer returnBuf()
 
 	var (
 		body    []byte
@@ -139,8 +146,60 @@ func tryRelayGatherWrite(ctx context.Context, dst netproxy.Conn, src netproxy.Co
 		return written + n, err, true
 	}
 
+	if cleanSrc, cleanErr, peeled := peelCleanRelaySource(src); peeled {
+		if cleanErr != nil {
+			if cleanErr == io.EOF {
+				return written, nil, true
+			}
+			return written, cleanErr, true
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return written, cerr, true
+		}
+		if dstTCP, dstOk := unwrapRelayTCPConn(dst); dstOk {
+			if srcTCP, srcOk := unwrapRelayTCPConn(cleanSrc); srcOk {
+				returnBuf()
+				n, err := relayFastCopy(ctx, dstTCP, srcTCP, record, onActive)
+				return written + n, err, true
+			}
+		}
+		n, err := relayCopyLoop(ctx, dst, cleanSrc, buf, record, onActive)
+		return written + n, err, true
+	}
+
 	n, err := relayCopyLoop(ctx, dst, src, buf, record, onActive)
 	return written + n, err, true
+}
+
+func peelCleanRelaySource(src netproxy.Conn) (netproxy.Conn, error, bool) {
+	cur := src
+	peeled := false
+	for range relayConnChainMaxDepth {
+		cleanProvider, ok := cur.(relayCleanUnderlyingSource)
+		if !ok {
+			break
+		}
+		next, err, clean := cleanProvider.RelayCleanUnderlying()
+		if !clean {
+			if !peeled {
+				return nil, nil, false
+			}
+			break
+		}
+		peeled = true
+		if err != nil {
+			return nil, err, true
+		}
+		nextProxy, ok := next.(netproxy.Conn)
+		if !ok {
+			return nil, nil, false
+		}
+		cur = nextProxy
+	}
+	if !peeled {
+		return nil, nil, false
+	}
+	return cur, nil, true
 }
 
 func relayGatherReadKeepsPrefix(src netproxy.Conn, bufferSize int) bool {

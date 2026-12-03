@@ -18,7 +18,7 @@ const (
 	relaySpliceAccountingChunkSize = 256 << 10
 	relaySplicePipeTargetSize      = 256 << 10
 	relaySpliceMaxStep             = relaySplicePipeTargetSize
-	relaySplicePipePoolLimit       = 64
+	relaySplicePipePoolLimit       = 256
 	// Do not promise another write with SPLICE_F_MORE: after draining this
 	// batch we can wait indefinitely for input. MORE corks short TCP requests
 	// until the kernel timer fires, even when NODELAY is enabled.

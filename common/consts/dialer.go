@@ -66,7 +66,7 @@ const (
 	// ResolveDNSStaleTTL is how long an expired pin may still be served while a
 	// background refresh runs. First packets after TTL expiry keep using the
 	// old IP instead of blocking on resolve_dns.
-	ResolveDNSStaleTTL = 5 * time.Minute
+	ResolveDNSStaleTTL = 2 * time.Hour
 	// ResolveDNSNegativeTTL caches authoritative negative/empty resolve_dns answers
 	// (e.g. NXDOMAIN or empty A/AAAA) so repeated packets do not thrash the proxy.
 	ResolveDNSNegativeTTL = 20 * time.Second

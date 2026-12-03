@@ -8,10 +8,13 @@ package control
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -746,5 +749,96 @@ func TestFakeIPStoreInet6PoolSwitchAllocatesAAAA(t *testing.T) {
 	name, ok := s.LookBack(a6)
 	if !ok || name != "chatgpt.com." {
 		t.Fatalf("parked ipv6 lookback = %q %v", name, ok)
+	}
+}
+
+func TestFakeIPStoreConcurrentAssignCoalescesWalFdatasync(t *testing.T) {
+	dir := t.TempDir()
+	v4 := netip.MustParsePrefix("198.18.0.0/15")
+	s := NewFakeIPStore(dir, 128)
+	if err := s.Open(v4, netip.Prefix{}); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	var (
+		syncCalls    atomic.Int32
+		inFlight     atomic.Int32
+		maxConcurrent atomic.Int32
+	)
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+
+	prev := fakeIPFdatasync
+	fakeIPFdatasync = func(fd int) error {
+		cur := inFlight.Add(1)
+		for {
+			prevMax := maxConcurrent.Load()
+			if cur <= prevMax || maxConcurrent.CompareAndSwap(prevMax, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+
+		call := syncCalls.Add(1)
+		if call == 1 {
+			firstOnce.Do(func() { close(firstEntered) })
+			<-releaseFirst
+		}
+		return nil
+	}
+	defer func() { fakeIPFdatasync = prev }()
+
+	const total = 32
+	errs := make(chan error, total)
+
+	// Start the first assign so the WAL sync loop is active and blocked in fdatasync.
+	go func() {
+		_, _, _, err := s.Assign("leader.example.com")
+		errs <- err
+	}()
+	<-firstEntered
+
+	// Enqueue 31 concurrent assigns while the first fdatasync is in flight.
+	var queued sync.WaitGroup
+	for i := 1; i < total; i++ {
+		queued.Add(1)
+		go func(idx int) {
+			defer queued.Done()
+			_, _, _, err := s.Assign(fmt.Sprintf("burst-%d.example.com", idx))
+			errs <- err
+		}(i)
+	}
+
+	// Wait until all 31 followers have appended to WAL and registered waiters.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.RLock()
+		seq := s.seq
+		s.mu.RUnlock()
+		if seq == total {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for followers to queue, seq=%d want=%d", seq, total)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releaseFirst)
+	queued.Wait()
+
+	for i := 0; i < total; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("assign %d failed: %v", i, err)
+		}
+	}
+
+	if got := maxConcurrent.Load(); got != 1 {
+		t.Fatalf("max concurrent fdatasync = %d, want 1 (serialized)", got)
+	}
+	if got := syncCalls.Load(); got != 2 {
+		t.Fatalf("total fdatasync calls for %d concurrent assigns = %d, want 2 (1 leader + 1 coalesced batch)", total, got)
 	}
 }

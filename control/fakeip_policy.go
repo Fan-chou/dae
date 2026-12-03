@@ -182,7 +182,7 @@ func (p *FakeIPPolicy) assign(qname string) (netip.Addr, netip.Addr, error) {
 }
 
 func (p *FakeIPPolicy) inet6Enabled() bool {
-	return p.inet6CacheID() != "off"
+	return p != nil && p.store != nil && p.store.HasActiveInet6()
 }
 
 func (p *FakeIPPolicy) inet6CacheID() string {

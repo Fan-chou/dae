@@ -7,10 +7,119 @@ package control
 
 import (
 	"net/netip"
+	"sync"
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/pkg/trie"
 )
+
+const (
+	fakeIPLpmCacheMaxEntries         = 4096
+	fakeIPEligibilityCacheMaxEntries = 8192
+	fakeIPEligibilityCacheMaxDests   = 4
+)
+
+type fakeIPLpmAddrKey struct {
+	lpmIndex uint32
+	addr     [16]byte
+}
+
+type fakeIPLpmHitCache struct {
+	mu      sync.RWMutex
+	entries map[fakeIPLpmAddrKey]bool
+}
+
+func (c *fakeIPLpmHitCache) lookup(key fakeIPLpmAddrKey) (bool, bool) {
+	c.mu.RLock()
+	if c.entries == nil {
+		c.mu.RUnlock()
+		return false, false
+	}
+	v, ok := c.entries[key]
+	c.mu.RUnlock()
+	return v, ok
+}
+
+func (c *fakeIPLpmHitCache) store(key fakeIPLpmAddrKey, hit bool) {
+	c.mu.Lock()
+	if c.entries == nil || len(c.entries) >= fakeIPLpmCacheMaxEntries {
+		c.entries = make(map[fakeIPLpmAddrKey]bool, 64)
+	}
+	c.entries[key] = hit
+	c.mu.Unlock()
+}
+
+type fakeIPEligibilityCacheKey struct {
+	domain    string
+	ipVer     uint8
+	srcValid  bool
+	src       [16]byte
+	mac       [6]byte
+	destCount uint8
+	dests     [fakeIPEligibilityCacheMaxDests][16]byte
+}
+
+type fakeIPEligibilityCacheValue struct {
+	outbounds     [fakeIPEligibilityCacheMaxDests]consts.OutboundIndex
+	outboundCount uint8
+	sawUnknown    bool
+}
+
+type fakeIPEligibilityCache struct {
+	mu      sync.RWMutex
+	entries map[fakeIPEligibilityCacheKey]fakeIPEligibilityCacheValue
+}
+
+func (c *fakeIPEligibilityCache) lookup(key fakeIPEligibilityCacheKey) (fakeIPEligibilityCacheValue, bool) {
+	c.mu.RLock()
+	if c.entries == nil {
+		c.mu.RUnlock()
+		return fakeIPEligibilityCacheValue{}, false
+	}
+	v, ok := c.entries[key]
+	c.mu.RUnlock()
+	return v, ok
+}
+
+func (c *fakeIPEligibilityCache) store(key fakeIPEligibilityCacheKey, val fakeIPEligibilityCacheValue) {
+	c.mu.Lock()
+	if c.entries == nil || len(c.entries) >= fakeIPEligibilityCacheMaxEntries {
+		c.entries = make(map[fakeIPEligibilityCacheKey]fakeIPEligibilityCacheValue, 128)
+	}
+	c.entries[key] = val
+	c.mu.Unlock()
+}
+
+func buildFakeIPEligibilityCacheKey(domain string, ipVersion *consts.IpVersionType, src netip.Addr, mac [6]byte, dests []netip.Addr) (fakeIPEligibilityCacheKey, bool) {
+	var key fakeIPEligibilityCacheKey
+	key.domain = domain
+	if ipVersion != nil {
+		switch *ipVersion {
+		case consts.IpVersion_4:
+			key.ipVer = 1
+		case consts.IpVersion_6:
+			key.ipVer = 2
+		default:
+			key.ipVer = 3
+		}
+	}
+	if src.IsValid() {
+		key.srcValid = true
+		key.src = src.As16()
+	}
+	key.mac = mac
+	for _, dest := range dests {
+		if !dest.IsValid() {
+			continue
+		}
+		if int(key.destCount) >= fakeIPEligibilityCacheMaxDests {
+			return fakeIPEligibilityCacheKey{}, false
+		}
+		key.dests[key.destCount] = dest.As16()
+		key.destCount++
+	}
+	return key, true
+}
 
 // FakeIPEligibility is the DNS-time Kleene result for selective FakeIP.
 type FakeIPEligibility uint8
@@ -93,6 +202,33 @@ func (m *RoutingMatcher) fakeIPLpmHit(lpmIndex uint32, bin string) bool {
 	return m.lpmMatcher[lpmIndex].HasPrefix(bin)
 }
 
+func (m *RoutingMatcher) fakeIPLpmHitAddr16(lpmIndex uint32, addr16 [16]byte) bool {
+	if m == nil || int(lpmIndex) >= len(m.lpmMatcher) {
+		return false
+	}
+	key := fakeIPLpmAddrKey{lpmIndex: lpmIndex, addr: addr16}
+	if hit, ok := m.fakeIPLpmCache.lookup(key); ok {
+		return hit
+	}
+	bin := trie.Prefix2bin128(netip.PrefixFrom(netip.AddrFrom16(addr16), 128))
+	hit := m.lpmMatcher[lpmIndex].HasPrefix(bin)
+	m.fakeIPLpmCache.store(key, hit)
+	return hit
+}
+
+func (m *RoutingMatcher) fakeIPLpmHitAddr(lpmIndex uint32, addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	return m.fakeIPLpmHitAddr16(lpmIndex, addr.As16())
+}
+
+func (m *RoutingMatcher) fakeIPLpmHitMac(lpmIndex uint32, mac [6]byte) bool {
+	var mac16 [16]uint8
+	copy(mac16[10:], mac[:])
+	return m.fakeIPLpmHitAddr16(lpmIndex, mac16)
+}
+
 // fakeIPRule contains only rules relevant to the existing DNS-time policy.
 // The indices remain those of compiledMatches (and the domain bitmap).
 type fakeIPRule struct{ start, end int }
@@ -154,13 +290,13 @@ func (f *fakeIPEligibilityFacts) evalSip(match compiledRoutingMatch) fakeIPKleen
 		if !src.IsValid() {
 			return fakeIPKleeneUnknown
 		}
-		if m.fakeIPLpmHit(match.lpmIndex, f.sourceBin()) {
+		if m.fakeIPLpmHitAddr(match.lpmIndex, src) {
 			return fakeIPKleeneTrue
 		}
 		return fakeIPKleeneFalse
 	case consts.MatchType_SourceIpSetMatchMac:
 		// Same as userspace Route(): sip CIDR hits first, then learned MAC IPs.
-		if src.IsValid() && m.fakeIPLpmHit(match.lpmIndex, f.sourceBin()) {
+		if src.IsValid() && m.fakeIPLpmHitAddr(match.lpmIndex, src) {
 			return fakeIPKleeneTrue
 		}
 		if !fakeIPMacIsZero(mac) && m.lookupMacAssoc != nil {
@@ -178,7 +314,7 @@ func (f *fakeIPEligibilityFacts) evalSip(match compiledRoutingMatch) fakeIPKleen
 		if fakeIPMacIsZero(mac) {
 			return fakeIPKleeneUnknown
 		}
-		if m.fakeIPLpmHit(match.lpmIndex, f.sourceMacBin()) {
+		if m.fakeIPLpmHitMac(match.lpmIndex, mac) {
 			return fakeIPKleeneTrue
 		}
 		return fakeIPKleeneFalse
@@ -213,7 +349,7 @@ func (f *fakeIPEligibilityFacts) evalKnown(match compiledRoutingMatch, index int
 			}
 			return fakeIPKleeneUnknown, true
 		}
-		if m.fakeIPLpmHit(match.lpmIndex, fakeIPAddrBin(dest)) {
+		if m.fakeIPLpmHitAddr(match.lpmIndex, dest) {
 			return fakeIPKleeneTrue, true
 		}
 		return fakeIPKleeneFalse, true
@@ -262,9 +398,27 @@ func (m *RoutingMatcher) FakeIPEligibility(domain string, ipVersion *consts.IpVe
 	return m.FakeIPEligibilityFor(domain, ipVersion, netip.Addr{}, [6]byte{}, nil)
 }
 
+func (m *RoutingMatcher) evalCachedFakeIPDecision(val fakeIPEligibilityCacheValue) FakeIPEligibility {
+	for i := uint8(0); i < val.outboundCount; i++ {
+		if m.fakeIPOutboundIsProxy(val.outbounds[i]) {
+			return FakeIPEligibilityProxy
+		}
+	}
+	if val.sawUnknown {
+		return FakeIPEligibilityUnknown
+	}
+	return FakeIPEligibilityDirect
+}
+
 func (m *RoutingMatcher) FakeIPEligibilityFor(domain string, ipVersion *consts.IpVersionType, src netip.Addr, mac [6]byte, dests []netip.Addr) FakeIPEligibility {
 	if m == nil || len(m.compiledMatches) == 0 {
 		return FakeIPEligibilityDirect
+	}
+	cacheKey, cacheable := buildFakeIPEligibilityCacheKey(domain, ipVersion, src, mac, dests)
+	if cacheable {
+		if cached, ok := m.fakeIPDecisionCache.lookup(cacheKey); ok {
+			return m.evalCachedFakeIPDecision(cached)
+		}
 	}
 	rules := m.fakeIPRules
 	if rules == nil {
@@ -274,6 +428,51 @@ func (m *RoutingMatcher) FakeIPEligibilityFor(domain string, ipVersion *consts.I
 	if domain != "" && m.domainMatcher != nil {
 		facts.domainBitmap = m.domainMatcher.MatchDomainBitmap(domain)
 	}
+	if cacheable {
+		var val fakeIPEligibilityCacheValue
+		addOutbound := func(out consts.OutboundIndex) {
+			if out.IsReserved() || out < consts.OutboundUserDefinedMin || out > consts.OutboundUserDefinedMax {
+				return
+			}
+			for i := uint8(0); i < val.outboundCount; i++ {
+				if val.outbounds[i] == out {
+					return
+				}
+			}
+			if int(val.outboundCount) < len(val.outbounds) {
+				val.outbounds[val.outboundCount] = out
+				val.outboundCount++
+			}
+		}
+		sawValid := false
+		for _, dest := range dests {
+			if !dest.IsValid() {
+				continue
+			}
+			sawValid = true
+			out, unknown := facts.walkOutcome(rules, dest)
+			if unknown {
+				val.sawUnknown = true
+			} else {
+				addOutbound(out)
+			}
+		}
+		if !sawValid {
+			out, unknown := facts.walkOutcome(rules, netip.Addr{})
+			if unknown {
+				val.sawUnknown = true
+			} else {
+				addOutbound(out)
+			}
+		}
+		// Only cache decisions that did not consult dynamic MAC associations,
+		// so newly learned MAC-to-IP entries are always observed live.
+		if !facts.macAssocLoaded {
+			m.fakeIPDecisionCache.store(cacheKey, val)
+		}
+		return m.evalCachedFakeIPDecision(val)
+	}
+
 	sawValid, sawUnknown := false, false
 	for _, dest := range dests {
 		if !dest.IsValid() {
@@ -296,19 +495,16 @@ func (m *RoutingMatcher) FakeIPEligibilityFor(domain string, ipVersion *consts.I
 	return FakeIPEligibilityDirect
 }
 
-func (f *fakeIPEligibilityFacts) walk(rules []fakeIPRule, dest netip.Addr) FakeIPEligibility {
+func (f *fakeIPEligibilityFacts) walkOutcome(rules []fakeIPRule, dest netip.Addr) (outbound consts.OutboundIndex, unknown bool) {
 	m := f.matcher
 	for _, rule := range rules {
 		action := m.compiledMatches[rule.end-1]
 		// These actions were unconditional in the original DNS-time evaluator.
 		if action.outbound == consts.OutboundMustRules {
-			return FakeIPEligibilityDirect
+			return consts.OutboundDirect, false
 		}
 		if action.matchType == consts.MatchType_Fallback {
-			if m.fakeIPOutboundIsProxy(action.outbound) {
-				return FakeIPEligibilityProxy
-			}
-			return FakeIPEligibilityDirect
+			return action.outbound, false
 		}
 		ruleVal, subruleVal := fakeIPKleeneTrue, fakeIPKleeneFalse
 		for i := rule.start; i < rule.end; i++ {
@@ -325,13 +521,21 @@ func (f *fakeIPEligibilityFacts) walk(rules []fakeIPRule, dest netip.Addr) FakeI
 		}
 		switch ruleVal {
 		case fakeIPKleeneUnknown:
-			return FakeIPEligibilityUnknown
+			return 0, true
 		case fakeIPKleeneTrue:
-			if m.fakeIPOutboundIsProxy(action.outbound) {
-				return FakeIPEligibilityProxy
-			}
-			return FakeIPEligibilityDirect
+			return action.outbound, false
 		}
+	}
+	return consts.OutboundDirect, false
+}
+
+func (f *fakeIPEligibilityFacts) walk(rules []fakeIPRule, dest netip.Addr) FakeIPEligibility {
+	out, unknown := f.walkOutcome(rules, dest)
+	if unknown {
+		return FakeIPEligibilityUnknown
+	}
+	if f.matcher.fakeIPOutboundIsProxy(out) {
+		return FakeIPEligibilityProxy
 	}
 	return FakeIPEligibilityDirect
 }

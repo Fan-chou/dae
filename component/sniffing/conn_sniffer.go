@@ -51,6 +51,42 @@ func NewConnSniffer(conn net.Conn, timeout time.Duration, log ...*logrus.Logger)
 // call-sites remain correct if ConnSniffer's internals are refactored.
 func (s *ConnSniffer) UnderlyingConn() net.Conn { return s.Conn }
 
+// RelayCleanUnderlying returns the underlying net.Conn for direct continuation
+// (including splice) once sniffing has completed, the sniff buffer is empty,
+// and no sniff error is latched. When a terminal sniff error (including io.EOF)
+// is latched and the buffer is already empty, it returns (nil, err, true) so
+// callers preserve exact Sniffer.Read semantics. Otherwise ok is false and the
+// caller must continue reading through ConnSniffer.Read.
+func (s *ConnSniffer) RelayCleanUnderlying() (net.Conn, error, bool) {
+	if s == nil || s.Conn == nil {
+		return nil, nil, false
+	}
+	if s.Sniffer == nil {
+		return s.Conn, nil, true
+	}
+	select {
+	case <-s.dataReady:
+	default:
+		return nil, nil, false
+	}
+
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	if s.buf == nil {
+		return nil, net.ErrClosed, true
+	}
+	if s.buf.Len() > 0 {
+		return nil, nil, false
+	}
+	if s.dataError != nil {
+		return nil, s.dataError, true
+	}
+	if !s.stream {
+		return nil, io.EOF, true
+	}
+	return s.Conn, nil, true
+}
+
 func (s *ConnSniffer) Read(p []byte) (n int, err error) {
 	return s.Sniffer.Read(p)
 }
