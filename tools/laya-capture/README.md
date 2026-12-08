@@ -21,8 +21,7 @@ See [evidence collection and correlation](../../docs/zh/evidence-correlation.md)
 
 The helper also permits the read-only `quality` and `udp-recovery` endpoints.
 The separate [UDP recovery collector](../udp-recovery/collect.py) keeps process
-cursors, complete windows, coverage gaps and phase markers; see the
-[field and collection guide](../../docs/upstream-followup-implementation-20261003.md#u2-信息获取渠道10-月-4-日).
+cursors, complete windows, coverage gaps and phase markers.
 
 `deploy-223.sh` records the one-time 2026-09-26 deployment. Its binary hashes,
 backup path and expected version are specific to that release; it refuses other

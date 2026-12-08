@@ -55,7 +55,7 @@ endif
 
 BUILD_ARGS := -trimpath -ldflags "-s -w -X github.com/daeuniverse/dae/cmd.Version=$(VERSION) -X github.com/daeuniverse/dae/common/consts.MaxMatchSetLen_=$(MAX_MATCH_SET_LEN)" $(BUILD_ARGS)
 
-.PHONY: clean-ebpf ebpf ebpf-config ebpf-sync ebpf-sync-check ebpf-test ebpf-test-tagged ebpf-test-debug ebpf-test-debug-tagged ebpf-audit dae submodule submodules test test-race print-go-env
+.PHONY: clean-ebpf ebpf ebpf-config ebpf-sync ebpf-sync-check ebpf-test ebpf-test-tagged ebpf-test-debug ebpf-test-debug-tagged ebpf-audit dae submodule submodules test test-race lint-policy print-go-env
 
 ## Begin Dae Build
 dae: export GOOS=linux
@@ -205,5 +205,8 @@ test:
 
 test-race:
 	go test -race -tags dae_stub_ebpf -timeout 30m ./control/... ./component/... ./cmd/...
+
+lint-policy:
+	go test -count=1 ./tools/repolint/...
 
 ## End Ebpf
