@@ -59,6 +59,13 @@ func (p *FakeIPPolicy) ShouldFake(qname string, qtype uint16, src netip.Addr, ma
 	case dnsmessage.TypeAAAA:
 		v := consts.IpVersion_6
 		ipVersion = &v
+	case dnsmessage.TypeHTTPS, dnsmessage.TypeSVCB:
+	default:
+		// Only address records (A/AAAA) and service-binding records that may
+		// carry ipv4hint/ipv6hint (HTTPS/SVCB) participate in FakeIP rewriting.
+		// Non-address records (TXT, MX, SRV, NS, CAA, SOA, PTR, CNAME, etc.)
+		// pass through untouched.
+		return false
 	}
 	switch p.matcher.FakeIPEligibilityFor(strings.TrimSuffix(qname, "."), ipVersion, src, mac, dests) {
 	case FakeIPEligibilityProxy:
@@ -121,8 +128,10 @@ func (p *FakeIPPolicy) shouldRewrite(msg *dnsmessage.Msg, qtype uint16) bool {
 			return true
 		}
 		return fakeIPMsgHasIP(msg, true)
-	default:
+	case dnsmessage.TypeHTTPS, dnsmessage.TypeSVCB:
 		return true
+	default:
+		return false
 	}
 }
 
@@ -161,8 +170,11 @@ func (p *FakeIPPolicy) packedAnswer(qname string, qtype uint16) ([]byte, error) 
 		} else {
 			msg.Answer = nil
 		}
+	case dnsmessage.TypeHTTPS, dnsmessage.TypeSVCB:
+		// Eligible HTTPS/SVCB records: return NODATA so clients fall back to A/AAAA
+		// instead of dialing real ipv4hint/ipv6hint endpoints.
+		msg.Answer = nil
 	default:
-		// Eligible HTTPS/SVCB and other types: NODATA so clients fall back to A/AAAA.
 		msg.Answer = nil
 	}
 

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -134,6 +135,7 @@ type Dialer struct {
 	// resolveDNS, when set, pins UDP/QUIC DialTarget to an IP looked up
 	// through this node at that DNS. Empty means pass the domain.
 	resolveDNS       netip.AddrPort
+	resolveDNSPrefer ResolveDNSIPPreference
 	resolveDNSHealth resolveDNSHealthState
 
 	resolveDNSPoolsMu     sync.Mutex
@@ -373,6 +375,7 @@ func (d *Dialer) CloneWithGlobalOptionContext(ctx context.Context, option *Globa
 			clone.property = cloneProperty(d.property)
 			clone.udpForwardMode = udpForwardModeFromProperty(clone.property)
 			clone.resolveDNS = d.resolveDNS
+			clone.resolveDNSPrefer = d.resolveDNSPrefer
 			return clone
 		}
 		if option != nil && option.Log != nil {
@@ -387,6 +390,7 @@ func (d *Dialer) CloneWithGlobalOptionContext(ctx context.Context, option *Globa
 	clone.stickyIpDialer = d.stickyIpDialer
 	clone.proxyIpCache = d.proxyIpCache
 	clone.resolveDNS = d.resolveDNS
+	clone.resolveDNSPrefer = d.resolveDNSPrefer
 	// The fallback clone shares the original's sticky-IP cache, so it must
 	// also hold a registry reference: RetireForEstablishedFlows unregisters
 	// unconditionally, and one unbalanced unregister would strip cache
@@ -489,6 +493,20 @@ func (d *Dialer) SetResolveDNS(dns netip.AddrPort) {
 		return
 	}
 	d.resolveDNS = dns
+}
+
+func (d *Dialer) ResolveDNSPrefer() ResolveDNSIPPreference {
+	if d == nil {
+		return ResolveDNSPreferAuto
+	}
+	return d.resolveDNSPrefer
+}
+
+func (d *Dialer) SetResolveDNSPrefer(prefer ResolveDNSIPPreference) {
+	if d == nil {
+		return
+	}
+	d.resolveDNSPrefer = prefer
 }
 
 // PinsUDPSessionTarget reports whether this dialer's exit protocol pins UDP
@@ -1003,12 +1021,30 @@ func (d *Dialer) GetHttpClient(idx int, ip netip.Addr, soMark uint32, mptcp bool
 		return nil
 	}
 
-	key := fmt.Sprintf("%d-%s", idx, ip.String())
+	family := 4
+	if ip.Is6() && !ip.Is4In6() {
+		family = 6
+	}
+	prefix := fmt.Sprintf("%d-%d-", idx, family)
+	key := prefix + ip.String()
 	d.httpClientMu.Lock()
 	defer d.httpClientMu.Unlock()
 
+	if d.httpClients == nil {
+		d.httpClients = make(map[string]*http.Client)
+	}
 	if cli, ok := d.httpClients[key]; ok {
 		return cli
+	}
+	// Evict any previous probe IP for this (idx, address-family) slot so CDN IP
+	// rotations do not accumulate unbounded http.Client / Transport instances.
+	for oldKey, oldCli := range d.httpClients {
+		if strings.HasPrefix(oldKey, prefix) {
+			if oldCli != nil {
+				oldCli.CloseIdleConnections()
+			}
+			delete(d.httpClients, oldKey)
+		}
 	}
 
 	cli := &http.Client{

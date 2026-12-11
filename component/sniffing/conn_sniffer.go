@@ -6,6 +6,7 @@
 package sniffing
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -75,6 +76,13 @@ func (s *ConnSniffer) RelayCleanUnderlying() (net.Conn, error, bool) {
 	if s.buf == nil {
 		return nil, net.ErrClosed, true
 	}
+	if s.readerLingering {
+		dataErr := s.dataError
+		if dataErr == nil {
+			dataErr = context.DeadlineExceeded
+		}
+		return nil, dataErr, true
+	}
 	if s.buf.Len() > 0 {
 		return nil, nil, false
 	}
@@ -138,7 +146,7 @@ func (s *ConnSniffer) TakeRelayPrefix() []byte {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
 
-	if s.buf == nil || s.buf.Len() == 0 {
+	if s.buf == nil || s.readerLingering || s.buf.Len() == 0 {
 		return nil
 	}
 	return s.buf.Next(s.buf.Len())
@@ -170,6 +178,14 @@ func (s *ConnSniffer) WriteTo(w io.Writer) (n int64, err error) {
 	// Flush buffered sniff data (e.g. TLS ClientHello already read).
 	if s.Sniffer != nil {
 		s.readMu.Lock()
+		if s.readerLingering {
+			dataErr := s.dataError
+			if dataErr == nil {
+				dataErr = context.DeadlineExceeded
+			}
+			s.readMu.Unlock()
+			return 0, dataErr
+		}
 		if s.buf != nil && s.buf.Len() > 0 {
 			n, err = s.buf.WriteTo(w)
 			s.readMu.Unlock()

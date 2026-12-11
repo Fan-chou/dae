@@ -288,7 +288,7 @@ func installCorpusCache(t testing.TB, ctrl *DnsController, cacheKey, qname strin
 	stable := *packed
 	stable.createdAtUnixNano = deadline.UnixNano()
 	cache.packedResponse.Store(&stable)
-	ctrl.dnsCache.Store(cacheKey, cache)
+	ctrl.storeDnsCache(cacheKey, cache)
 }
 
 func cloneCorpusRRs(rrs []dnsmessage.RR) []dnsmessage.RR {

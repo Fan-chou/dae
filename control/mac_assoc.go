@@ -8,6 +8,7 @@ package control
 import (
 	"net/netip"
 
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/pkg/trie"
 )
 
@@ -54,4 +55,34 @@ func mac6FromRoutedMac(mac [16]uint8) [6]byte {
 	var out [6]byte
 	copy(out[:], mac[10:])
 	return out
+}
+
+func rulesUseMacAssoc(snapshot *routingKernspaceSnapshot) bool {
+	if snapshot == nil {
+		return false
+	}
+	for _, rule := range snapshot.rules {
+		switch consts.MatchType(rule.Type) {
+		case consts.MatchType_Mac, consts.MatchType_SourceIpSetMatchMac:
+			return true
+		}
+	}
+	return false
+}
+
+func (c *ControlPlane) syncMacAssocEnabled() {
+	if c == nil || c.core == nil {
+		return
+	}
+	bpf := c.core.PeekBpf()
+	if bpf == nil || bpf.MacAssocEnabled == nil {
+		return
+	}
+	var val uint32
+	if c.usesMacAssoc {
+		val = 1
+	}
+	if err := bpf.MacAssocEnabled.Set(val); err != nil && c.log != nil {
+		c.log.WithError(err).Warn("failed to update BPF mac_assoc_enabled flag")
+	}
 }

@@ -766,6 +766,9 @@ func (d *DoTLS) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 	var lastErr error
 	// With connection pool, we can retry with different connections
 	for range 2 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		pc, err := d.getPConn(ctx)
 		if err != nil {
 			return nil, err
@@ -776,7 +779,14 @@ func (d *DoTLS) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 			return msg, nil
 		}
 
-		// Close the connection explicitly if RoundTrip fails
+		// Do not retry or tear down a clean shared connection when the caller's
+		// context has already ended (RoundTrip itself closes pc if a request was
+		// already written on the wire before timeout/cancel).
+		if ctx.Err() != nil {
+			return nil, err
+		}
+
+		// Close the connection explicitly if RoundTrip fails on transport I/O.
 		pc.Close()
 		lastErr = err
 
@@ -825,6 +835,9 @@ func (d *DoTCP) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 	var lastErr error
 	// With connection pool, we can retry with different connections
 	for range 2 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		pc, err := d.getPConn(ctx)
 		if err != nil {
 			return nil, err
@@ -835,7 +848,14 @@ func (d *DoTCP) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 			return msg, nil
 		}
 
-		// Close the connection explicitly if RoundTrip fails
+		// Do not retry or tear down a clean shared connection when the caller's
+		// context has already ended (RoundTrip itself closes pc if a request was
+		// already written on the wire before timeout/cancel).
+		if ctx.Err() != nil {
+			return nil, err
+		}
+
+		// Close the connection explicitly if RoundTrip fails on transport I/O.
 		pc.Close()
 		lastErr = err
 
@@ -1110,53 +1130,58 @@ type DoUDP struct {
 
 	profile UdpLifecycleProfile
 	pool    *udpConnPool
+	closed  bool
 	mu      sync.RWMutex
 	log     *logrus.Logger
 }
 
-func (d *DoUDP) getPool() *udpConnPool {
-	if d.profile.Kind == 0 {
-		d.mu.Lock()
-		if d.profile.Kind == 0 {
-			d.profile = newDnsLifecycleProfile(d.dialArgument.bestDialer)
-		}
-		d.mu.Unlock()
-	}
-
+func (d *DoUDP) getPool() (*udpConnPool, UdpLifecycleProfile) {
 	d.mu.RLock()
-	if d.pool != nil {
-		defer d.mu.RUnlock()
-		return d.pool
+	if d.closed {
+		d.mu.RUnlock()
+		return nil, UdpLifecycleProfile{}
+	}
+	if d.pool != nil && d.profile.Kind != 0 {
+		p, prof := d.pool, d.profile
+		d.mu.RUnlock()
+		return p, prof
 	}
 	d.mu.RUnlock()
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
-	if d.pool != nil {
-		return d.pool
+	if d.closed {
+		return nil, UdpLifecycleProfile{}
 	}
-	// Keep a bounded but realistic UDP live set. The controller may admit far more
-	// concurrent requests globally, but a single UDP upstream can only service one
-	// request per socket here, so saturation must fail fast locally instead of
-	// accumulating a large waiter queue in userspace.
-	d.pool = newUdpConnPool(dnsUdpPoolMaxIdle, dnsUdpPoolMaxActive, func(ctx context.Context) (netproxy.Conn, error) {
-		return d.dialArgument.bestDialer.DialContext(
-			ctx,
-			common.MagicNetwork("udp", d.dialArgument.mark, d.dialArgument.mptcp),
-			d.dialArgument.bestTarget.String(),
-		)
-	})
-	if d.profile.PooledConnIdleTTL > 0 {
-		d.pool.maxIdleTime = d.profile.PooledConnIdleTTL
+	if d.profile.Kind == 0 {
+		d.profile = newDnsLifecycleProfile(d.dialArgument.bestDialer)
+	}
+	if d.pool == nil {
+		// Keep a bounded but realistic UDP live set. The controller may admit far more
+		// concurrent requests globally, but a single UDP upstream can only service one
+		// request per socket here, so saturation must fail fast locally instead of
+		// accumulating a large waiter queue in userspace.
+		d.pool = newUdpConnPool(dnsUdpPoolMaxIdle, dnsUdpPoolMaxActive, func(ctx context.Context) (netproxy.Conn, error) {
+			return d.dialArgument.bestDialer.DialContext(
+				ctx,
+				common.MagicNetwork("udp", d.dialArgument.mark, d.dialArgument.mptcp),
+				d.dialArgument.bestTarget.String(),
+			)
+		})
+		if d.profile.PooledConnIdleTTL > 0 {
+			d.pool.maxIdleTime = d.profile.PooledConnIdleTTL
+		}
 	}
 
-	return d.pool
+	return d.pool, d.profile
 }
 
 func (d *DoUDP) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, error) {
-	udpPool := d.getPool()
-	lifecycle, hasLifecycle := newDnsUdpLifecycleContext(&d.dialArgument, d.profile)
+	udpPool, profile := d.getPool()
+	if udpPool == nil {
+		return nil, net.ErrClosed
+	}
+	lifecycle, hasLifecycle := newDnsUdpLifecycleContext(&d.dialArgument, profile)
 	conn, err := udpPool.get(ctx)
 	if err != nil {
 		return nil, err
@@ -1256,7 +1281,7 @@ func (d *DoUDP) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 			}
 			var netErr net.Error
 			if errors.As(err, &netErr) && netErr.Timeout() {
-				if d.profile.DiscardPooledConnOnTimeout {
+				if profile.DiscardPooledConnOnTimeout {
 					udpPool.discard(conn)
 					badConn = true
 				}
@@ -1309,6 +1334,7 @@ func (d *DoUDP) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 func (d *DoUDP) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.closed = true
 	if d.pool != nil {
 		err := d.pool.close()
 		d.pool = nil
@@ -1466,6 +1492,9 @@ func (pc *pipelinedConn) RoundTrip(ctx context.Context, data []byte) (*dnsmessag
 
 	// Write request with pooled contiguous buffer to keep a single write path and avoid mutating caller input.
 	reqLen := len(data)
+	if reqLen < 2 {
+		return nil, fmt.Errorf("DNS wire message too short: %d bytes", reqLen)
+	}
 	buf := pool.Get(2 + reqLen)
 	defer pool.Put(buf)
 
@@ -1482,12 +1511,20 @@ func (pc *pipelinedConn) RoundTrip(ctx context.Context, data []byte) (*dnsmessag
 		deadline = time.Now().Add(consts.DefaultDialTimeout)
 	}
 	pc.writeMu.Lock()
+	if err := ctx.Err(); err != nil {
+		pc.writeMu.Unlock()
+		return nil, err
+	}
 	_ = pc.conn.SetWriteDeadline(deadline)
 	_, err = pc.conn.Write(buf)
 	_ = pc.conn.SetWriteDeadline(time.Time{})
 	pc.writeMu.Unlock()
 
 	if err != nil {
+		// Any write error (including a context deadline timeout after a partial
+		// frame write) can leave the TCP/TLS stream framing desynchronized; close
+		// the connection here so callers do not return it to the pool.
+		pc.Close()
 		return nil, err
 	}
 

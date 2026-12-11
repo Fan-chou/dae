@@ -113,6 +113,14 @@ type ControlPlane struct {
 	resolveDNSPins                 proxyResolveDNSPinCache
 	controlPlaneListenerRuntime
 	preparedDatapathCommit         bool
+	pendingGlobalRuntimeApply      bool
+	pendingFakeIPKernelSync        bool
+	pendingFakeIPRangeApply        func()
+	fakeIPConfiguredEnable         bool
+	fakeIPConfiguredInet4          netip.Prefix
+	fakeIPConfiguredInet6          netip.Prefix
+	fakeIPSharedStore              *FakeIPStore
+	usesMacAssoc                   bool
 	autoConfigKernelParameter      bool
 	routingKernspaceSnapshot       *routingKernspaceSnapshot
 	pendingDnsReloadCache          map[string]*DnsCache
@@ -992,6 +1000,7 @@ func NewControlPlaneWithContextOptions(
 		autoConfigKernelParameter:     global.AutoConfigKernelParameter,
 		routingKernspaceSnapshot:      kernspaceSnapshot,
 		preparedDatapathCommit:        buildOpts.DelayDatapathCommit,
+		usesMacAssoc:                  rulesUseMacAssoc(kernspaceSnapshot),
 		sharedBpfReload:               sharedBpfReload,
 		semanticRefactorFeatures:      refactorFeatures,
 		pendingDnsReloadCache:         dnsCache,
@@ -1012,8 +1021,12 @@ func NewControlPlaneWithContextOptions(
 		},
 	}
 	constructedPlane = plane
-	SetFailedQuicDcidCache(plane.failedQuicDcidCache)
-	SetAnyfromSoMark(global.SoMarkFromDae)
+	if buildOpts.DelayDatapathCommit {
+		plane.pendingGlobalRuntimeApply = true
+	} else {
+		SetFailedQuicDcidCache(plane.failedQuicDcidCache)
+		SetAnyfromSoMark(global.SoMarkFromDae)
+	}
 	core.setKernelDirectLookup(func(id uint8, nt *dialer.NetworkType) bool {
 		if plane == nil || int(id) >= len(plane.outbounds) {
 			return false
@@ -1038,8 +1051,19 @@ func NewControlPlaneWithContextOptions(
 	if err := plane.validateUDPCrossFamilyPools(); err != nil {
 		return nil, err
 	}
-	if err := plane.syncFakeIPKernelPrefixes(); err != nil {
-		return nil, err
+	if buildOpts.DelayDatapathCommit && sharedBpfReload {
+		plane.pendingFakeIPKernelSync = true
+	} else if buildOpts.DelayDatapathCommit && plane.pendingFakeIPRangeApply != nil {
+		// Fresh-BPF reload sharing a FakeIPStore defers store.ApplyRanges until
+		// CommitPreparedDatapath. Defer FakeIP LPM prefix sync to the same cutover
+		// point so the candidate BPF map receives the new ranges instead of stale ones.
+		plane.syncMacAssocEnabled()
+		plane.pendingFakeIPKernelSync = true
+	} else {
+		plane.syncMacAssocEnabled()
+		if err := plane.syncFakeIPKernelPrefixes(); err != nil {
+			return nil, err
+		}
 	}
 	plane.deferFuncs = append(plane.deferFuncs, plane.closePublishedListenerFiles)
 	plane.startRealDomainNegJanitor()

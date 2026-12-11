@@ -710,6 +710,7 @@ func assignDataplaneToBpf(bpf *bpfObjects, dp *bpfDataplane) {
 	bpf.MacAssocScratchMap = dp.MacAssocScratchMap
 
 	bpf.PARAM = dp.PARAM
+	bpf.MacAssocEnabled = dp.MacAssocEnabled
 }
 
 // loadOffloadBpfObjects loads the opt-in TCP relay offload programs and maps in a

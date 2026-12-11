@@ -135,8 +135,42 @@ func truncateDNSResponse(packed []byte, limit int) []byte {
 	return packed
 }
 
+// dnsPlainEDNS0OPT is the 11-byte RFC 6891 OPT record emitted by
+// msg.SetEdns0(dnsmessage.MaxMsgSize, false):
+// Name=root(0x00), Type=OPT(41), Class=MaxMsgSize(65535), TTL=0(ver=0, DO=0), RDLENGTH=0.
+var dnsPlainEDNS0OPT = [11]byte{
+	0x00,
+	0x00, 0x29,
+	byte((dnsmessage.MaxMsgSize >> 8) & 0xff), byte(dnsmessage.MaxMsgSize & 0xff),
+	0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00,
+}
+
+// canSpliceEDNS0Wire reports whether a cached DNS wire response can have a
+// plain 11-byte EDNS0 OPT record spliced directly onto the wire without
+// Unpack/Pack. It admits only plain EDNS0 queries (DO=0, version=0, no options)
+// when the cached wire has ARCOUNT=0 and the spliced reply fits within the
+// client's UDP payload budget (or TCP transport) without triggering truncation.
+func canSpliceEDNS0Wire(reqMsg *dnsmessage.Msg, resp []byte, responseWriter dnsmessage.ResponseWriter) bool {
+	if reqMsg == nil || len(resp) < 12 || binary.BigEndian.Uint16(resp[10:12]) != 0 {
+		return false
+	}
+	if !dnsQueryCanShare(reqMsg) {
+		return false
+	}
+	opt := reqMsg.IsEdns0()
+	if opt == nil || opt.Hdr.Ttl != 0 || len(opt.Option) != 0 {
+		return false
+	}
+	if responseWriter != nil && dnsResponseWriterUsesTCP(responseWriter) {
+		return true
+	}
+	return len(resp)+len(dnsPlainEDNS0OPT) <= dnsUDPResponseSizeLimit(reqMsg)
+}
+
 // writeCachedResponse sends a cached DNS response to the client.
-// OPTIMIZED: Uses pre-packed response with ID patching to avoid Pack() overhead.
+// OPTIMIZED: Uses pre-packed response with ID patching and wire-level plain
+// EDNS0 OPT splicing to avoid Unpack/Pack overhead on common cache hits.
 // For responseWriter path, uses Unpack/WriteMsg (slower but handles ID correctly).
 // For UDP path, patches the ID directly using buffer pool to avoid allocations.
 // If the packed response exceeds the client's UDP size limit (512 or EDNS0),
@@ -147,27 +181,33 @@ func (c *DnsController) writeCachedResponse(resp []byte, reqId uint16, req *udpR
 		q := reqMsg.Question[0]
 		resp = c.rewriteClientPacked(q.Name, q.Qtype, resp, req)
 	}
-	// Ordinary shared answers never inherit another client's OPT. Only the
-	// advertised delivery size is reconstructed; special queries bypass sharing.
+	appendPlainOPT := false
+	// Ordinary shared answers never inherit another client's OPT. Plain EDNS0
+	// queries (DO=0, no options, ARCOUNT=0, fits UDP limit) splice the 11-byte
+	// OPT directly on the wire; all other Extra/OPT cases fall back to Unpack/Pack.
 	if dnsQueryCanShare(reqMsg) && (len(reqMsg.Extra) != 0 || (len(resp) >= 12 && binary.BigEndian.Uint16(resp[10:12]) != 0)) {
-		var msg dnsmessage.Msg
-		if err := msg.Unpack(resp); err != nil {
-			return err
-		}
-		extra := msg.Extra[:0]
-		for _, rr := range msg.Extra {
-			if rr.Header().Rrtype != dnsmessage.TypeOPT {
-				extra = append(extra, rr)
+		if canSpliceEDNS0Wire(reqMsg, resp, responseWriter) {
+			appendPlainOPT = true
+		} else {
+			var msg dnsmessage.Msg
+			if err := msg.Unpack(resp); err != nil {
+				return err
 			}
-		}
-		msg.Extra = extra
-		if reqMsg.IsEdns0() != nil {
-			msg.SetEdns0(dnsmessage.MaxMsgSize, false)
-		}
-		var err error
-		resp, err = msg.Pack()
-		if err != nil {
-			return err
+			extra := msg.Extra[:0]
+			for _, rr := range msg.Extra {
+				if rr.Header().Rrtype != dnsmessage.TypeOPT {
+					extra = append(extra, rr)
+				}
+			}
+			msg.Extra = extra
+			if reqMsg.IsEdns0() != nil {
+				msg.SetEdns0(dnsmessage.MaxMsgSize, false)
+			}
+			var err error
+			resp, err = msg.Pack()
+			if err != nil {
+				return err
+			}
 		}
 	}
 	// Optimization: Patch ID directly in the packed buffer if possible.
@@ -179,6 +219,9 @@ func (c *DnsController) writeCachedResponse(resp []byte, reqId uint16, req *udpR
 		if err := respMsg.Unpack(resp); err != nil {
 			return fmt.Errorf("failed to unpack DNS response: %w", err)
 		}
+		if appendPlainOPT {
+			respMsg.SetEdns0(dnsmessage.MaxMsgSize, false)
+		}
 		// Set the correct ID from the original request
 		respMsg.Id = reqId
 		return responseWriter.WriteMsg(&respMsg)
@@ -189,14 +232,23 @@ func (c *DnsController) writeCachedResponse(resp []byte, reqId uint16, req *udpR
 		return fmt.Errorf("dns request connection is nil for cached response")
 	}
 
+	outLen := len(resp)
+	if appendPlainOPT {
+		outLen += len(dnsPlainEDNS0OPT)
+	}
+
 	// OPTIMIZATION: Use buffer pool to avoid memory allocation on every cache hit.
 	// DNS Message ID is in the first 2 bytes (big-endian).
-	if len(resp) >= 2 && len(resp) <= 1024 {
+	if len(resp) >= 2 && outLen <= 1024 {
 		bufPtr := dnsResponseBufPool.Get().(*[]byte)
 		defer dnsResponseBufPool.Put(bufPtr)
 
-		patchedResp := (*bufPtr)[:len(resp)]
+		patchedResp := (*bufPtr)[:outLen]
 		copy(patchedResp, resp)
+		if appendPlainOPT {
+			copy(patchedResp[len(resp):], dnsPlainEDNS0OPT[:])
+			binary.BigEndian.PutUint16(patchedResp[10:12], 1)
+		}
 		binary.BigEndian.PutUint16(patchedResp[0:2], reqId)
 
 		// Truncate oversized UDP responses with the TC bit set so the client
@@ -219,8 +271,12 @@ func (c *DnsController) writeCachedResponse(resp []byte, reqId uint16, req *udpR
 	}
 
 	// Fallback for oversized responses (rare)
-	patchedResp := make([]byte, len(resp))
+	patchedResp := make([]byte, outLen)
 	copy(patchedResp, resp)
+	if appendPlainOPT {
+		copy(patchedResp[len(resp):], dnsPlainEDNS0OPT[:])
+		binary.BigEndian.PutUint16(patchedResp[10:12], 1)
+	}
 	if len(resp) >= 2 {
 		binary.BigEndian.PutUint16(patchedResp[0:2], reqId)
 	}

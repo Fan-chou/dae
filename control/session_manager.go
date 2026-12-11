@@ -256,6 +256,12 @@ type tcpEgressRuntimeState struct {
 	lease   *egressRuntimeLease
 }
 
+type migratedConnStatePin struct {
+	bpf      *bpfObjects
+	keys     [2]bpfTuplesKey
+	keyCount uint8
+}
+
 // FlowRuntime is the process-owned lifecycle capsule for one established TCP
 // flow. Its context is independent from the ControlPlane that selected the
 // immutable route and egress binding.
@@ -292,16 +298,13 @@ type FlowRuntime struct {
 	hasRedirectKey bool
 
 	// migratedBpf tracks bpfObjects sets (other than the manager's primary
-	// udpBPF) into which this flow's conn_state_map entries were re-pinned.
-	// releaseFlow uses this to clean up every map that still holds an entry,
-	// mirroring Cilium's "graceful period" cleanup: the owning generation's
-	// map is gone by the time the flow finishes, so stale entries must not
-	// leak into successor maps.
-	migratedBpf []*bpfObjects
+	// udpBPF) into which this flow's conn_state_map entries were re-pinned,
+	// along with the exact keys pinned for each map so releaseFlow unpins
+	// symmetrically across arbitrary numbers of consecutive reloads.
+	migratedBpf []migratedConnStatePin
 
-	finishOnce  sync.Once
-	abortOnce   sync.Once
-	migrateOnce sync.Once
+	finishOnce sync.Once
+	abortOnce  sync.Once
 }
 
 // UDPFlowRuntime keeps an established UDP endpoint and its immutable route
@@ -311,14 +314,14 @@ type UDPFlowRuntime struct {
 	endpoint *UdpEndpoint
 	binding  UdpFlowBinding
 
-	id            uint64
-	startUnixNano int64
-	src           netip.AddrPort
-	dst           netip.AddrPort
-	mac           [6]uint8
-	network       string
-	uploadBytes   atomic.Uint64
-	downloadBytes atomic.Uint64
+	id              uint64
+	startUnixNano   int64
+	src             netip.AddrPort
+	dst             netip.AddrPort
+	mac             [6]uint8
+	network         string
+	uploadBytes     atomic.Uint64
+	downloadBytes   atomic.Uint64
 	firstByte       atomic.Bool
 	closeReason     atomic.Int32
 	closedAccounted atomic.Bool
@@ -869,7 +872,7 @@ func (m *SessionManager) releaseFlow(flow *FlowRuntime) {
 		return
 	}
 	deleteKeys := make([]bpfTuplesKey, 0, flow.pinKeyCount)
-	migratedMaps := []*bpfObjects(nil)
+	migratedMaps := []migratedConnStatePin(nil)
 	flowEpoch := flow.Binding().Route.PolicyEpoch
 
 	m.generationsMu.Lock()
@@ -878,10 +881,10 @@ func (m *SessionManager) releaseFlow(flow *FlowRuntime) {
 		// Undo the migrated-map refcount boosts first so the standard
 		// refcount <= 1 logic below produces correct deleteKeys for the
 		// primary (janitor-scanned) map, mirroring the original ordering.
-		for _, bpf := range flow.migratedBpf {
-			if bpf != nil && bpf.ConnStateMap != nil {
-				for i := range int(flow.pinKeyCount) {
-					key := flow.pinKeys[i]
+		for _, entry := range flow.migratedBpf {
+			if entry.bpf != nil && entry.bpf.ConnStateMap != nil {
+				for i := range int(entry.keyCount) {
+					key := entry.keys[i]
 					shard := &m.pinnedShards[tuplesShardIndex(&key)]
 					shard.unpin(key)
 				}
@@ -926,7 +929,8 @@ func (m *SessionManager) releaseFlow(flow *FlowRuntime) {
 		// skip maps aliasing primaryMap (e.g. FreshDatapathState shared-map reload)
 		// so a proxied closing entry is never prematurely deleted.
 		primaryIDResolved := false
-		for _, bpf := range migratedMaps {
+		for _, entry := range migratedMaps {
+			bpf := entry.bpf
 			if bpf == nil || bpf.ConnStateMap == nil {
 				continue
 			}
@@ -1371,47 +1375,39 @@ func (f *FlowRuntime) migrateWithRuntime(
 		return false, true
 	}
 
-	var didMigrate bool
-	f.migrateOnce.Do(func() {
-		didMigrate = true
-		// Step 1: BPF re-pin. Failures here are non-fatal — the flow can
-		// still relay via userspace — so we proceed even if no entries
-		// were copied. Successful pins are tracked for cleanup on finish.
-		if newBpf != nil {
-			f.repinConnStateMapsForRollback(newBpf)
-		}
+	// Step 1: BPF re-pin. Failures here are non-fatal — the flow can
+	// still relay via userspace — so we proceed even if no entries
+	// were copied. Successful pins are tracked for cleanup on finish.
+	if newBpf != nil {
+		f.repinConnStateMapsForRollback(newBpf)
+	}
 
-		// Step 2: Bind the new lease before releasing the old one. This
-		// keeps the dialer reference count monotonic across the swap.
-		next := *cur
-		next.lease = newLease
-		if retainedGroup != nil {
-			next.binding.Egress.Outbound = retainedGroup
-		}
+	// Step 2: Bind the new lease before releasing the old one. This
+	// keeps the dialer reference count monotonic across the swap.
+	next := *cur
+	next.lease = newLease
+	if retainedGroup != nil {
+		next.binding.Egress.Outbound = retainedGroup
+	}
 
-		// Step 3: Move the flow from the old generation to the new one.
-		// This is the commit point: after this the flow belongs to the
-		// new generation for tracking purposes, and the old lease can be
-		// released without risking an underflow in the old runtime.
-		// generationsMu keeps this swap atomic against AbortGeneration /
-		// MigrateGeneration epoch filters and the counter table.
-		m.generationsMu.Lock()
-		m.releaseGenerationLocked(oldEpoch)
-		next.binding.Route.PolicyEpoch = newEpoch
-		m.retainGenerationLocked(newEpoch)
-		f.egressState.Store(&next)
-		m.generationsMu.Unlock()
-	})
+	// Step 3: Move the flow from the old generation to the new one.
+	// This is the commit point: after this the flow belongs to the
+	// new generation for tracking purposes, and the old lease can be
+	// released without risking an underflow in the old runtime.
+	// generationsMu keeps this swap atomic against AbortGeneration /
+	// MigrateGeneration epoch filters and the counter table.
+	m.generationsMu.Lock()
+	m.releaseGenerationLocked(oldEpoch)
+	next.binding.Route.PolicyEpoch = newEpoch
+	m.retainGenerationLocked(newEpoch)
+	f.egressState.Store(&next)
+	m.generationsMu.Unlock()
 	f.egressMu.Unlock()
 
-	if didMigrate {
-		if cur.lease != nil {
-			_ = cur.lease.release()
-		}
-		return true, false
+	if cur.lease != nil {
+		_ = cur.lease.release()
 	}
-	_ = newLease.release()
-	return false, true
+	return true, false
 }
 
 // repinConnStateMapsForRollback is the rollback-aware variant of
@@ -1444,11 +1440,43 @@ func (f *FlowRuntime) repinConnStateMapsForRollback(newBpf *bpfObjects) []bpfTup
 	}
 	if len(rePinned) > 0 {
 		f.manager.generationsMu.Lock()
-		for _, key := range rePinned {
-			shard := &f.manager.pinnedShards[tuplesShardIndex(&key)]
-			shard.pin(key)
+		existingIdx := -1
+		for idx := range f.migratedBpf {
+			if f.migratedBpf[idx].bpf != nil && f.migratedBpf[idx].bpf.ConnStateMap == newBpf.ConnStateMap {
+				existingIdx = idx
+				break
+			}
 		}
-		f.migratedBpf = append(f.migratedBpf, newBpf)
+		if existingIdx >= 0 {
+			entry := &f.migratedBpf[existingIdx]
+			for _, key := range rePinned {
+				alreadyPinned := false
+				for i := range int(entry.keyCount) {
+					if entry.keys[i] == key {
+						alreadyPinned = true
+						break
+					}
+				}
+				if !alreadyPinned && int(entry.keyCount) < len(entry.keys) {
+					entry.keys[entry.keyCount] = key
+					entry.keyCount++
+					shard := &f.manager.pinnedShards[tuplesShardIndex(&key)]
+					shard.pin(key)
+				}
+			}
+		} else {
+			var pin migratedConnStatePin
+			pin.bpf = newBpf
+			for _, key := range rePinned {
+				if int(pin.keyCount) < len(pin.keys) {
+					pin.keys[pin.keyCount] = key
+					pin.keyCount++
+				}
+				shard := &f.manager.pinnedShards[tuplesShardIndex(&key)]
+				shard.pin(key)
+			}
+			f.migratedBpf = append(f.migratedBpf, pin)
+		}
 		f.manager.generationsMu.Unlock()
 	}
 	return rePinned

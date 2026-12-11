@@ -57,26 +57,26 @@ const (
 	// Handshake observation ignores sub-10ms local/pooled stream opens (e.g.
 	// AnyTLS session reuse) and requires a meaningful absolute increase over
 	// baseline before requesting an on-demand probe.
-	nodeHealthHandshakeMinSample   = 10 * time.Millisecond
-	nodeHealthHandshakeMinDelta    = 80 * time.Millisecond
+	nodeHealthHandshakeMinSample = 10 * time.Millisecond
+	nodeHealthHandshakeMinDelta  = 80 * time.Millisecond
 	// Origin TTFB includes proxy RTT plus origin handshake and first response
 	// generation; compare against probe RTT with both relative and absolute
 	// headroom so healthy low-RTT nodes are not flagged as slow_first_byte.
-	nodeHealthTTFBSlowFactor  = 2.0
-	nodeHealthTTFBMinHeadroom = 80 * time.Millisecond
-	nodeHealthMaxStepUp               = 1.25
-	nodeHealthLossPenaltyScale        = 2000 * time.Millisecond
-	nodeHealthDegradePenalty          = 500 * time.Millisecond
-	nodeHealthPenaltyUnit             = 200 * time.Millisecond
-	nodeHealthPenaltyHalfLife         = 30 * time.Second
-	nodeHealthCongestionWindow        = 15 * time.Second
-	nodeHealthSpeedStale              = 30 * time.Second
-	nodeHealthSpeedDecayLambda        = 0.001
-	nodeHealthMinSpeedBytes           = 256 << 10
-	nodeHealthMinSpeedElapsed         = time.Second
-	nodeHealthSilentFail              = 3 * time.Second
-	nodeHealthCongestionRatio         = 0.85
-	nodeHealthRecentDelaysN           = 10
+	nodeHealthTTFBSlowFactor   = 2.0
+	nodeHealthTTFBMinHeadroom  = 80 * time.Millisecond
+	nodeHealthMaxStepUp        = 1.25
+	nodeHealthLossPenaltyScale = 2000 * time.Millisecond
+	nodeHealthDegradePenalty   = 500 * time.Millisecond
+	nodeHealthPenaltyUnit      = 200 * time.Millisecond
+	nodeHealthPenaltyHalfLife  = 30 * time.Second
+	nodeHealthCongestionWindow = 15 * time.Second
+	nodeHealthSpeedStale       = 30 * time.Second
+	nodeHealthSpeedDecayLambda = 0.001
+	nodeHealthMinSpeedBytes    = 256 << 10
+	nodeHealthMinSpeedElapsed  = time.Second
+	nodeHealthSilentFail       = 3 * time.Second
+	nodeHealthCongestionRatio  = 0.85
+	nodeHealthRecentDelaysN    = 10
 )
 
 type nodeHealthSlot struct {
@@ -763,6 +763,10 @@ func (s *nodeHealthSlot) updateDegraded(success bool, latency time.Duration, deg
 		return
 	}
 	s.failStreak = 0
+	// Fallback admission clears failDegraded on the first successful probe so a
+	// reachable backup node is immediately usable again, whereas primary
+	// degraded state still requires nodeHealthRecoverSuccesses consecutive good
+	// probes below.
 	s.failDegraded = false
 	if s.baselineSamples < nodeHealthBaselineMinN {
 		s.recoverStreak++
@@ -788,7 +792,6 @@ func (s *nodeHealthSlot) updateDegraded(success bool, latency time.Duration, deg
 		s.recoverStreak++
 		if s.recoverStreak >= nodeHealthRecoverSuccesses {
 			s.degraded = false
-			s.failDegraded = false
 			s.recoverStreak = 0
 		}
 		return

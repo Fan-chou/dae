@@ -853,3 +853,38 @@ func TestUDPBatchCloseCancelsBlockedWriteBeforeDrain(t *testing.T) {
 		t.Fatal("Close waited for DNS before cancelling it")
 	}
 }
+
+type failOnFlushBatchConn struct {
+	batchRecorder
+	err error
+}
+
+func (c *failOnFlushBatchConn) WriteBatch(_ []netproxy.BatchItem) (int, error) {
+	return 0, c.err
+}
+
+func TestUDPBatchCloseBufferedFlushErrorDoesNotDeadlockAndReleasesBuffers(t *testing.T) {
+	conn := &failOnFlushBatchConn{err: net.ErrClosed}
+	ue := &UdpEndpoint{conn: conn, NatTimeout: time.Minute}
+	ue.writeBatch = newUDPWriteBatchAggregator(ue)
+	if err := ue.writeBatch.Append([]byte("buffered-before-close"), "1.1.1.1:443"); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- ue.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close deadlocked on buffered WriteBatch error (reentrant closeOnce)")
+	}
+	ue.writeBatch.mu.Lock()
+	bufNil := ue.writeBatch.buf == nil
+	itemsNil := ue.writeBatch.items == nil
+	ue.writeBatch.mu.Unlock()
+	if !bufNil || !itemsNil {
+		t.Fatalf("Close leaked batch backing storage: bufNil=%v itemsNil=%v", bufNil, itemsNil)
+	}
+}

@@ -146,6 +146,10 @@ func (a *udpWriteBatchAggregator) hasUnflushedFirst() bool {
 // cross-batch reordering — strictly worse here. Revisit only if a future
 // consumer feeds one aggregator from many goroutines.
 func (a *udpWriteBatchAggregator) flush() {
+	a.flushInternal(false)
+}
+
+func (a *udpWriteBatchAggregator) flushInternal(closing bool) {
 	a.mu.Lock()
 	// Reuse the items backing array instead of dropping it for GC: the next
 	// Append runs under this same mutex only after the transport write below
@@ -163,6 +167,10 @@ func (a *udpWriteBatchAggregator) flush() {
 	}
 	if len(items) == 0 {
 		a.unflushedFirst = false
+		if closing {
+			a.items = nil
+			a.buf = nil
+		}
 		a.mu.Unlock()
 		return
 	}
@@ -198,12 +206,16 @@ func (a *udpWriteBatchAggregator) flush() {
 		if fallbackErr != nil && a.ue.replyDrought != nil {
 			a.ue.replyDrought.invalidate(time.Now())
 		}
+		if closing {
+			a.items = nil
+			a.buf = nil
+		}
 		a.mu.Unlock()
 		if fallbackErr != nil {
-			a.ue.applyBatchedFlushResult(fallbackErr, sentAny)
+			a.ue.applyBatchedFlushResult(fallbackErr, sentAny, closing)
 			return
 		}
-		a.ue.applyBatchedFlushResult(nil, true)
+		a.ue.applyBatchedFlushResult(nil, true, closing)
 		return
 	}
 	if a.ue.replyDrought != nil {
@@ -215,33 +227,49 @@ func (a *udpWriteBatchAggregator) flush() {
 	if a.ue.replyDrought != nil {
 		a.ue.observeDroughtBatch(items, n, err, time.Now())
 	}
+	if closing {
+		a.items = nil
+		a.buf = nil
+	}
 	a.mu.Unlock()
 
 	if err != nil {
-		a.ue.applyBatchedFlushResult(err, n > 0)
+		a.ue.applyBatchedFlushResult(err, n > 0, closing)
 		return
 	}
 	if n < len(items) {
-		a.ue.applyBatchedFlushResult(fmt.Errorf("%w: batched write sent %d/%d datagrams", io.ErrShortWrite, n, len(items)), n > 0)
+		a.ue.applyBatchedFlushResult(fmt.Errorf("%w: batched write sent %d/%d datagrams", io.ErrShortWrite, n, len(items)), n > 0, closing)
 		return
 	}
-	a.ue.applyBatchedFlushResult(nil, true)
+	a.ue.applyBatchedFlushResult(nil, true, closing)
 }
 
-func (ue *UdpEndpoint) applyBatchedFlushResult(err error, sentAny bool) {
+func (ue *UdpEndpoint) applyBatchedFlushResult(err error, sentAny bool, closing bool) {
 	if err != nil {
-		classified := ue.handleWriteError(err)
+		var classified error
+		if closing {
+			// Called synchronously from closePreservingFlowIdentity inside
+			// ue.closeOnce.Do; calling handleWriteError -> retire() would
+			// re-enter ue.closeOnce.Do on the same goroutine and deadlock.
+			classified = err
+		} else {
+			classified = ue.handleWriteError(err)
+		}
 		if sentAny {
 			ue.hasSent.Store(true)
 			ue.lastSendNano.Store(time.Now().UnixNano())
 		}
-		ue.reportLocalWriteFailure(classified)
+		if !closing {
+			ue.reportLocalWriteFailure(classified)
+		}
 		return
 	}
 	ue.writeSoftErrorCount.Store(0)
 	ue.hasSent.Store(true)
 	ue.lastSendNano.Store(time.Now().UnixNano())
-	ue.reportLocalWriteSuccess()
+	if !closing {
+		ue.reportLocalWriteSuccess()
+	}
 }
 
 // Close prevents future appends, waits for any active write, and flushes the
@@ -262,5 +290,5 @@ func (a *udpWriteBatchAggregator) Close() {
 		// started; flush and Close synchronize through a.mu instead.
 		timer.Stop()
 	}
-	a.flush()
+	a.flushInternal(true)
 }

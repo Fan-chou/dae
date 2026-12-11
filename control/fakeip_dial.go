@@ -851,6 +851,18 @@ func (c *ControlPlane) enablePassiveReplyPinIfEligible(p *proxyDialParam, res *p
 	}
 }
 
+func resolveDNSPreferV6(d *dialer.Dialer, dest netip.Addr) bool {
+	if d != nil {
+		switch d.ResolveDNSPrefer() {
+		case dialer.ResolveDNSPreferIPv4, dialer.ResolveDNSIPv4Only:
+			return false
+		case dialer.ResolveDNSPreferIPv6, dialer.ResolveDNSIPv6Only:
+			return true
+		}
+	}
+	return dest.Is6() && !dest.Is4In6()
+}
+
 func (c *ControlPlane) applyProxyResolveDNS(ctx context.Context, p *proxyDialParam, res *proxyDialResult) error {
 	if res == nil || p == nil || p.Network != "udp" {
 		return nil
@@ -871,7 +883,7 @@ func (c *ControlPlane) applyProxyResolveDNS(ctx context.Context, p *proxyDialPar
 		c.enablePassiveReplyPinIfEligible(p, res)
 		return nil
 	}
-	preferV6 := p.Dest.Addr().Is6() && !p.Dest.Addr().Is4In6()
+	preferV6 := resolveDNSPreferV6(res.Dialer, p.Dest.Addr())
 	key := resolveDNSResultKey(res, domain, preferV6)
 	c.resolveDNSPins.clearSpeculativeCooldown(key)
 	now := time.Now()
@@ -908,8 +920,12 @@ func (c *ControlPlane) applyProxyResolveDNS(ctx context.Context, p *proxyDialPar
 	}
 
 	c.resolveDNSPins.metrics.misses.Add(1)
+	strictPrefer := res.Dialer.ResolveDNSPrefer().IsStrict()
 	allow, halfOpen := res.Dialer.AllowResolveDNS(now)
 	if !allow {
+		if strictPrefer {
+			return fmt.Errorf("resolve %s via %s: resolve_dns circuit open under strict %s", domain, dns, res.Dialer.ResolveDNSPrefer())
+		}
 		c.resolveDNSPins.metrics.failOpen.Add(1)
 		res.Dialer.RecordResolveDNSFailOpen()
 		if c.log != nil && res.Dialer.ShouldLogResolveDNSWarn(now, 30*time.Second) {
@@ -937,7 +953,7 @@ func (c *ControlPlane) applyProxyResolveDNS(ctx context.Context, p *proxyDialPar
 		if stderrors.Is(err, context.Canceled) {
 			return err
 		}
-		if !isAuthoritativeNegativeDNSResult(err) && halfOpen {
+		if !isAuthoritativeNegativeDNSResult(err) && halfOpen && !strictPrefer {
 			c.resolveDNSPins.metrics.failOpen.Add(1)
 			res.Dialer.RecordResolveDNSFailOpen()
 			c.setUdpDialTargetDomain(res, domain, p.Dest.Port())
@@ -1140,6 +1156,7 @@ func (c *ControlPlane) refreshProxyResolveDNSResult(res *proxyDialResult, domain
 
 func (c *ControlPlane) lookupProxyResolveDNSUncached(res *proxyDialResult, domain string, preferV6 bool) (netip.Addr, time.Duration, error) {
 	dns := res.Dialer.ResolveDNS()
+	strict := res.Dialer.ResolveDNSPrefer().IsStrict()
 	qtypes := [2]uint16{dnsmessage.TypeA, dnsmessage.TypeAAAA}
 	if preferV6 {
 		qtypes[0], qtypes[1] = dnsmessage.TypeAAAA, dnsmessage.TypeA
@@ -1180,15 +1197,20 @@ func (c *ControlPlane) lookupProxyResolveDNSUncached(res *proxyDialResult, domai
 			}
 			var ip netip.Addr
 			if err == nil {
-				ip, err = pickResolvedDialIP(addrs, preferV6, store)
+				ip, err = pickResolvedDialIPStrict(addrs, preferV6, strict, store)
 			}
 			results <- answer{ip, ttl, err}
 		}()
 	}
 	launch(qtypes[0])
-	timer := time.NewTimer(resolveDNSFallbackDelayForDialer(res.Dialer))
-	defer timer.Stop()
-	second := false
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	if !strict {
+		timer = time.NewTimer(resolveDNSFallbackDelayForDialer(res.Dialer))
+		defer timer.Stop()
+		timerC = timer.C
+	}
+	second := strict
 	remaining := 1
 	var lastErr error
 	allNegative := true
@@ -1199,7 +1221,7 @@ func (c *ControlPlane) lookupProxyResolveDNSUncached(res *proxyDialResult, domai
 				return netip.Addr{}, 0, fmt.Errorf("resolve %s via %s: %w: %w", domain, dns, netutils.ErrResolveTimeout, dnsCtx.Err())
 			}
 			return netip.Addr{}, 0, fmt.Errorf("resolve %s via %s: %w", domain, dns, dnsCtx.Err())
-		case <-timer.C:
+		case <-timerC:
 			if !second {
 				second = true
 				remaining++
@@ -1219,7 +1241,9 @@ func (c *ControlPlane) lookupProxyResolveDNSUncached(res *proxyDialResult, domai
 			if !second {
 				second = true
 				remaining++
-				timer.Stop()
+				if timer != nil {
+					timer.Stop()
+				}
 				launch(qtypes[1])
 			}
 		}
@@ -1248,6 +1272,10 @@ func (c *ControlPlane) hasResolveDNSNode() bool {
 }
 
 func pickResolvedDialIP(addrs []netip.Addr, preferV6 bool, store *FakeIPStore) (netip.Addr, error) {
+	return pickResolvedDialIPStrict(addrs, preferV6, false, store)
+}
+
+func pickResolvedDialIPStrict(addrs []netip.Addr, preferV6 bool, strict bool, store *FakeIPStore) (netip.Addr, error) {
 	var fallback netip.Addr
 	for _, ip := range addrs {
 		if store != nil && store.Contains(ip) {
@@ -1257,7 +1285,7 @@ func pickResolvedDialIP(addrs []netip.Addr, preferV6 bool, store *FakeIPStore) (
 		if preferV6 == isV6 {
 			return ip, nil
 		}
-		if !fallback.IsValid() {
+		if !strict && !fallback.IsValid() {
 			fallback = ip
 		}
 	}

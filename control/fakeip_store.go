@@ -6,11 +6,13 @@
 package control
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -26,24 +28,33 @@ const (
 	fakeIPSnapshotMagic      = "KDAEFAK1"
 	fakeIPStoreVersionV1     = 1
 	fakeIPStoreVersionV2     = 2
-	fakeIPStoreVersion       = 3
+	fakeIPStoreVersionV3     = 3
+	fakeIPStoreVersion       = 4
 	fakeIPWalAlloc           = uint8(1)
 	fakeIPWalAllocV2         = uint8(2)
+	fakeIPWalAllocV3         = uint8(3)
 	fakeIPRecordRetired      = uint8(1)
 	fakeIPFileMode           = 0o600
 	fakeIPDirMode            = 0o700
 	fakeIPSnapshotName       = "mapping.bin"
 	fakeIPWalName            = "mapping.wal"
+	fakeIPWalPrevName        = "mapping.wal.prev"
 	fakeIPWalCompactMinBytes = 64 << 10
 )
 
 var (
-	fakeIPDefaultInet4   = netip.MustParsePrefix("198.18.0.0/15")
-	fakeIPDefaultInet6   = netip.MustParsePrefix("fd00:daee::/96")
-	fakeIPTombstoneGrace = 24 * time.Hour
-	fakeIPFdatasync      = unix.Fdatasync
-	fakeIPWalWriteHook   func([]byte) error
-	errFakeIPNotDurable  = errors.New("fakeip wal sync failed")
+	fakeIPDefaultInet4           = netip.MustParsePrefix("198.18.0.0/15")
+	fakeIPDefaultInet6           = netip.MustParsePrefix("fd00:daee::/96")
+	fakeIPTombstoneGrace         = 24 * time.Hour
+	fakeIPFdatasync              = unix.Fdatasync
+	fakeIPWalWriteHook           func([]byte) error
+	fakeIPCompactBeforeWriteHook func()
+	fakeIPSnapshotWriteHook      func(string) error
+	fakeIPFsyncDir               = fsyncDir
+	fakeIPWalRemove              = os.Remove
+	fakeIPWalRename              = os.Rename
+	fakeIPCompactRetryBackoff    = 2 * time.Second
+	errFakeIPNotDurable          = errors.New("fakeip wal sync failed")
 )
 
 var (
@@ -94,26 +105,38 @@ type FakeIPStore struct {
 	// Stable peer aliases cannot be evicted, reused, or reset after disk corruption.
 	stableAliases bool
 
-	mu       sync.RWMutex
-	ready    bool
-	closed   bool
-	active   *fakeIPGeneration
-	retired  []*fakeIPGeneration
-	records  []fakeIPRecord
-	intern   []string
-	names    map[string]fakeIPInternID
-	rev4     map[uint32]fakeIPInternID
-	rev6     map[[16]byte]fakeIPInternID
-	seq            uint64
-	durable        uint64
-	syncErr        error
-	wal            *os.File
-	walSyncRunning bool
-	waiters        map[uint64][]chan struct{}
-	maxLive  int
-	maxBytes int
-	diskOK   bool
-	loadWarn error
+	mu                      sync.RWMutex
+	ready                   bool
+	closed                  bool
+	active                  *fakeIPGeneration
+	retired                 []*fakeIPGeneration
+	records                 []fakeIPRecord
+	intern                  []string
+	freeIDs                 []fakeIPInternID
+	names                   map[string]fakeIPInternID
+	rev4                    map[uint32]fakeIPInternID
+	rev6                    map[[16]byte]fakeIPInternID
+	seq                     uint64
+	durable                 uint64
+	syncErr                 error
+	wal                     *os.File
+	walBytes                int64
+	walTruncateTo           int64
+	walNeedsTrunc           bool
+	walPrevLoaded           bool
+	walDirUnsynced          bool
+	walSyncRunning          bool
+	walSyncDone             chan struct{}
+	compactPending          bool
+	compacting              bool
+	compactDone             chan struct{}
+	lastCompactFail         time.Time
+	lastCompactFailWalBytes int64
+	waiters                 map[uint64][]chan struct{}
+	maxLive                 int
+	maxBytes                int
+	diskOK                  bool
+	loadWarn                error
 	// epoch changes whenever memory is reset; leases from an older table
 	// never protect or release records in the new one.
 	epoch      uint64
@@ -135,7 +158,7 @@ func NewFakeIPStore(dir string, maxEntries int) *FakeIPStore {
 		rev6:     make(map[[16]byte]fakeIPInternID),
 		waiters:  make(map[uint64][]chan struct{}),
 		maxLive:  maxEntries,
-		maxBytes: max(2<<20, 64+maxEntries*256),
+		maxBytes: max(4<<20, 64+maxEntries*512),
 	}
 }
 
@@ -179,8 +202,19 @@ func (s *FakeIPStore) Open(inet4, inet6 netip.Prefix) error {
 	if err := s.openWalLocked(); err != nil {
 		return err
 	}
+	if err := fakeIPFsyncDir(s.dir); err != nil {
+		_ = s.wal.Close()
+		s.wal = nil
+		s.walBytes = 0
+		return fmt.Errorf("sync fakeip wal directory: %w", err)
+	}
 	_, snapErr := os.Stat(filepath.Join(s.dir, fakeIPSnapshotName))
 	s.diskOK = loadErr == nil || os.IsNotExist(snapErr)
+	if s.walPrevLoaded && s.diskOK {
+		// Consolidate any rotated WAL segment left by a crash mid-compaction so
+		// steady-state rotations always start without a pre-existing prev file.
+		_ = s.flushSnapshotLocked()
+	}
 	s.ready = true
 	return nil
 }
@@ -190,12 +224,17 @@ func (s *FakeIPStore) resetMemoryLocked(inet4, inet6 netip.Prefix) {
 	s.retired = nil
 	s.records = nil
 	s.intern = nil
+	s.freeIDs = nil
 	s.names = make(map[string]fakeIPInternID)
 	s.rev4 = make(map[uint32]fakeIPInternID)
 	s.rev6 = make(map[[16]byte]fakeIPInternID)
 	s.seq = 0
 	s.durable = 0
 	s.syncErr = nil
+	s.walBytes = 0
+	s.walTruncateTo = 0
+	s.walNeedsTrunc = false
+	s.walPrevLoaded = false
 	s.epoch++
 	s.leases = nil
 	s.leaseCount = 0
@@ -203,7 +242,7 @@ func (s *FakeIPStore) resetMemoryLocked(inet4, inet6 netip.Prefix) {
 
 func (s *FakeIPStore) quarantineDiskLocked() {
 	ts := fmt.Sprintf("%d", time.Now().UnixNano())
-	for _, name := range []string{fakeIPSnapshotName, fakeIPWalName} {
+	for _, name := range []string{fakeIPSnapshotName, fakeIPWalName, fakeIPWalPrevName} {
 		src := filepath.Join(s.dir, name)
 		if _, err := os.Stat(src); err != nil {
 			continue
@@ -217,15 +256,33 @@ func (s *FakeIPStore) Close() error {
 		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closed = true
 	s.ready = false
 	s.failUndurableWaitersLocked()
-	if s.wal != nil {
-		_ = s.flushSnapshotLocked()
-		err := s.wal.Close()
-		s.wal = nil
-		return err
+	for (s.walSyncRunning && s.walSyncDone != nil) || (s.compacting && s.compactDone != nil) {
+		var done chan struct{}
+		if s.walSyncRunning && s.walSyncDone != nil {
+			done = s.walSyncDone
+		} else {
+			done = s.compactDone
+		}
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
+	}
+	defer s.mu.Unlock()
+	if s.wal != nil || s.walDirUnsynced {
+		flushErr := s.flushSnapshotLocked()
+		var closeErr error
+		if s.wal != nil {
+			closeErr = s.wal.Close()
+			s.wal = nil
+			s.walBytes = 0
+		}
+		if flushErr == nil {
+			s.walDirUnsynced = false
+		}
+		return errors.Join(flushErr, closeErr)
 	}
 	return nil
 }
@@ -518,6 +575,9 @@ func (s *FakeIPStore) publishedAfterWait(v4, v6 netip.Addr, seq uint64) (netip.A
 }
 
 func (s *FakeIPStore) WaitDurable(seq uint64) error {
+	if s == nil {
+		return errFakeIPStoreClosed
+	}
 	if seq == 0 {
 		return nil
 	}
@@ -526,10 +586,32 @@ func (s *FakeIPStore) WaitDurable(seq uint64) error {
 		s.mu.Unlock()
 		return nil
 	}
+	if s.closed {
+		err := s.syncErr
+		if err == nil {
+			err = errFakeIPStoreClosed
+		}
+		s.mu.Unlock()
+		return fmt.Errorf("fakeip mapping not durable: %w", err)
+	}
 	ch := s.waiterLocked(seq)
 	s.mu.Unlock()
 	<-ch
-	return nil
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.durable >= seq {
+		return nil
+	}
+	err := s.syncErr
+	if err == nil {
+		if s.closed {
+			err = errFakeIPStoreClosed
+		} else {
+			err = errFakeIPNotDurable
+		}
+	}
+	return fmt.Errorf("fakeip mapping not durable: %w", err)
 }
 
 func (s *FakeIPStore) ApplyRanges(inet4, inet6 netip.Prefix) {
@@ -738,6 +820,19 @@ func (s *FakeIPStore) internLocked(qname string) fakeIPInternID {
 }
 
 func (s *FakeIPStore) internNewLocked(qname string) fakeIPInternID {
+	for len(s.freeIDs) > 0 {
+		last := len(s.freeIDs) - 1
+		id := s.freeIDs[last]
+		s.freeIDs = s.freeIDs[:last]
+		if int(id) < len(s.records) && s.records[id].qname == "" && !s.leasedLocked(int(id)) {
+			s.records[id] = fakeIPRecord{}
+			if int(id) < len(s.intern) {
+				s.intern[id] = qname
+			}
+			s.names[qname] = id
+			return id
+		}
+	}
 	id := fakeIPInternID(len(s.intern))
 	s.intern = append(s.intern, qname)
 	s.names[qname] = id
@@ -759,19 +854,13 @@ func (s *FakeIPStore) lookBackLocked(addr netip.Addr) (fakeIPInternID, bool) {
 func (s *FakeIPStore) allocateLocked(qname string, ipv4 bool) (netip.Addr, error) {
 	gen := s.active
 	var prefix netip.Prefix
-	var used map[uint32]struct{}
+	var activeUsed map[uint32]struct{}
 	if ipv4 {
 		prefix = gen.inet4
-		used = gen.usedV4
-		if !s.stableAliases {
-			used = unionUsed(gen.usedV4, s.retired, true)
-		}
+		activeUsed = gen.usedV4
 	} else {
 		prefix = gen.inet6
-		used = gen.usedV6
-		if !s.stableAliases {
-			used = unionUsed(gen.usedV6, s.retired, false)
-		}
+		activeUsed = gen.usedV6
 	}
 	size := fakeIPPoolSize(prefix)
 	if size == 0 {
@@ -790,7 +879,10 @@ func (s *FakeIPStore) allocateLocked(qname string, ipv4 bool) (netip.Addr, error
 		if off == 0 {
 			continue
 		}
-		if _, taken := used[off]; taken {
+		// Fast zero-copy check on the active generation offset table. When retired
+		// generations exist, s.lookBackLocked(addr) below checks actual IPs in
+		// rev4/rev6, avoiding both O(N) map copying and cross-prefix offset clashes.
+		if _, taken := activeUsed[off]; taken {
 			continue
 		}
 		addr, err := fakeIPFromOffset(prefix, off)
@@ -805,29 +897,15 @@ func (s *FakeIPStore) allocateLocked(qname string, ipv4 bool) (netip.Addr, error
 	return netip.Addr{}, fmt.Errorf("fakeip pool exhausted")
 }
 
-func unionUsed(active map[uint32]struct{}, retired []*fakeIPGeneration, ipv4 bool) map[uint32]struct{} {
-	out := make(map[uint32]struct{}, len(active))
-	for off := range active {
-		out[off] = struct{}{}
-	}
-	for _, gen := range retired {
-		src := gen.usedV4
-		if !ipv4 {
-			src = gen.usedV6
-		}
-		for off := range src {
-			out[off] = struct{}{}
-		}
-	}
-	return out
-}
-
 func (s *FakeIPStore) evictIfNeededLocked() (restore func(), err error) {
 	restore = func() {}
 	if s.stableAliases {
-		if len(s.records) >= s.maxLive {
+		if len(s.names) >= s.maxLive {
 			return restore, fmt.Errorf("UDP peer mapping table full (limit %d); increase udp_cross_family_max_entries and restart while retaining the mapping files", s.maxLive)
 		}
+		return restore, nil
+	}
+	if s.active != nil && len(s.active.forward) < s.maxLive {
 		return restore, nil
 	}
 	live := 0
@@ -870,6 +948,9 @@ func (s *FakeIPStore) evictIfNeededLocked() (restore func(), err error) {
 
 func (s *FakeIPStore) expireTombstonesLocked(now time.Time) {
 	if s.stableAliases {
+		return
+	}
+	if s.active != nil && len(s.records)-len(s.freeIDs) <= len(s.active.forward) {
 		return
 	}
 	graceSec := int64(fakeIPTombstoneGrace / time.Second)
@@ -950,6 +1031,9 @@ func (s *FakeIPStore) releaseTombstoneLocked(i int) {
 	if i < len(s.intern) {
 		s.intern[i] = ""
 	}
+	if !s.leasedLocked(i) {
+		s.freeIDs = append(s.freeIDs, fakeIPInternID(i))
+	}
 }
 
 func (s *FakeIPStore) waiterLocked(seq uint64) chan struct{} {
@@ -960,28 +1044,51 @@ func (s *FakeIPStore) waiterLocked(seq uint64) chan struct{} {
 	}
 	ch := make(chan struct{})
 	s.waiters[seq] = append(s.waiters[seq], ch)
-	if !s.walSyncRunning {
-		s.walSyncRunning = true
-		go s.runWalSyncLoop()
-	}
+	s.ensureWalSyncLoopLocked()
 	return ch
+}
+
+func (s *FakeIPStore) ensureWalSyncLoopLocked() {
+	if s.walSyncRunning || s.closed || s.wal == nil {
+		return
+	}
+	s.walSyncRunning = true
+	done := make(chan struct{})
+	s.walSyncDone = done
+	go s.runWalSyncLoop(done)
 }
 
 // runWalSyncLoop serializes WAL fdatasync calls so concurrent Assign bursts
 // coalesce into group commits instead of racing parallel fdatasync syscalls.
-func (s *FakeIPStore) runWalSyncLoop() {
+// All active WAL rotations also run serially here after fdatasync completes so
+// a rotation can never close/reuse the fd underneath an in-flight fdatasync.
+func (s *FakeIPStore) runWalSyncLoop(done chan struct{}) {
+	exitLocked := func() {
+		s.walSyncRunning = false
+		if s.walSyncDone == done {
+			s.walSyncDone = nil
+		}
+		close(done)
+		s.mu.Unlock()
+	}
 	for {
 		s.mu.Lock()
 		if s.wal == nil || s.closed {
 			s.failUndurableWaitersLocked()
-			s.walSyncRunning = false
-			s.mu.Unlock()
+			exitLocked()
 			return
 		}
 		if s.durable >= s.seq {
 			s.broadcastLocked()
-			s.walSyncRunning = false
-			s.mu.Unlock()
+			if s.compactPending {
+				s.compactPending = false
+				_ = s.maybeCompactLocked()
+				if s.seq > s.durable || s.compactPending {
+					s.mu.Unlock()
+					continue
+				}
+			}
+			exitLocked()
 			return
 		}
 		toSync := s.seq
@@ -993,15 +1100,13 @@ func (s *FakeIPStore) runWalSyncLoop() {
 		s.mu.Lock()
 		if s.wal == nil || s.closed {
 			s.failUndurableWaitersLocked()
-			s.walSyncRunning = false
-			s.mu.Unlock()
+			exitLocked()
 			return
 		}
 		if err != nil {
 			s.syncErr = err
 			s.failUndurableWaitersLocked()
-			s.walSyncRunning = false
-			s.mu.Unlock()
+			exitLocked()
 			return
 		}
 		if s.durable < toSync {
@@ -1013,16 +1118,16 @@ func (s *FakeIPStore) runWalSyncLoop() {
 			s.mu.Unlock()
 			continue
 		}
+		s.compactPending = false
 		if err := s.maybeCompactLocked(); err != nil {
 			// Mapping is already durable; snapshot retry happens on Close.
 			_ = err
 		}
-		if s.seq > s.durable {
+		if s.seq > s.durable || s.compactPending {
 			s.mu.Unlock()
 			continue
 		}
-		s.walSyncRunning = false
-		s.mu.Unlock()
+		exitLocked()
 		return
 	}
 }
@@ -1140,11 +1245,25 @@ func (s *FakeIPStore) openWalLocked() error {
 		_ = f.Close()
 		return err
 	}
-	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+	if s.walNeedsTrunc {
+		if err := f.Truncate(s.walTruncateTo); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("truncate fakeip wal crash tail: %w", err)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("sync truncated fakeip wal: %w", err)
+		}
+		s.walNeedsTrunc = false
+		s.walTruncateTo = 0
+	}
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
 		_ = f.Close()
 		return err
 	}
 	s.wal = f
+	s.walBytes = size
 	return nil
 }
 
@@ -1178,15 +1297,45 @@ func (s *FakeIPStore) indexReverseLocked(id fakeIPInternID, rec fakeIPRecord) {
 }
 
 func (s *FakeIPStore) appendWalLocked(rec fakeIPRecord) error {
-	if s.wal == nil {
-		return fmt.Errorf("fakeip wal is not open")
+	if s.wal == nil || s.walDirUnsynced {
+		if s.wal == nil {
+			if err := s.openWalLocked(); err != nil {
+				s.walDirUnsynced = true
+				return err
+			}
+		}
+		if err := fakeIPFsyncDir(s.dir); err != nil {
+			_ = s.wal.Close()
+			s.wal = nil
+			s.walBytes = 0
+			s.walDirUnsynced = true
+			return fmt.Errorf("fakeip wal directory not synced: %w", err)
+		}
+		s.walDirUnsynced = false
+	}
+	if len(rec.qname) > math.MaxUint16 {
+		return fmt.Errorf("fakeip qname too long: %d bytes", len(rec.qname))
 	}
 	off, err := s.wal.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err
 	}
-	var buf [512]byte
-	n := encodeFakeIPWalRecord(buf[:], rec)
+	need := fakeIPWalRecordMaxLen(len(rec.qname))
+	var stackBuf [512]byte
+	buf := stackBuf[:]
+	if need > len(buf) {
+		buf = make([]byte, need)
+	}
+	n := encodeFakeIPWalRecordV3(buf, rec)
+	if s.maxBytes > 0 && s.walBytes+int64(n) > int64(s.maxBytes) {
+		// Enforce the same WAL size cap as loadLocked so Assign never confirms a
+		// mapping into a WAL file that crash recovery would quarantine as too large.
+		if !s.compacting {
+			s.compactPending = true
+			s.ensureWalSyncLoopLocked()
+		}
+		return fmt.Errorf("fakeip wal size %d exceeds max %d", s.walBytes+int64(n), s.maxBytes)
+	}
 	if fakeIPWalWriteHook != nil {
 		if hookErr := fakeIPWalWriteHook(buf[:n]); hookErr != nil {
 			return hookErr
@@ -1201,16 +1350,17 @@ func (s *FakeIPStore) appendWalLocked(rec fakeIPRecord) error {
 		}
 		return err
 	}
+	s.walBytes += int64(nw)
 	return nil
 }
 
-func encodeFakeIPWalRecord(dst []byte, rec fakeIPRecord) int {
+func fakeIPWalRecordMaxLen(qlen int) int {
+	return 1 + 8 + 2 + qlen + 4 + 16 + 8 + 18 + 18
+}
+
+func encodeFakeIPWalRecordV3(dst []byte, rec fakeIPRecord) int {
 	q := []byte(rec.qname)
-	need := 1 + 8 + 2 + len(q) + 4 + 16 + 8 + 17 + 17
-	if len(dst) < need {
-		panic("wal buffer too small")
-	}
-	dst[0] = fakeIPWalAllocV2
+	dst[0] = fakeIPWalAllocV3
 	binary.LittleEndian.PutUint64(dst[1:9], rec.seq)
 	binary.LittleEndian.PutUint16(dst[9:11], uint16(len(q)))
 	copy(dst[11:], q)
@@ -1229,26 +1379,64 @@ func encodeFakeIPWalRecord(dst []byte, rec fakeIPRecord) int {
 	off += 16
 	binary.LittleEndian.PutUint64(dst[off:], uint64(rec.updatedUnix))
 	off += 8
-	off += encodePrefixTo(dst[off:], rec.origin4)
-	off += encodePrefixTo(dst[off:], rec.origin6)
+	off += encodePrefixV2To(dst[off:], rec.origin4)
+	off += encodePrefixV2To(dst[off:], rec.origin6)
 	return off
 }
 
-func encodePrefixTo(dst []byte, p netip.Prefix) int {
+func encodePrefixV2To(dst []byte, p netip.Prefix) int {
 	if !p.IsValid() {
-		dst[0] = 0xff
-		return 17
+		dst[0] = 0
+		return 1
 	}
 	if p.Addr().Is4() || p.Addr().Is4In6() {
-		dst[0] = byte(p.Bits())
+		dst[0] = 4
+		dst[1] = byte(p.Bits())
 		raw := p.Addr().Unmap().As4()
-		copy(dst[1:], raw[:])
-		return 5
+		copy(dst[2:], raw[:])
+		return 6
 	}
-	dst[0] = byte(p.Bits())
+	dst[0] = 6
+	dst[1] = byte(p.Bits())
 	raw := p.Addr().As16()
-	copy(dst[1:], raw[:])
-	return 17
+	copy(dst[2:], raw[:])
+	return 18
+}
+
+func decodePrefixV2(b []byte) (netip.Prefix, int, error) {
+	if len(b) < 1 {
+		return netip.Prefix{}, 0, io.ErrUnexpectedEOF
+	}
+	switch b[0] {
+	case 0:
+		return netip.Prefix{}, 1, nil
+	case 4:
+		if len(b) < 6 {
+			return netip.Prefix{}, 0, io.ErrUnexpectedEOF
+		}
+		bits := int(b[1])
+		if bits > 32 {
+			return netip.Prefix{}, 0, fmt.Errorf("invalid ipv4 prefix bits %d", bits)
+		}
+		var raw [4]byte
+		copy(raw[:], b[2:6])
+		p, err := netip.AddrFrom4(raw).Prefix(bits)
+		return p, 6, err
+	case 6:
+		if len(b) < 18 {
+			return netip.Prefix{}, 0, io.ErrUnexpectedEOF
+		}
+		bits := int(b[1])
+		if bits > 128 {
+			return netip.Prefix{}, 0, fmt.Errorf("invalid ipv6 prefix bits %d", bits)
+		}
+		var raw [16]byte
+		copy(raw[:], b[2:18])
+		p, err := netip.AddrFrom16(raw).Prefix(bits)
+		return p, 18, err
+	default:
+		return netip.Prefix{}, 0, fmt.Errorf("unknown fakeip prefix family %d", b[0])
+	}
 }
 
 func (s *FakeIPStore) loadLocked() error {
@@ -1265,6 +1453,25 @@ func (s *FakeIPStore) loadLocked() error {
 			return err
 		}
 	}
+	snapSeq := s.seq
+
+	prevPath := filepath.Join(s.dir, fakeIPWalPrevName)
+	prevBody, err := os.ReadFile(prevPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if len(prevBody) > s.maxBytes {
+		return fmt.Errorf("fakeip prev wal too large")
+	}
+	if err == nil {
+		s.walPrevLoaded = true
+		if len(prevBody) > 0 {
+			if _, err := s.replayWalLocked(prevBody, snapSeq); err != nil {
+				return err
+			}
+		}
+	}
+
 	walPath := filepath.Join(s.dir, fakeIPWalName)
 	walBody, err := os.ReadFile(walPath)
 	if err != nil && !os.IsNotExist(err) {
@@ -1274,16 +1481,22 @@ func (s *FakeIPStore) loadLocked() error {
 		return fmt.Errorf("fakeip wal too large")
 	}
 	if len(walBody) > 0 {
-		if err := s.replayWalLocked(walBody); err != nil {
+		validOff, err := s.replayWalLocked(walBody, snapSeq)
+		if err != nil {
 			return err
 		}
+		if validOff < int64(len(walBody)) {
+			s.walTruncateTo = validOff
+			s.walNeedsTrunc = true
+		}
 	}
+	s.durable = s.seq
 	s.expireTombstonesLocked(time.Now())
 	return nil
 }
 
 func (s *FakeIPStore) decodeSnapshotLocked(body []byte) error {
-	if len(body) < 8+4+5+17+4 {
+	if len(body) < 8+4 {
 		return io.ErrUnexpectedEOF
 	}
 	if string(body[:8]) != fakeIPSnapshotMagic {
@@ -1292,15 +1505,25 @@ func (s *FakeIPStore) decodeSnapshotLocked(body []byte) error {
 	off := 8
 	ver := binary.LittleEndian.Uint32(body[off:])
 	off += 4
-	if ver != fakeIPStoreVersion && ver != fakeIPStoreVersionV2 && ver != fakeIPStoreVersionV1 {
+	if ver != fakeIPStoreVersion && ver != fakeIPStoreVersionV3 && ver != fakeIPStoreVersionV2 && ver != fakeIPStoreVersionV1 {
 		return fmt.Errorf("unsupported fakeip version %d", ver)
 	}
-	inet4, n, err := decodePrefix(body[off:])
+	decodePref := decodePrefix
+	var snapSeq uint64
+	if ver >= fakeIPStoreVersion {
+		decodePref = decodePrefixV2
+		if off+8 > len(body) {
+			return io.ErrUnexpectedEOF
+		}
+		snapSeq = binary.LittleEndian.Uint64(body[off:])
+		off += 8
+	}
+	inet4, n, err := decodePref(body[off:])
 	if err != nil {
 		return err
 	}
 	off += n
-	inet6, n, err := decodePrefix(body[off:])
+	inet6, n, err := decodePref(body[off:])
 	if err != nil {
 		return err
 	}
@@ -1320,12 +1543,12 @@ func (s *FakeIPStore) decodeSnapshotLocked(body []byte) error {
 		retiredN := binary.LittleEndian.Uint32(body[off:])
 		off += 4
 		for i := uint32(0); i < retiredN; i++ {
-			r4, n, err := decodePrefix(body[off:])
+			r4, n, err := decodePref(body[off:])
 			if err != nil {
 				return err
 			}
 			off += n
-			r6, n, err := decodePrefix(body[off:])
+			r6, n, err := decodePref(body[off:])
 			if err != nil {
 				return err
 			}
@@ -1360,6 +1583,9 @@ func (s *FakeIPStore) decodeSnapshotLocked(body []byte) error {
 			rec.origin4, rec.origin6 = inferOrphanFakeIPPrefixes(rec)
 		}
 		s.placeRecordLocked(rec)
+	}
+	if snapSeq > s.seq {
+		s.seq = snapSeq
 	}
 	s.applyRangesLocked(wanted4, wanted6, false)
 	s.durable = s.seq
@@ -1459,25 +1685,32 @@ func (s *FakeIPStore) placeRecordLocked(rec fakeIPRecord) {
 	s.markUsedLocked(gen, id, rec)
 }
 
-func (s *FakeIPStore) replayWalLocked(body []byte) error {
+func (s *FakeIPStore) replayWalLocked(body []byte, snapSeq uint64) (validOff int64, err error) {
+	defer func() {
+		s.durable = s.seq
+	}()
 	off := 0
 	for off < len(body) {
+		recStart := off
 		if off+11 > len(body) {
-			// Truncated tail after a crash: keep complete records.
-			return nil
+			// Truncated tail after a crash: keep complete records before recStart.
+			return int64(recStart), nil
 		}
-		if body[off] != fakeIPWalAlloc && body[off] != fakeIPWalAllocV2 {
-			return fmt.Errorf("unknown fakeip wal type %d", body[off])
+		recType := body[off]
+		if recType != fakeIPWalAlloc && recType != fakeIPWalAllocV2 && recType != fakeIPWalAllocV3 {
+			return 0, fmt.Errorf("unknown fakeip wal type %d", recType)
 		}
-		walV2 := body[off] == fakeIPWalAllocV2
 		seq := binary.LittleEndian.Uint64(body[off+1 : off+9])
 		qlen := int(binary.LittleEndian.Uint16(body[off+9 : off+11]))
 		need := 11 + qlen + 4 + 16 + 8
-		if walV2 {
+		switch recType {
+		case fakeIPWalAllocV2:
 			need += 5 + 5
+		case fakeIPWalAllocV3:
+			need += 1 + 1
 		}
 		if off+need > len(body) {
-			return nil
+			return int64(recStart), nil
 		}
 		off += 11
 		qname := string(body[off : off+qlen])
@@ -1497,24 +1730,38 @@ func (s *FakeIPStore) replayWalLocked(body []byte) error {
 			updatedUnix: updated,
 			seq:         seq,
 		}
-		if walV2 {
-			origin4, n, err := decodePrefix(body[off:])
-			if err != nil {
-				return nil
+		if recType == fakeIPWalAllocV2 || recType == fakeIPWalAllocV3 {
+			decodePref := decodePrefix
+			if recType == fakeIPWalAllocV3 {
+				decodePref = decodePrefixV2
+			}
+			origin4, n, prefErr := decodePref(body[off:])
+			if prefErr != nil {
+				if errors.Is(prefErr, io.ErrUnexpectedEOF) {
+					return int64(recStart), nil
+				}
+				return 0, prefErr
 			}
 			off += n
-			origin6, n, err := decodePrefix(body[off:])
-			if err != nil {
-				return nil
+			origin6, n, prefErr := decodePref(body[off:])
+			if prefErr != nil {
+				if errors.Is(prefErr, io.ErrUnexpectedEOF) {
+					return int64(recStart), nil
+				}
+				return 0, prefErr
 			}
 			off += n
 			rec.origin4 = origin4
 			rec.origin6 = origin6
 		}
+		// Records already covered by the snapshot (seq <= snapSeq) must not
+		// resurrect entries that were later evicted before the snapshot.
+		if rec.seq > 0 && rec.seq <= snapSeq {
+			continue
+		}
 		s.placeRecordLocked(rec)
 	}
-	s.durable = s.seq
-	return nil
+	return int64(off), nil
 }
 
 func decodePrefix(b []byte) (netip.Prefix, int, error) {
@@ -1554,11 +1801,12 @@ func decodeFakeIPRecord(b []byte, ver uint32) (fakeIPRecord, int, error) {
 	}
 	qlen := int(binary.LittleEndian.Uint16(b[:2]))
 	need := 2 + qlen + 4 + 16 + 8
-	if ver >= fakeIPStoreVersionV2 {
-		need += 1 + 8 + 5 + 5
-	}
 	if ver >= fakeIPStoreVersion {
-		need += 8
+		need += 1 + 8 + 1 + 1 + 8
+	} else if ver >= fakeIPStoreVersionV3 {
+		need += 1 + 8 + 5 + 5 + 8
+	} else if ver >= fakeIPStoreVersionV2 {
+		need += 1 + 8 + 5 + 5
 	}
 	if len(b) < need {
 		return fakeIPRecord{}, 0, io.ErrUnexpectedEOF
@@ -1585,19 +1833,23 @@ func decodeFakeIPRecord(b []byte, ver uint32) (fakeIPRecord, int, error) {
 		rec.retired = flags&fakeIPRecordRetired != 0
 		rec.seq = binary.LittleEndian.Uint64(b[off : off+8])
 		off += 8
-		origin4, n, err := decodePrefix(b[off:])
+		decodePref := decodePrefix
+		if ver >= fakeIPStoreVersion {
+			decodePref = decodePrefixV2
+		}
+		origin4, n, err := decodePref(b[off:])
 		if err != nil {
 			return fakeIPRecord{}, 0, err
 		}
 		off += n
-		origin6, n, err := decodePrefix(b[off:])
+		origin6, n, err := decodePref(b[off:])
 		if err != nil {
 			return fakeIPRecord{}, 0, err
 		}
 		off += n
 		rec.origin4 = origin4
 		rec.origin6 = origin6
-		if ver >= fakeIPStoreVersion {
+		if ver >= fakeIPStoreVersionV3 {
 			if off+8 > len(b) {
 				return fakeIPRecord{}, 0, io.ErrUnexpectedEOF
 			}
@@ -1610,82 +1862,24 @@ func decodeFakeIPRecord(b []byte, ver uint32) (fakeIPRecord, int, error) {
 	return rec, off, nil
 }
 
-func (s *FakeIPStore) flushSnapshotLocked() error {
-	if s.active == nil || !s.diskOK {
-		return nil
-	}
-	tmp := filepath.Join(s.dir, fakeIPSnapshotName+".tmp")
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fakeIPFileMode)
-	if err != nil {
-		return err
-	}
-	if err := writeFakeIPSnapshot(f, s); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, filepath.Join(s.dir, fakeIPSnapshotName)); err != nil {
-		return err
-	}
-	if err := fsyncDir(s.dir); err != nil {
-		return err
-	}
-	if s.wal != nil {
-		if err := s.wal.Truncate(0); err != nil {
-			return err
-		}
-		if _, err := s.wal.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-	}
-	return nil
+type fakeIPPrefixPair struct {
+	inet4 netip.Prefix
+	inet6 netip.Prefix
 }
 
-func (s *FakeIPStore) maybeCompactLocked() error {
-	if s.wal == nil {
-		return nil
-	}
-	info, err := s.wal.Stat()
-	if err != nil {
-		return err
-	}
-	if info.Size() < int64(fakeIPWalCompactMinBytes) && (s.maxBytes == 0 || info.Size()*2 < int64(s.maxBytes)) {
-		return nil
-	}
-	return s.flushSnapshotLocked()
+type fakeIPSnapshotData struct {
+	seq     uint64
+	active4 netip.Prefix
+	active6 netip.Prefix
+	retired []fakeIPPrefixPair
+	live    []fakeIPRecord
 }
 
-func writeFakeIPSnapshot(w io.Writer, s *FakeIPStore) error {
-	var hdr [8 + 4]byte
-	copy(hdr[:8], fakeIPSnapshotMagic)
-	binary.LittleEndian.PutUint32(hdr[8:], fakeIPStoreVersion)
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	if err := writePrefix(w, s.active.inet4); err != nil {
-		return err
-	}
-	if err := writePrefix(w, s.active.inet6); err != nil {
-		return err
-	}
-	var retiredN [4]byte
-	binary.LittleEndian.PutUint32(retiredN[:], uint32(len(s.retired)))
-	if _, err := w.Write(retiredN[:]); err != nil {
-		return err
-	}
-	for _, gen := range s.retired {
-		if err := writePrefix(w, gen.inet4); err != nil {
-			return err
-		}
-		if err := writePrefix(w, gen.inet6); err != nil {
-			return err
+func (s *FakeIPStore) captureSnapshotLocked() fakeIPSnapshotData {
+	retired := make([]fakeIPPrefixPair, len(s.retired))
+	for i, gen := range s.retired {
+		if gen != nil {
+			retired[i] = fakeIPPrefixPair{inet4: gen.inet4, inet6: gen.inet6}
 		}
 	}
 	live := make([]fakeIPRecord, 0, len(s.records))
@@ -1695,14 +1889,286 @@ func writeFakeIPSnapshot(w io.Writer, s *FakeIPStore) error {
 		}
 		live = append(live, rec)
 	}
+	return fakeIPSnapshotData{
+		seq:     s.seq,
+		active4: s.active.inet4,
+		active6: s.active.inet6,
+		retired: retired,
+		live:    live,
+	}
+}
+
+func (s *FakeIPStore) flushSnapshotLocked() error {
+	if s.active == nil || !s.diskOK {
+		return nil
+	}
+	snap := s.captureSnapshotLocked()
+	if err := writeFakeIPSnapshotFile(s.dir, snap, s.maxBytes); err != nil {
+		return err
+	}
+	// Only drop the previous rotated WAL segment after the replacement snapshot
+	// is durably renamed on disk; if snapshot write fails, keep mapping.wal.prev
+	// intact so recovery on the next Open replays all durable mappings.
+	_ = os.Remove(filepath.Join(s.dir, fakeIPWalPrevName))
+	_ = fsyncDir(s.dir)
+	s.walPrevLoaded = false
+	if s.wal != nil {
+		if err := s.wal.Truncate(0); err != nil {
+			return err
+		}
+		if _, err := s.wal.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		s.walBytes = 0
+	}
+	return nil
+}
+
+func (s *FakeIPStore) needsCompactLocked() bool {
+	return s.walBytes >= int64(fakeIPWalCompactMinBytes) || (s.maxBytes > 0 && s.walBytes*2 >= int64(s.maxBytes))
+}
+
+func (s *FakeIPStore) compactRetryDeltaLocked() int64 {
+	delta := int64(fakeIPWalCompactMinBytes)
+	if s.maxBytes > 0 {
+		delta = min(delta, max(int64(64), int64(s.maxBytes)/8))
+	}
+	return delta
+}
+
+// maybeCompactLocked rotates the active WAL segment to mapping.wal.prev under
+// s.mu, captures an immutable in-memory snapshot, opens a fresh mapping.wal for
+// concurrent Assign calls, and performs buffered snapshot write + fsync + atomic
+// rename + old WAL deletion completely outside s.mu.
+func (s *FakeIPStore) maybeCompactLocked() error {
+	if s.wal == nil || s.active == nil || !s.diskOK || s.closed || s.compacting {
+		return nil
+	}
+	walPath := filepath.Join(s.dir, fakeIPWalName)
+	prevPath := filepath.Join(s.dir, fakeIPWalPrevName)
+	if _, err := os.Stat(prevPath); err == nil {
+		// A previous compaction rotated mapping.wal -> mapping.wal.prev and
+		// failed to write mapping.snap. Retry writing the full in-memory
+		// snapshot (covering both prevPath and the active WAL) so prevPath can
+		// be removed and normal WAL rotation resumes before walBytes exceeds
+		// maxBytes.
+		if !s.lastCompactFail.IsZero() &&
+			time.Since(s.lastCompactFail) < fakeIPCompactRetryBackoff &&
+			s.walBytes-s.lastCompactFailWalBytes < s.compactRetryDeltaLocked() {
+			return nil
+		}
+		snap := s.captureSnapshotLocked()
+		done := make(chan struct{})
+		s.compacting = true
+		s.compactDone = done
+		hook := fakeIPCompactBeforeWriteHook
+		go s.finishCompaction(snap, prevPath, done, hook)
+		return nil
+	}
+	if !s.needsCompactLocked() {
+		return nil
+	}
+
+	oldWal := s.wal
+	s.wal = nil
+	s.walBytes = 0
+	if err := oldWal.Close(); err != nil {
+		s.rollbackRotationLocked(walPath, prevPath, false)
+		return err
+	}
+	if err := fakeIPWalRename(walPath, prevPath); err != nil {
+		s.rollbackRotationLocked(walPath, prevPath, false)
+		return err
+	}
+	if err := s.openWalLocked(); err != nil {
+		s.rollbackRotationLocked(walPath, prevPath, true)
+		return err
+	}
+	if err := fakeIPFsyncDir(s.dir); err != nil {
+		s.rollbackRotationLocked(walPath, prevPath, true)
+		return err
+	}
+
+	snap := s.captureSnapshotLocked()
+	done := make(chan struct{})
+	s.compacting = true
+	s.compactDone = done
+	hook := fakeIPCompactBeforeWriteHook
+	go s.finishCompaction(snap, prevPath, done, hook)
+	return nil
+}
+
+// rollbackRotationLocked restores a single invariant after any WAL rotation
+// failure: either s.wal is open on a directory-synced mapping.wal, or s.wal is
+// nil with s.walDirUnsynced=true so the next Assign retries openWalLocked +
+// fakeIPFsyncDir before acknowledging any write.
+func (s *FakeIPStore) rollbackRotationLocked(walPath, prevPath string, renamedToPrev bool) {
+	if s.wal != nil {
+		_ = s.wal.Close()
+		s.wal = nil
+		s.walBytes = 0
+	}
+	if renamedToPrev {
+		if rmErr := fakeIPWalRemove(walPath); rmErr == nil || os.IsNotExist(rmErr) {
+			if renErr := fakeIPWalRename(prevPath, walPath); renErr == nil {
+				if err := s.openWalLocked(); err == nil {
+					if err := fakeIPFsyncDir(s.dir); err == nil {
+						s.walDirUnsynced = false
+						return
+					}
+					_ = s.wal.Close()
+					s.wal = nil
+					s.walBytes = 0
+				}
+			}
+		}
+		s.walDirUnsynced = true
+		return
+	}
+	if err := s.openWalLocked(); err != nil {
+		s.walDirUnsynced = true
+		return
+	}
+	s.walDirUnsynced = false
+}
+
+func (s *FakeIPStore) finishCompaction(snap fakeIPSnapshotData, prevPath string, done chan struct{}, beforeWrite func()) {
+	var writeErr error
+	var prevRemoved bool
+	defer func() {
+		s.mu.Lock()
+		s.compacting = false
+		if s.compactDone == done {
+			s.compactDone = nil
+		}
+		if writeErr != nil {
+			s.lastCompactFail = time.Now()
+			s.lastCompactFailWalBytes = s.walBytes
+		} else {
+			s.lastCompactFail = time.Time{}
+			s.lastCompactFailWalBytes = 0
+		}
+		close(done)
+		// If a retry just cleared a lingering mapping.wal.prev while the active
+		// WAL already crossed the compaction threshold, schedule rotation via
+		// runWalSyncLoop so it always runs serially after any in-flight fdatasync.
+		if prevRemoved && !s.closed && s.needsCompactLocked() {
+			s.compactPending = true
+			s.ensureWalSyncLoopLocked()
+		}
+		s.mu.Unlock()
+	}()
+	if beforeWrite != nil {
+		beforeWrite()
+	}
+	if err := writeFakeIPSnapshotFile(s.dir, snap, s.maxBytes); err != nil {
+		// Leave prevPath intact so crash recovery still replays all rotated records.
+		writeErr = err
+		return
+	}
+	if err := os.Remove(prevPath); err == nil || os.IsNotExist(err) {
+		prevRemoved = true
+	}
+	_ = fsyncDir(s.dir)
+}
+
+func writeFakeIPSnapshotFile(dir string, snap fakeIPSnapshotData, maxBytes int) error {
+	if hook := fakeIPSnapshotWriteHook; hook != nil {
+		if err := hook(dir); err != nil {
+			return err
+		}
+	}
+	tmp := filepath.Join(dir, fakeIPSnapshotName+".tmp")
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fakeIPFileMode)
+	if err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(f, 64<<10)
+	if err := writeFakeIPSnapshotData(bw, snap); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if maxBytes > 0 {
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
+		if info.Size() > int64(maxBytes) {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return fmt.Errorf("fakeip snapshot size %d exceeds max %d", info.Size(), maxBytes)
+		}
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, fakeIPSnapshotName)); err != nil {
+		return err
+	}
+	return fsyncDir(dir)
+}
+
+func writeFakeIPSnapshot(w io.Writer, s *FakeIPStore) error {
+	if s == nil || s.active == nil {
+		return nil
+	}
+	return writeFakeIPSnapshotData(w, s.captureSnapshotLocked())
+}
+
+func writeFakeIPSnapshotData(w io.Writer, snap fakeIPSnapshotData) error {
+	var hdr [8 + 4 + 8]byte
+	copy(hdr[:8], fakeIPSnapshotMagic)
+	binary.LittleEndian.PutUint32(hdr[8:12], fakeIPStoreVersion)
+	binary.LittleEndian.PutUint64(hdr[12:20], snap.seq)
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if err := writePrefixV2(w, snap.active4); err != nil {
+		return err
+	}
+	if err := writePrefixV2(w, snap.active6); err != nil {
+		return err
+	}
+	var retiredN [4]byte
+	binary.LittleEndian.PutUint32(retiredN[:], uint32(len(snap.retired)))
+	if _, err := w.Write(retiredN[:]); err != nil {
+		return err
+	}
+	for _, gen := range snap.retired {
+		if err := writePrefixV2(w, gen.inet4); err != nil {
+			return err
+		}
+		if err := writePrefixV2(w, gen.inet6); err != nil {
+			return err
+		}
+	}
 	var count [4]byte
-	binary.LittleEndian.PutUint32(count[:], uint32(len(live)))
+	binary.LittleEndian.PutUint32(count[:], uint32(len(snap.live)))
 	if _, err := w.Write(count[:]); err != nil {
 		return err
 	}
-	for _, rec := range live {
-		var buf [512]byte
-		n := encodeFakeIPSnapshotRecord(buf[:], rec)
+	var stackBuf [512]byte
+	for _, rec := range snap.live {
+		need := fakeIPSnapshotRecordMaxLen(len(rec.qname))
+		buf := stackBuf[:]
+		if need > len(buf) {
+			buf = make([]byte, need)
+		}
+		n := encodeFakeIPSnapshotRecordV4(buf, rec)
 		if _, err := w.Write(buf[:n]); err != nil {
 			return err
 		}
@@ -1710,7 +2176,11 @@ func writeFakeIPSnapshot(w io.Writer, s *FakeIPStore) error {
 	return nil
 }
 
-func encodeFakeIPSnapshotRecord(dst []byte, rec fakeIPRecord) int {
+func fakeIPSnapshotRecordMaxLen(qlen int) int {
+	return 2 + qlen + 4 + 16 + 8 + 1 + 8 + 18 + 18 + 8
+}
+
+func encodeFakeIPSnapshotRecordV4(dst []byte, rec fakeIPRecord) int {
 	q := []byte(rec.qname)
 	binary.LittleEndian.PutUint16(dst[:2], uint16(len(q)))
 	copy(dst[2:], q)
@@ -1737,32 +2207,16 @@ func encodeFakeIPSnapshotRecord(dst []byte, rec fakeIPRecord) int {
 	off++
 	binary.LittleEndian.PutUint64(dst[off:], rec.seq)
 	off += 8
-	off += encodePrefixTo(dst[off:], rec.origin4)
-	off += encodePrefixTo(dst[off:], rec.origin6)
+	off += encodePrefixV2To(dst[off:], rec.origin4)
+	off += encodePrefixV2To(dst[off:], rec.origin6)
 	binary.LittleEndian.PutUint64(dst[off:], uint64(rec.retiredUnix))
 	return off + 8
 }
 
-func writePrefix(w io.Writer, p netip.Prefix) error {
-	if !p.IsValid() {
-		var b [17]byte
-		b[0] = 0xff
-		_, err := w.Write(b[:])
-		return err
-	}
-	if p.Addr().Is4() {
-		var b [5]byte
-		b[0] = byte(p.Bits())
-		raw := p.Addr().As4()
-		copy(b[1:], raw[:])
-		_, err := w.Write(b[:])
-		return err
-	}
-	var b [17]byte
-	b[0] = byte(p.Bits())
-	raw := p.Addr().As16()
-	copy(b[1:], raw[:])
-	_, err := w.Write(b[:])
+func writePrefixV2(w io.Writer, p netip.Prefix) error {
+	var b [18]byte
+	n := encodePrefixV2To(b[:], p)
+	_, err := w.Write(b[:n])
 	return err
 }
 

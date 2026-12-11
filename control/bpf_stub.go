@@ -272,7 +272,8 @@ type bpfMapSpecs struct {
 }
 
 type bpfVariableSpecs struct {
-	PARAM *ebpf.VariableSpec `ebpf:"PARAM"`
+	PARAM           *ebpf.VariableSpec `ebpf:"PARAM"`
+	MacAssocEnabled *ebpf.VariableSpec `ebpf:"mac_assoc_enabled"`
 }
 
 type bpfObjects struct {
@@ -357,7 +358,8 @@ func (m *bpfMaps) Close() error {
 }
 
 type bpfVariables struct {
-	PARAM *ebpf.Variable `ebpf:"PARAM"`
+	PARAM           *ebpf.Variable `ebpf:"PARAM"`
+	MacAssocEnabled *ebpf.Variable `ebpf:"mac_assoc_enabled"`
 }
 
 type bpfPrograms struct {

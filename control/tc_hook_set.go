@@ -342,9 +342,12 @@ func (s *tcHookSet) commit() error {
 		rollbackErr := s.applyDesiredLocked(s.txn.before)
 		if rollbackErr == nil {
 			s.restoreModesLocked(s.txn.beforeModes)
-			s.txn = nil
-			s.pruneEmptyGroupsLocked()
 		}
+		// Clear the uncommitted transaction even when rollback also reports an
+		// error; commitTCHookReplace discards the stage immediately, so leaving
+		// s.txn non-nil would permanently wedge future reloads and handoff cleanup.
+		s.txn = nil
+		s.pruneEmptyGroupsLocked()
 		return stderrors.Join(err, rollbackErr)
 	}
 	s.txn.committed = true
@@ -470,13 +473,26 @@ func (s *tcHookSet) close() error {
 	if s.closed {
 		return nil
 	}
-	if err := s.applyDesiredLocked(map[tcHookKey]tcHookSpec{}); err != nil {
-		return err
+	var errs []error
+	current := s.currentSpecsLocked()
+	for _, key := range sortedTCHookKeys(current, true) {
+		group := s.groups[key.group]
+		if group == nil {
+			continue
+		}
+		entry := group.entries[key.priority]
+		if entry == nil {
+			continue
+		}
+		if err := s.detachLocked(group, entry); err != nil {
+			errs = append(errs, fmt.Errorf("detach TC hook %s on %s: %w", entry.spec.Name, entry.spec.Ifname, err))
+		}
+		delete(group.entries, key.priority)
 	}
 	s.txn = nil
 	s.groups = make(map[tcHookGroupKey]*tcHookGroup)
 	s.closed = true
-	return nil
+	return stderrors.Join(errs...)
 }
 
 func (s *tcHookSet) currentSpecsLocked() map[tcHookKey]tcHookSpec {

@@ -244,6 +244,9 @@ func rollbackFreshDatapathReloadHandoff(log *logrus.Logger, handoff *stagedReloa
 		return nil, errors.Join(rollbackCleanupErrs...)
 	}
 	if !handoff.oldRuntimeStopped {
+		if err := handoff.oldControlPlane.RestoreSharedRuntimeStateForReloadRollback(); err != nil {
+			return nil, fmt.Errorf("restore previous shared runtime state: %w", err)
+		}
 		if err := handoff.oldControlPlane.RestartDNSListener(); err != nil {
 			return nil, fmt.Errorf("restart previous DNS listener: %w", err)
 		}

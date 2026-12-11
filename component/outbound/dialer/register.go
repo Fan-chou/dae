@@ -32,7 +32,7 @@ func NewFromLinkWithProxyCacheContext(ctx context.Context, gOption *GlobalOption
 	}
 
 	normalizedLink := normalizeShadowTLSPluginOptions(link)
-	normalizedLink, resolveDNS, err := extractLinkResolveDNS(normalizedLink)
+	normalizedLink, resolveDNS, resolveDNSPrefer, err := extractLinkResolveDNS(normalizedLink)
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +135,7 @@ func NewFromLinkWithProxyCacheContext(ctx context.Context, gOption *GlobalOption
 	d = nil
 	daeDialer.metadataRetirer = metadataRetirer
 	daeDialer.resolveDNS = resolveDNS
+	daeDialer.resolveDNSPrefer = resolveDNSPrefer
 
 	// Store reference to sticky wrapper for health check cycle management
 	if stickyWrapper != nil {

@@ -35,12 +35,13 @@ type Mihomo struct {
 	// shown in dae) that get a private proxy transport per node.
 	IsolateTransportGroups []string `mapstructure:"isolate_transport_groups"`
 	// NodeResolveDNS maps an original Mihomo proxy name to a DNS server (IP,
-	// optional port) used to resolve destinations through that node. Proxy
-	// names are free text, so an entry is "name=server" (split at the last
-	// "="); a plain identifier may also be written as a keyed entry:
+	// optional port, optional #<prefer> suffix such as #v4/#v6/#46/#64/#4/#6)
+	// used to resolve destinations through that node. Proxy names are free
+	// text, so an entry is "name=server" (split at the last "="); a plain
+	// identifier may also be written as a keyed entry:
 	//
 	//	node_resolve_dns {
-	//	    'HK 01=8.8.8.8'
+	//	    'HK 01=8.8.8.8#v6'
 	//	    jp2: '1.1.1.1:5353'
 	//	}
 	NodeResolveDNS []KeyableString `mapstructure:"node_resolve_dns"`

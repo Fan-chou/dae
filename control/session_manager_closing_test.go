@@ -15,6 +15,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/component/routing"
 	"golang.org/x/sys/unix"
 )
 
@@ -459,5 +461,163 @@ func TestReleaseFlowRealConnStateClosingAndJanitorExpire(t *testing.T) {
 	var lookupAfter bpfConnState
 	if err := f.connState.Lookup(&proxiedKey, &lookupAfter); !stderrors.Is(err, ebpf.ErrKeyNotExist) {
 		t.Fatalf("expired closing entry lookup err = %v, want ErrKeyNotExist", err)
+	}
+}
+
+// TestFlowRuntimeMigratesAcrossMultipleConsecutiveReloads verifies that a live
+// TCP flow can migrate across 3+ consecutive reloads without being blocked by a
+// single-use migrateOnce, while keeping generation refcounts, dialer leases,
+// and partial/repeated BPF conn_state_map pin refcounts symmetric on finish.
+func TestFlowRuntimeMigratesAcrossMultipleConsecutiveReloads(t *testing.T) {
+	const nowNs uint64 = 120_000_000_000
+	primaryMap := &ebpf.Map{}
+	map2 := &ebpf.Map{}
+	map3 := &ebpf.Map{}
+	map4 := &ebpf.Map{}
+
+	primaryStore := newFakeConnStateStore()
+	store2 := newFakeConnStateStore()
+	store3 := newFakeConnStateStore()
+	store4 := newFakeConnStateStore()
+
+	src := netip.MustParseAddrPort("192.168.10.20:51000")
+	dst := netip.MustParseAddrPort("203.0.113.8:443")
+	key1 := bpfTuplesKeyFromAddrPorts(src, dst, unix.IPPROTO_TCP)
+	key2 := bpfTuplesKeyFromAddrPorts(dst, src, unix.IPPROTO_TCP)
+	var proxiedVal bpfConnState
+	proxiedVal.LastSeenNs = 2_000_000_000
+	proxiedVal.SeenNonSyn = 1
+	proxiedVal.Meta.Data.HasRouting = 1
+	proxiedVal.Meta.Data.Outbound = uint8(consts.OutboundUserDefinedMin)
+	// Seed only key1 in primaryStore initially to verify partial (1-of-2) repin
+	// symmetry when releaseFlow unpins.
+	primaryStore.entries[key1] = proxiedVal
+
+	manager := NewSessionManager(context.Background())
+	defer manager.Close()
+	primaryBPF := &bpfObjects{bpfMaps: bpfMaps{ConnStateMap: primaryMap}}
+	bpf2 := &bpfObjects{bpfMaps: bpfMaps{ConnStateMap: map2}}
+	bpf3 := &bpfObjects{bpfMaps: bpfMaps{ConnStateMap: map3}}
+	bpf4 := &bpfObjects{bpfMaps: bpfMaps{ConnStateMap: map4}}
+	manager.udpBPF.Store(primaryBPF)
+	manager.testMonotonicNow = func() (uint64, error) { return nowNs, nil }
+	manager.testConnStateOps = func(m *ebpf.Map) bpfConnStateStore {
+		switch m {
+		case primaryMap:
+			return primaryStore
+		case map2:
+			return store2
+		case map3:
+			return store3
+		case map4:
+			return store4
+		default:
+			return nil
+		}
+	}
+
+	makeRuntime := func() (*egressRuntime, *dialer.Dialer) {
+		d := &dialer.Dialer{}
+		rt := newEgressRuntime(nil, nil)
+		rt.configureResources(nil, []*dialer.Dialer{d}, nil)
+		return rt, d
+	}
+	rt1, d1 := makeRuntime()
+	rt2, d2 := makeRuntime()
+	rt3, d3 := makeRuntime()
+	rt4, d4 := makeRuntime()
+
+	var binding TcpFlowBinding
+	binding.Route.PolicyEpoch = routing.PolicyEpoch(1)
+	binding.Egress.Dialer = d1
+
+	flow, err := manager.adoptTCP(
+		&memoryLayoutConn{id: 401},
+		nil,
+		binding,
+		rt1,
+		[]bpfTuplesKey{key1, key2},
+		src,
+		dst,
+	)
+	if err != nil {
+		t.Fatalf("adoptTCP: %v", err)
+	}
+
+	// Reload 1: epoch 1 -> 2 (partial 1-of-2 key repin into bpf2).
+	migrated, remaining := manager.MigrateGeneration(1, 2, bpf2, rt2)
+	if migrated != 1 || remaining != 0 {
+		t.Fatalf("reload 1 MigrateGeneration = (%d, %d), want (1, 0)", migrated, remaining)
+	}
+	// Duplicate call for already-migrated epoch 1 must be a no-op.
+	if m2, r2 := manager.MigrateGeneration(1, 2, bpf2, rt2); m2 != 0 || r2 != 0 {
+		t.Fatalf("duplicate reload 1 MigrateGeneration = (%d, %d), want (0, 0)", m2, r2)
+	}
+
+	// Add key2 before Reload 2 so bpf3 receives both keys, and test Reload 3
+	// reusing bpf3 (same map pointer) followed by Reload 4 into distinct bpf4.
+	primaryStore.mu.Lock()
+	primaryStore.entries[key2] = proxiedVal
+	primaryStore.mu.Unlock()
+
+	// Reload 2: epoch 2 -> 3 (both keys repinned into bpf3).
+	migrated, remaining = manager.MigrateGeneration(2, 3, bpf3, rt3)
+	if migrated != 1 || remaining != 0 {
+		t.Fatalf("reload 2 MigrateGeneration = (%d, %d), want (1, 0)", migrated, remaining)
+	}
+	// Reload 3: epoch 3 -> 4 (reuses bpf3 map pointer, verifying dedup).
+	migrated, remaining = manager.MigrateGeneration(3, 4, bpf3, rt3)
+	if migrated != 1 || remaining != 0 {
+		t.Fatalf("reload 3 MigrateGeneration = (%d, %d), want (1, 0)", migrated, remaining)
+	}
+	// Reload 4: epoch 4 -> 5 (distinct bpf4 + rt4).
+	migrated, remaining = manager.MigrateGeneration(4, 5, bpf4, rt4)
+	if migrated != 1 || remaining != 0 {
+		t.Fatalf("reload 4 MigrateGeneration = (%d, %d), want (1, 0)", migrated, remaining)
+	}
+
+	if got := flow.Binding().Route.PolicyEpoch; got != 5 {
+		t.Fatalf("flow PolicyEpoch = %d, want 5", got)
+	}
+	if rt1.dialerRefs[d1] != 0 || rt2.dialerRefs[d2] != 0 || rt3.dialerRefs[d3] != 0 || rt4.dialerRefs[d4] != 1 {
+		t.Fatalf("dialerRefs = [%d %d %d %d], want [0 0 0 1]",
+			rt1.dialerRefs[d1], rt2.dialerRefs[d2], rt3.dialerRefs[d3], rt4.dialerRefs[d4])
+	}
+
+	// Verify generation table has only epoch 5 with count 1.
+	manager.generationsMu.Lock()
+	genCount := len(manager.generations)
+	epoch5State := manager.generations[5]
+	epoch5Count := 0
+	if epoch5State != nil {
+		epoch5Count = epoch5State.active
+	}
+	manager.generationsMu.Unlock()
+	if genCount != 1 || epoch5Count != 1 {
+		t.Fatalf("generations len=%d epoch5=%d, want len=1 epoch5=1", genCount, epoch5Count)
+	}
+
+	// Finish flow and confirm every runtime, generation, pin shard, and map is clean.
+	flow.finish()
+
+	if rt4.dialerRefs[d4] != 0 || rt4.refs != 1 {
+		t.Fatalf("after finish rt4 dialerRefs=%d refs=%d, want 0 and 1", rt4.dialerRefs[d4], rt4.refs)
+	}
+	if manager.pinnedShards[tuplesShardIndex(&key1)].has(key1) {
+		t.Fatal("key1 still pinned after flow finish")
+	}
+	if manager.pinnedShards[tuplesShardIndex(&key2)].has(key2) {
+		t.Fatal("key2 still pinned after flow finish")
+	}
+	for name, st := range map[string]*fakeConnStateStore{
+		"primary": primaryStore,
+		"map2":    store2,
+		"map3":    store3,
+		"map4":    store4,
+	} {
+		got, ok := st.get(key1)
+		if !ok || got.State != tcpConnStateClosing || got.LastSeenNs != nowNs {
+			t.Fatalf("%s key1 = %+v (ok=%v), want TCP_STATE_CLOSING at %d", name, got, ok, nowNs)
+		}
 	}
 }

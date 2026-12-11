@@ -34,11 +34,21 @@ func (c *ControlPlane) initFakeIP(
 	if err != nil {
 		return err
 	}
+	c.fakeIPConfiguredEnable = fake.Enable
+	c.fakeIPConfiguredInet4 = inet4
+	c.fakeIPConfiguredInet6 = inet6
+	c.fakeIPSharedStore = store
 	if !fake.Enable {
 		if store == nil || !store.Ready() {
 			return nil
 		}
-		store.RetireActive(inet4, inet6)
+		if c.preparedDatapathCommit {
+			c.pendingFakeIPRangeApply = func() {
+				store.RetireActive(inet4, inet6)
+			}
+		} else {
+			store.RetireActive(inet4, inet6)
+		}
 		c.fakeIPPolicy = NewFakeIPPolicy(fake, store, c.routingMatcher, nil, uint64(c.policyIdentity.Epoch()))
 		return nil
 	}
@@ -51,9 +61,14 @@ func (c *ControlPlane) initFakeIP(
 			return fmt.Errorf("open fakeip store: %w", err)
 		}
 		c.deferFuncs = append(c.deferFuncs, store.Close)
+		c.fakeIPSharedStore = store
 	} else if !store.Ready() {
 		if err := store.Open(inet4, inet6); err != nil {
 			return fmt.Errorf("open fakeip store: %w", err)
+		}
+	} else if c.preparedDatapathCommit {
+		c.pendingFakeIPRangeApply = func() {
+			store.ApplyRanges(inet4, inet6)
 		}
 	} else {
 		store.ApplyRanges(inet4, inet6)

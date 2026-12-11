@@ -89,7 +89,9 @@ type dnsControllerStore struct {
 	// dnsCache uses sync.Map for lock-free concurrent access
 	dnsCache       sync.Map // map[string]*DnsCache
 	dnsCacheSize   atomic.Int64
-	dnsKnowledge   sync.Map // map[string]int64 (base cache key -> original deadline unix nano)
+	dnsBaseIndexMu sync.RWMutex
+	dnsBaseIndex   map[string]map[string]struct{} // dnsKnowledgeBaseKey(cacheKey) -> set of active cacheKeys
+	dnsKnowledge   sync.Map                       // map[string]int64 (base cache key -> original deadline unix nano)
 	dnsKnowledgeMu sync.Mutex
 	// runtimeState owns the complete immutable runtime and behavior snapshot so
 	// one load cannot combine fields from different reload generations.
@@ -100,7 +102,8 @@ type dnsControllerStore struct {
 	sf                singleflight.Group
 	// ensureRealMiss damps EnsureRealAnswers upstream errors (NODATA is
 	// stored in dnsCache; this map is only for lookup failures).
-	ensureRealMiss sync.Map // map[string]ensureRealMissEntry
+	ensureRealMiss     sync.Map // map[string]ensureRealMissEntry
+	ensureRealMissSize atomic.Int64
 
 	dnsDroppedDatagrams          atomic.Uint64
 	dnsDroppedRetries            atomic.Uint64
@@ -354,11 +357,19 @@ func (c *DnsController) Close() error {
 		return true
 	})
 	c.dnsCacheSize.Store(0)
+	c.dnsBaseIndexMu.Lock()
+	c.dnsBaseIndex = nil
+	c.dnsBaseIndexMu.Unlock()
 	c.cacheProjectionMu.Unlock()
 	c.dnsKnowledge.Range(func(key, value any) bool {
 		c.dnsKnowledge.Delete(key)
 		return true
 	})
+	c.ensureRealMiss.Range(func(key, _ any) bool {
+		c.ensureRealMiss.Delete(key)
+		return true
+	})
+	c.ensureRealMissSize.Store(0)
 	c.lruScratchMu.Lock()
 	c.lruScratch = nil
 	c.lruScratchMu.Unlock()

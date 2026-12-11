@@ -540,3 +540,45 @@ routing { fallback: direct }
 		t.Fatalf("routing-only edit failed: queued=%v reloaded=%v err=%v", queued, reloaded, err)
 	}
 }
+
+func TestNodeURISchemeCoversAllOutboundProxySchemes(t *testing.T) {
+	shouldMatch := []string{
+		"hy2://secret@example.com:443",
+		"hysteria://secret@example.com:443",
+		"hysteria2://secret@example.com:443",
+		"ss://YWVzLTI1Ni1nY206cGFzcw@example.com:8388",
+		"ssr://base64payload",
+		"shadowsocks://secret@example.com:8388",
+		"shadowsocksr://secret@example.com:8388",
+		"vmess://uuid@example.com:443",
+		"vless://uuid@example.com:443",
+		"trojan://pass@example.com:443",
+		"trojan-go://pass@example.com:443",
+		"tuic://uuid:pass@example.com:443",
+		"juicity://uuid:pass@example.com:443",
+		"anytls://pass@example.com:443",
+		"socks://user:pass@example.com:1080",
+		"socks5://user:pass@example.com:1080",
+		"naive+https://user:pass@example.com:443",
+		"naive+quic://user:pass@example.com:443",
+		"node: 'naive+https://user:pass@example.com:443'",
+	}
+	for _, sample := range shouldMatch {
+		if !nodeURIScheme.MatchString(sample) {
+			t.Errorf("nodeURIScheme failed to match proxy URI %q", sample)
+		}
+	}
+
+	shouldNotMatch := []string{
+		"tcp_check_url: 'http://cp.cloudflare.com/generate_204'",
+		"tcp_check_url: 'https://www.gstatic.com/generate_204'",
+		"udp://1.1.1.1:53",
+		"tcp+udp://8.8.8.8:53",
+		"wss://not-a-proxy-node.example/ws",
+	}
+	for _, sample := range shouldNotMatch {
+		if nodeURIScheme.MatchString(sample) {
+			t.Errorf("nodeURIScheme falsely matched non-proxy URI %q", sample)
+		}
+	}
+}

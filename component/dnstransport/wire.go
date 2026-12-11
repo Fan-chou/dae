@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"sync"
@@ -41,6 +42,9 @@ var dnsBufPool = sync.Pool{
 // query parameter, message ID zeroed for cache friendliness) and unpacks the
 // response.
 func SendHTTPDNS(ctx context.Context, client *http.Client, target string, upstream *dns.Upstream, data []byte) (*dnsmessage.Msg, error) {
+	if len(data) < 2 {
+		return nil, fmt.Errorf("DNS wire message too short: %d bytes", len(data))
+	}
 	serverURL := url.URL{
 		Scheme: "https",
 		Host:   target,
@@ -64,9 +68,13 @@ func SendHTTPDNS(ctx context.Context, client *http.Client, target string, upstre
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("http status code: %v", resp.StatusCode)
 	}
-	if contentType := resp.Header.Get("Content-Type"); contentType != "application/dns-message" {
+	contentType := resp.Header.Get("Content-Type")
+	mediaType, _, parseErr := mime.ParseMediaType(contentType)
+	if parseErr != nil || mediaType != "application/dns-message" {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("unexpected content-type: %v", contentType)
 	}
 	// Read the response with io.ReadFull into a 64KiB pooled buffer. A

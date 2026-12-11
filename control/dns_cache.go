@@ -47,6 +47,10 @@ type DnsCache struct {
 	Deadline             time.Time
 	ReceivedAt           time.Time
 	OriginalDeadline     time.Time // This field is not impacted by `fixed_domain_ttl`.
+	// auxReceivedAt preserves the original receipt timestamp for unrefreshed
+	// Authority (NS) and Additional (Extra) records across consecutive Answer
+	// TTL renewals so expired auxiliary records never resurrect.
+	auxReceivedAt time.Time
 
 	// lastRouteSyncNano tracks when route binding was last synced to BPF.
 	lastRouteSyncNano atomic.Int64
@@ -244,6 +248,7 @@ func (c *DnsCache) Clone() *DnsCache {
 		Deadline:             c.Deadline,
 		OriginalDeadline:     c.OriginalDeadline,
 		ReceivedAt:           c.ReceivedAt,
+		auxReceivedAt:        c.auxReceivedAt,
 	}
 
 	if c.DomainBitmap != nil {
@@ -283,13 +288,16 @@ func (c *DnsCache) Clone() *DnsCache {
 
 }
 
-// cloneWithDeadlines publishes a new wrapper with updated deadlines.
-// Answer/NS/Extra, DomainBitmap, and packed bytes are shared; they must not
-// be mutated after the original entry was published.
-func (c *DnsCache) cloneWithDeadlines(deadline, originalDeadline time.Time) *DnsCache {
+// cloneWithRefreshedTTL publishes a new wrapper with updated deadlines while
+// keeping Answer/NS/Extra and DomainBitmap shared (never mutated in place), and
+// rebuilds packedResponse anchored at now with the refreshed TTL so cache hits
+// age smoothly from the renewed TTL instead of clamping to 0 against an expired
+// packedResponse timestamp.
+func (c *DnsCache) cloneWithRefreshedTTL(qname string, qtype uint16, deadline, originalDeadline, now time.Time) *DnsCache {
 	if c == nil {
 		return nil
 	}
+	auxBase := c.auxSectionReceivedAt()
 	next := &DnsCache{
 		RouteOnly:            c.RouteOnly,
 		Rcode:                c.Rcode,
@@ -301,17 +309,88 @@ func (c *DnsCache) cloneWithDeadlines(deadline, originalDeadline time.Time) *Dns
 		Extra:                c.Extra,
 		Deadline:             deadline,
 		OriginalDeadline:     originalDeadline,
-		ReceivedAt:           c.ReceivedAt,
-	}
-	if packedPtr := c.packedResponse.Load(); packedPtr != nil {
-		next.packedResponse.Store(packedPtr)
+		ReceivedAt:           now,
+		auxReceivedAt:        auxBase,
 	}
 	next.deadlineNano.Store(deadline.UnixNano())
 	next.lastAccessNano.Store(c.lastAccessNano.Load())
 	next.lastRouteSyncNano.Store(c.lastRouteSyncNano.Load())
 	next.lastBpfDataHash.Store(c.lastBpfDataHash.Load())
 	next.refreshing.Store(c.refreshing.Load())
+	if !next.RouteOnly && qname != "" {
+		newTTL := ttlFromDeadline(deadline, now)
+		if err := next.prepackResponseForRefresh(qname, qtype, newTTL, now); err != nil {
+			if packedPtr := c.packedResponse.Load(); packedPtr != nil {
+				next.packedResponse.Store(packedPtr)
+			}
+		}
+	} else if packedPtr := c.packedResponse.Load(); packedPtr != nil {
+		next.packedResponse.Store(packedPtr)
+	}
 	return next
+}
+
+// prepackResponseForRefresh packs Answer/NS/Extra into a fresh immutable
+// dnsPackedResponse (without mutating shared RR slices). Answer records take
+// the renewed effective TTL, while unrefreshed NS/Extra records keep aging from
+// their original auxReceivedAt timestamp so consecutive renewals never revive
+// or inflate shorter-lived Authority/Additional records.
+func (c *DnsCache) prepackResponseForRefresh(qname string, qtype uint16, ttl uint32, now time.Time) error {
+	copyAnswer := func(src []dnsmessage.RR) []dnsmessage.RR {
+		if src == nil {
+			return nil
+		}
+		dst := make([]dnsmessage.RR, len(src))
+		for i, rr := range src {
+			cp := dnsmessage.Copy(rr)
+			setRecordTTL(cp, ttl)
+			dst[i] = cp
+		}
+		return dst
+	}
+	copyCappedSection := func(src []dnsmessage.RR) []dnsmessage.RR {
+		if src == nil {
+			return nil
+		}
+		dst := make([]dnsmessage.RR, len(src))
+		for i, rr := range src {
+			cp := dnsmessage.Copy(rr)
+			setRecordTTL(cp, c.auxRecordTTL(rr, ttl, now))
+			dst[i] = cp
+		}
+		return dst
+	}
+	msg := &dnsmessage.Msg{
+		MsgHdr: dnsmessage.MsgHdr{
+			Rcode:              c.Rcode,
+			Response:           true,
+			RecursionAvailable: true,
+			RecursionDesired:   true,
+			Truncated:          false,
+		},
+		Question: []dnsmessage.Question{
+			{Name: qname, Qtype: qtype, Qclass: dnsmessage.ClassINET},
+		},
+		Answer:   copyAnswer(c.Answer),
+		Ns:       copyCappedSection(c.NS),
+		Extra:    copyCappedSection(c.Extra),
+		Compress: true,
+	}
+	packed, err := msg.Pack()
+	if err != nil {
+		return err
+	}
+	offsets, err := dnsWireTTLOffsets(packed)
+	if err != nil {
+		return err
+	}
+	c.packedResponse.Store(&dnsPackedResponse{
+		ttlOffsets:        offsets,
+		wire:              packed,
+		ttl:               ttl,
+		createdAtUnixNano: now.UnixNano(),
+	})
+	return nil
 }
 
 // CloneForReload creates a new generation-local cache wrapper for reload.
@@ -336,6 +415,7 @@ func (c *DnsCache) CloneForReload() *DnsCache {
 		Deadline:             c.Deadline,
 		OriginalDeadline:     c.OriginalDeadline,
 		ReceivedAt:           c.ReceivedAt,
+		auxReceivedAt:        c.auxReceivedAt,
 	}
 
 	if packed := c.packedResponse.Load(); packed != nil && packed.wire != nil {
@@ -578,6 +658,22 @@ func dnsWireTTLOffsets(wire []byte) ([]int, error) {
 	return offsets, nil
 }
 
+func (c *DnsCache) auxSectionReceivedAt() time.Time {
+	if !c.auxReceivedAt.IsZero() {
+		return c.auxReceivedAt
+	}
+	return c.ReceivedAt
+}
+
+func (c *DnsCache) auxRecordTTL(rr dnsmessage.RR, limit uint32, now time.Time) uint32 {
+	rrTTL := min(rr.Header().Ttl, limit)
+	base := c.auxSectionReceivedAt()
+	if !base.IsZero() {
+		rrTTL = min(rrTTL, ttlFromDeadline(base.Add(time.Duration(rr.Header().Ttl)*time.Second), now))
+	}
+	return rrTTL
+}
+
 func (c *DnsCache) recordTTL(rr dnsmessage.RR, limit uint32, now time.Time) uint32 {
 	// Explicit fixed_domain_ttl retains its existing override contract.
 	if c.ReceivedAt.IsZero() || !c.Deadline.Equal(c.OriginalDeadline) {
@@ -646,9 +742,16 @@ func (c *DnsCache) fillIntoWithTTLInPlace(req *dnsmessage.Msg, now time.Time) []
 	}
 	c.FillInto(req)
 	remainingTTL := ttlFromDeadline(c.Deadline, now)
-	for _, section := range [][]dnsmessage.RR{req.Answer, req.Ns, req.Extra} {
-		for _, rr := range section {
+	for _, rr := range req.Answer {
+		if !c.auxReceivedAt.IsZero() {
+			setRecordTTL(rr, remainingTTL)
+		} else {
 			setRecordTTL(rr, c.recordTTL(rr, remainingTTL, now))
+		}
+	}
+	for _, section := range [][]dnsmessage.RR{req.Ns, req.Extra} {
+		for _, rr := range section {
+			setRecordTTL(rr, c.auxRecordTTL(rr, remainingTTL, now))
 		}
 	}
 

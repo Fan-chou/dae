@@ -549,3 +549,82 @@ func TestDualRoleTCHookProgramsUseOneCompositePerDirection(t *testing.T) {
 		t.Fatal("layer-3 dual-role hooks did not select composite programs")
 	}
 }
+
+func TestTCHookSetCloseDetachesAllHooksBestEffort(t *testing.T) {
+	backend := &fakeTCHookBackend{}
+	set := newTCHookSetWithBackend(logrus.New(), backend.moduleBackend())
+
+	p1, p2, p3 := new(ebpf.Program), new(ebpf.Program), new(ebpf.Program)
+	for i, prog := range []*ebpf.Program{p1, p2, p3} {
+		if err := set.upsert(testTCHookSpec(uint16(i+1), prog)); err != nil {
+			t.Fatalf("upsert %d: %v", i, err)
+		}
+	}
+
+	wantErr := stderrors.New("first detach failed")
+	backend.closeErr = wantErr
+
+	err := set.close()
+	if !stderrors.Is(err, wantErr) {
+		t.Fatalf("close err = %v, want %v", err, wantErr)
+	}
+	if backend.closed != 3 {
+		t.Fatalf("closed hooks = %d, want all 3 detached best-effort", backend.closed)
+	}
+	if !set.closed {
+		t.Fatal("HookSet must be marked closed after best-effort close")
+	}
+	if !set.empty() {
+		t.Fatal("HookSet groups must be cleared after close")
+	}
+	// Second close must be an idempotent no-op.
+	if err := set.close(); err != nil {
+		t.Fatalf("second close err = %v, want nil", err)
+	}
+}
+
+func TestTCHookSetCommitAndRollbackFailureDoesNotWedgeTransaction(t *testing.T) {
+	backend := &fakeTCHookBackend{}
+	set := newTCHookSetWithBackend(logrus.New(), backend.moduleBackend())
+
+	oldProg, newProg := new(ebpf.Program), new(ebpf.Program)
+	if err := set.upsert(testTCHookSpec(1, oldProg)); err != nil {
+		t.Fatalf("initial upsert: %v", err)
+	}
+
+	// Make BOTH the forward update (newProg) and rollback restore fail.
+	backend.updateErr = stderrors.New("kernel update failed")
+	backend.failUpdateProgram = newProg
+	// First, wrap the existing fakeTCXHook by failing on both programs via a
+	// second update check: trigger commit failure with rollback failure by
+	// failing attachTCX when a detached entry must be reattached.
+	backend.closeErr = stderrors.New("detach failed")
+	backend.attachErr = stderrors.New("rollback reattach failed")
+
+	if err := set.beginReplace(); err != nil {
+		t.Fatalf("beginReplace: %v", err)
+	}
+	// Stage removing the existing hook so commit attempts detach (fails) and
+	// rollback attempts reattach (also fails).
+	if err := set.stageRemoveInterface(tcHookScopeHost, 7); err != nil {
+		t.Fatalf("stageRemoveInterface: %v", err)
+	}
+
+	err := set.commit()
+	if err == nil {
+		t.Fatal("expected commit+rollback error, got nil")
+	}
+	if set.hasTransaction() {
+		t.Fatal("failed uncommitted transaction stayed active and wedged HookSet")
+	}
+
+	// Subsequent operations must not be permanently blocked by a wedged transaction.
+	backend.attachErr = nil
+	backend.closeErr = nil
+	if err := set.beginReplace(); err != nil {
+		t.Fatalf("subsequent beginReplace after double failure: %v", err)
+	}
+	if err := set.abort(); err != nil {
+		t.Fatalf("abort: %v", err)
+	}
+}

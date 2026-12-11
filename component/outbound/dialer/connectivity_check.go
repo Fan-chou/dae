@@ -1500,12 +1500,15 @@ func (d *Dialer) HttpCheck(ctx context.Context, networkIdx int, u *netutils.URL,
 	resp, err := cli.Do(req)
 	if err != nil {
 		var netErr net.Error
-		if stderrors.As(err, &netErr); netErr.Timeout() {
+		if stderrors.As(err, &netErr) && netErr.Timeout() {
 			err = fmt.Errorf("timeout")
 		}
 		return false, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	// Judge the status code.
 	if page := path.Base(req.URL.Path); strings.HasPrefix(page, "generate_") {
 		if strconv.Itoa(resp.StatusCode) != strings.TrimPrefix(page, "generate_") {

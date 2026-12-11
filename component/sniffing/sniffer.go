@@ -49,9 +49,9 @@ type Sniffer struct {
 	streamReadMu sync.Mutex
 	ctxOnce      sync.Once
 	closeMu      sync.Once
-	ctx      context.Context
-	cancel   func()
-	deadline time.Time
+	ctx          context.Context
+	cancel       func()
+	deadline     time.Time
 
 	// Packet
 	data           [][]byte
@@ -179,13 +179,17 @@ func (s *Sniffer) readStreamOnceWithReadDeadline() error {
 		return nil
 	}
 	s.closeDataReady()
-	s.dataError = err
 
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
-		// Keep behavior consistent with context timeout path in the legacy async read.
+		// Sniff timeout on a synchronous deadline read leaves the underlying
+		// connection healthy (the deferred SetReadDeadline(time.Time{}) clears
+		// the deadline and no background reader is running). Do not latch
+		// dataError so server-speaks-first protocols (SSH/SMTP/MySQL/etc.) can
+		// still be relayed normally after sniffing times out.
 		return fmt.Errorf("%w: %w", ErrNotApplicable, context.DeadlineExceeded)
 	}
+	s.dataError = err
 	return err
 }
 
@@ -199,11 +203,13 @@ func (s *Sniffer) readStreamOnceAsync() error {
 	}
 	ch := s.readResultCh
 
-	// Single reader goroutine. Inlining the former outer goroutine removes one
-	// closure allocation per call; the read semantics (order, timeout, error
-	// propagation) are preserved exactly.
+	buf := s.buf
+	r := s.r
+
+	// Single reader goroutine. Capture buf and r before spawning so Close
+	// setting s.buf = nil cannot race with the lingering goroutine's field read.
 	go func() {
-		n, err := s.buf.ReadFromOnce(s.r)
+		n, err := buf.ReadFromOnce(r)
 		ch <- readResult{n, err}
 	}()
 
@@ -432,18 +438,28 @@ func (s *Sniffer) Read(p []byte) (n int, err error) {
 		return 0, net.ErrClosed
 	}
 
-	if s.dataError != nil {
-		n, _ = s.buf.Read(p)
+	if s.readerLingering {
+		// An async read goroutine timed out and may still be blocked inside
+		// s.buf.ReadFromOnce(s.r). Never touch s.buf or s.r concurrently.
 		dataErr := s.dataError
+		if dataErr == nil {
+			dataErr = context.DeadlineExceeded
+		}
 		s.readMu.Unlock()
-		return n, dataErr
+		return 0, dataErr
 	}
 
 	if s.buf.Len() > 0 {
-		// Read buf first.
+		// Drain buffered bytes completely before surfacing any latched dataError.
 		n, err = s.buf.Read(p)
 		s.readMu.Unlock()
 		return n, err
+	}
+
+	if s.dataError != nil {
+		dataErr := s.dataError
+		s.readMu.Unlock()
+		return 0, dataErr
 	}
 	if !s.stream {
 		s.readMu.Unlock()

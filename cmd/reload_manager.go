@@ -575,8 +575,18 @@ func preserveReloadInterfaceBindings(oldConf, newConf *config.Config) []string {
 	oldLAN := make(map[string]struct{}, len(oldConf.Global.LanInterface))
 	for _, iface := range oldConf.Global.LanInterface {
 		oldLAN[iface] = struct{}{}
-		changed := !contains(lan, iface) || contains(wan, iface)
-		wan = remove(wan, iface)
+	}
+	oldWAN := make(map[string]struct{}, len(oldConf.Global.WanInterface))
+	for _, iface := range oldConf.Global.WanInterface {
+		oldWAN[iface] = struct{}{}
+	}
+
+	for _, iface := range oldConf.Global.LanInterface {
+		_, isDual := oldWAN[iface]
+		changed := !contains(lan, iface) || (!isDual && contains(wan, iface))
+		if !isDual {
+			wan = remove(wan, iface)
+		}
 		if !contains(lan, iface) {
 			lan = append(lan, iface)
 		}
@@ -585,11 +595,11 @@ func preserveReloadInterfaceBindings(oldConf, newConf *config.Config) []string {
 		}
 	}
 	for _, iface := range oldConf.Global.WanInterface {
-		if _, isLAN := oldLAN[iface]; isLAN {
-			continue
+		_, isDual := oldLAN[iface]
+		changed := !contains(wan, iface) || (!isDual && contains(lan, iface))
+		if !isDual {
+			lan = remove(lan, iface)
 		}
-		changed := !contains(wan, iface) || contains(lan, iface)
-		lan = remove(lan, iface)
 		if !contains(wan, iface) {
 			wan = append(wan, iface)
 		}

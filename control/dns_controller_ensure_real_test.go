@@ -57,7 +57,7 @@ func installEnsureRealCacheAt(ctrl *DnsController, cacheKey string, answers []dn
 		OriginalDeadline: time.Now().Add(ttl),
 	}
 	cache.deadlineNano.Store(cache.Deadline.UnixNano())
-	ctrl.dnsCache.Store(cacheKey, cache)
+	ctrl.storeDnsCache(cacheKey, cache)
 }
 
 func withStubDnsForwarder(t *testing.T, forward func(context.Context, []byte) (*dnsmessage.Msg, error)) {

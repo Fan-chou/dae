@@ -53,10 +53,7 @@ func (c *ControlPlane) syncFakeIPKernelPrefixes() error {
 			if c.udpCrossFamily != nil {
 				return fmt.Errorf("program synthetic UDP prefix %s: %w", prefix, err)
 			}
-			if c.log != nil {
-				c.log.WithError(err).Warn("failed to program fakeip LPM prefix")
-			}
-			return nil
+			return fmt.Errorf("program fakeip LPM prefix %s: %w", prefix, err)
 		}
 	}
 	iter := bpf.FakeipLpmMap.Iterate()

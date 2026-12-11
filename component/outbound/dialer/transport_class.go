@@ -71,6 +71,7 @@ func (d *Dialer) transportForClass(class string) (*Dialer, error) {
 		return nil, fmt.Errorf("create transport class %q: %w", class, err)
 	}
 	transport.resolveDNS = d.resolveDNS
+	transport.resolveDNSPrefer = d.resolveDNSPrefer
 	if d.transportClasses == nil {
 		d.transportClasses = make(map[string]*Dialer)
 	}

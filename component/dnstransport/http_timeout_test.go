@@ -6,6 +6,7 @@
 package dnstransport
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/component/dns"
+	dnsmessage "github.com/miekg/dns"
 )
 
 func TestNewHTTPTransportSetsResponseHeaderTimeout(t *testing.T) {
@@ -27,6 +29,9 @@ func TestNewHTTPTransportSetsResponseHeaderTimeout(t *testing.T) {
 	}
 	if tr.TLSHandshakeTimeout != httpTLSHandshakeTimeout {
 		t.Fatalf("TLSHandshakeTimeout = %v, want %v", tr.TLSHandshakeTimeout, httpTLSHandshakeTimeout)
+	}
+	if !tr.ForceAttemptHTTP2 {
+		t.Fatal("ForceAttemptHTTP2 = false, want true for HTTP/2 multiplexing with custom DialContext")
 	}
 	client := &http.Client{Transport: tr}
 	if client.Timeout != 0 {
@@ -86,5 +91,80 @@ func TestSendHTTPDNSObservesRequestContext(t *testing.T) {
 	}
 	if !rt.sawCtx.Load() {
 		t.Fatal("request context did not reach RoundTrip")
+	}
+}
+
+type trackingReadCloser struct {
+	r      io.Reader
+	read   atomic.Int64
+	closed atomic.Bool
+}
+
+func (t *trackingReadCloser) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	t.read.Add(int64(n))
+	return n, err
+}
+
+func (t *trackingReadCloser) Close() error {
+	t.closed.Store(true)
+	return nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSendHTTPDNSHardening(t *testing.T) {
+	upstream := &dns.Upstream{Hostname: "dns.example", Path: "/dns-query"}
+
+	// Short wire payload (<2 bytes) must return an error instead of panicking.
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatal("short DNS payload must fail before issuing HTTP request")
+		return nil, nil
+	})}
+	if _, err := SendHTTPDNS(context.Background(), client, "127.0.0.1:443", upstream, []byte{0x01}); err == nil {
+		t.Fatal("expected error for <2 byte DNS wire message")
+	}
+
+	// Non-200 response must drain body before closing for keep-alive reuse.
+	errBody := &trackingReadCloser{r: bytes.NewReader([]byte("service unavailable"))}
+	client503 := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       errBody,
+			Request:    r,
+		}, nil
+	})}
+	if _, err := SendHTTPDNS(context.Background(), client503, "127.0.0.1:443", upstream, make([]byte, 12)); err == nil {
+		t.Fatal("expected error on HTTP 503")
+	}
+	if errBody.read.Load() == 0 || !errBody.closed.Load() {
+		t.Fatalf("non-200 body read=%d closed=%v, want drained and closed", errBody.read.Load(), errBody.closed.Load())
+	}
+
+	// Parameterized Content-Type (RFC 8484 media type with parameters) must be accepted.
+	reply := new(dnsmessage.Msg)
+	reply.SetQuestion("example.com.", dnsmessage.TypeA)
+	reply.SetReply(reply)
+	replyWire, err := reply.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientParamCT := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/dns-message; charset=binary"}},
+			Body:       io.NopCloser(bytes.NewReader(replyWire)),
+			Request:    r,
+		}, nil
+	})}
+	msg, err := SendHTTPDNS(context.Background(), clientParamCT, "127.0.0.1:443", upstream, replyWire)
+	if err != nil {
+		t.Fatalf("SendHTTPDNS with parameterized Content-Type failed: %v", err)
+	}
+	if len(msg.Question) != 1 || msg.Question[0].Name != "example.com." {
+		t.Fatalf("unexpected unpacked DNS reply: %+v", msg)
 	}
 }

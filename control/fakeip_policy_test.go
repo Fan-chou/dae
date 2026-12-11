@@ -435,6 +435,193 @@ func TestFakeIPPackedFollowsIPv4PoolChange(t *testing.T) {
 	mustFakeA(t, &got, next)
 }
 
+func TestFakeIPPreservesNonAddressRecordsAndRewritesCNAMEChains(t *testing.T) {
+	store := NewFakeIPStore(t.TempDir(), 16)
+	v4 := netip.MustParsePrefix("198.18.0.0/24")
+	v6 := netip.MustParsePrefix("fd00:daee::/112")
+	if err := store.Open(v4, v6); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	m := testFakeIPMatcher(t, `
+domain(suffix: chatgpt.com) -> AI
+fallback: direct
+`, []string{"AI"})
+	p := NewFakeIPPolicy(config.FakeIP{Enable: true, Ttl: 60}, store, m, nil, 1)
+	src := netip.Addr{}
+	var mac [6]byte
+
+	// Non-address records (TXT, MX, SRV, NS, CAA, SOA, explicit CNAME) must pass
+	// through untouched on both RewriteMsg and PackedOrReal.
+	passthroughCases := []struct {
+		name  string
+		qtype uint16
+		rr    dnsmessage.RR
+	}{
+		{
+			name:  "TXT",
+			qtype: dnsmessage.TypeTXT,
+			rr: &dnsmessage.TXT{
+				Hdr: dnsmessage.RR_Header{Name: "chatgpt.com.", Rrtype: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, Ttl: 60},
+				Txt: []string{"v=spf1 include:_spf.chatgpt.com ~all"},
+			},
+		},
+		{
+			name:  "MX",
+			qtype: dnsmessage.TypeMX,
+			rr: &dnsmessage.MX{
+				Hdr:        dnsmessage.RR_Header{Name: "chatgpt.com.", Rrtype: dnsmessage.TypeMX, Class: dnsmessage.ClassINET, Ttl: 60},
+				Preference: 10,
+				Mx:         "mail.chatgpt.com.",
+			},
+		},
+		{
+			name:  "SRV",
+			qtype: dnsmessage.TypeSRV,
+			rr: &dnsmessage.SRV{
+				Hdr:      dnsmessage.RR_Header{Name: "_https._tcp.chatgpt.com.", Rrtype: dnsmessage.TypeSRV, Class: dnsmessage.ClassINET, Ttl: 60},
+				Priority: 10,
+				Weight:   5,
+				Port:     443,
+				Target:   "edge.chatgpt.com.",
+			},
+		},
+		{
+			name:  "NS",
+			qtype: dnsmessage.TypeNS,
+			rr: &dnsmessage.NS{
+				Hdr: dnsmessage.RR_Header{Name: "chatgpt.com.", Rrtype: dnsmessage.TypeNS, Class: dnsmessage.ClassINET, Ttl: 60},
+				Ns:  "ns1.chatgpt.com.",
+			},
+		},
+		{
+			name:  "CAA",
+			qtype: dnsmessage.TypeCAA,
+			rr: &dnsmessage.CAA{
+				Hdr:   dnsmessage.RR_Header{Name: "chatgpt.com.", Rrtype: dnsmessage.TypeCAA, Class: dnsmessage.ClassINET, Ttl: 60},
+				Tag:   "issue",
+				Value: "letsencrypt.org",
+			},
+		},
+		{
+			name:  "SOA",
+			qtype: dnsmessage.TypeSOA,
+			rr: &dnsmessage.SOA{
+				Hdr:    dnsmessage.RR_Header{Name: "chatgpt.com.", Rrtype: dnsmessage.TypeSOA, Class: dnsmessage.ClassINET, Ttl: 60},
+				Ns:     "ns1.chatgpt.com.",
+				Mbox:   "hostmaster.chatgpt.com.",
+				Serial: 1,
+			},
+		},
+		{
+			name:  "CNAME",
+			qtype: dnsmessage.TypeCNAME,
+			rr: &dnsmessage.CNAME{
+				Hdr:    dnsmessage.RR_Header{Name: "api.chatgpt.com.", Rrtype: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, Ttl: 60},
+				Target: "cdn.chatgpt.com.",
+			},
+		},
+	}
+
+	for _, tc := range passthroughCases {
+		qname := tc.rr.Header().Name
+		msg := new(dnsmessage.Msg)
+		msg.SetQuestion(qname, tc.qtype)
+		msg.SetReply(msg)
+		msg.Answer = []dnsmessage.RR{tc.rr}
+		packed, err := msg.Pack()
+		if err != nil {
+			t.Fatalf("%s Pack: %v", tc.name, err)
+		}
+		gotPacked, err := p.PackedOrReal(qname, tc.qtype, packed, src, mac)
+		if err != nil {
+			t.Fatalf("%s PackedOrReal: %v", tc.name, err)
+		}
+		if string(gotPacked) != string(packed) {
+			t.Fatalf("%s PackedOrReal unexpectedly rewrote non-address record", tc.name)
+		}
+
+		before := msg.String()
+		if err := p.RewriteMsg(msg, src, mac); err != nil {
+			t.Fatalf("%s RewriteMsg: %v", tc.name, err)
+		}
+		if msg.String() != before || len(msg.Answer) != 1 {
+			t.Fatalf("%s RewriteMsg altered response:\ngot:\n%s\nwant:\n%s", tc.name, msg.String(), before)
+		}
+	}
+
+	// HTTPS and SVCB must still rewrite to NODATA so clients fall back to A/AAAA.
+	for _, rr := range []dnsmessage.RR{
+		&dnsmessage.HTTPS{
+			SVCB: dnsmessage.SVCB{
+				Hdr:      dnsmessage.RR_Header{Name: "chatgpt.com.", Rrtype: dnsmessage.TypeHTTPS, Class: dnsmessage.ClassINET, Ttl: 60},
+				Priority: 1,
+				Target:   ".",
+			},
+		},
+		&dnsmessage.SVCB{
+			Hdr:      dnsmessage.RR_Header{Name: "chatgpt.com.", Rrtype: dnsmessage.TypeSVCB, Class: dnsmessage.ClassINET, Ttl: 60},
+			Priority: 1,
+			Target:   ".",
+		},
+	} {
+		msg := new(dnsmessage.Msg)
+		msg.SetQuestion("chatgpt.com.", rr.Header().Rrtype)
+		msg.SetReply(msg)
+		msg.Answer = []dnsmessage.RR{rr}
+		if err := p.RewriteMsg(msg, src, mac); err != nil {
+			t.Fatalf("type %d RewriteMsg: %v", rr.Header().Rrtype, err)
+		}
+		if len(msg.Answer) != 0 {
+			t.Fatalf("type %d Answer = %v, want NODATA", rr.Header().Rrtype, msg.Answer)
+		}
+	}
+
+	// A and AAAA responses containing a CNAME chain must still rewrite to FakeIP.
+	aCNAME := new(dnsmessage.Msg)
+	aCNAME.SetQuestion("api.chatgpt.com.", dnsmessage.TypeA)
+	aCNAME.SetReply(aCNAME)
+	aCNAME.Answer = []dnsmessage.RR{
+		&dnsmessage.CNAME{
+			Hdr:    dnsmessage.RR_Header{Name: "api.chatgpt.com.", Rrtype: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, Ttl: 60},
+			Target: "edge.cdn.example.",
+		},
+		&dnsmessage.A{
+			Hdr: dnsmessage.RR_Header{Name: "edge.cdn.example.", Rrtype: dnsmessage.TypeA, Class: dnsmessage.ClassINET, Ttl: 60},
+			A:   net.ParseIP("104.18.32.47").To4(),
+		},
+	}
+	if err := p.RewriteMsg(aCNAME, src, mac); err != nil {
+		t.Fatalf("A with CNAME chain RewriteMsg: %v", err)
+	}
+	mustFakeA(t, aCNAME, v4)
+
+	aaaaCNAME := new(dnsmessage.Msg)
+	aaaaCNAME.SetQuestion("api.chatgpt.com.", dnsmessage.TypeAAAA)
+	aaaaCNAME.SetReply(aaaaCNAME)
+	aaaaCNAME.Answer = []dnsmessage.RR{
+		&dnsmessage.CNAME{
+			Hdr:    dnsmessage.RR_Header{Name: "api.chatgpt.com.", Rrtype: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, Ttl: 60},
+			Target: "edge.cdn.example.",
+		},
+		&dnsmessage.AAAA{
+			Hdr:  dnsmessage.RR_Header{Name: "edge.cdn.example.", Rrtype: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, Ttl: 60},
+			AAAA: net.ParseIP("2606:4700::1"),
+		},
+	}
+	if err := p.RewriteMsg(aaaaCNAME, src, mac); err != nil {
+		t.Fatalf("AAAA with CNAME chain RewriteMsg: %v", err)
+	}
+	if len(aaaaCNAME.Answer) != 1 {
+		t.Fatalf("AAAA with CNAME chain answers = %v, want one FakeIP", aaaaCNAME.Answer)
+	}
+	ip6, ok := dnsAnswerIP(aaaaCNAME.Answer[0])
+	if !ok || !v6.Contains(ip6) {
+		t.Fatalf("AAAA with CNAME chain answer = %v, want FakeIP in %s", aaaaCNAME.Answer[0], v6)
+	}
+}
+
 func BenchmarkFakeIPPackedMappingHit(b *testing.B) {
 	store := NewFakeIPStore(b.TempDir(), 8)
 	if err := store.Open(netip.MustParsePrefix("198.18.0.0/24"), netip.Prefix{}); err != nil {

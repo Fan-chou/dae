@@ -47,6 +47,9 @@ func (c *ControlPlane) rebuildLegacyReloadDatapath() error {
 	if err := c.replayDnsReloadCache(); err != nil {
 		return fmt.Errorf("rebuild DNS reload cache: %w", err)
 	}
+	if err := c.RestoreSharedRuntimeStateForReloadRollback(); err != nil {
+		return fmt.Errorf("restore shared runtime state: %w", err)
+	}
 	c.core.activateBpfHookFlip()
 	return nil
 }

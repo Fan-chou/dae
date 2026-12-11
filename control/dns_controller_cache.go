@@ -40,6 +40,7 @@ func (c *DnsController) storeDnsCache(cacheKey string, cache *DnsCache) (previou
 	if !loaded {
 		c.dnsCacheSize.Add(1)
 	}
+	c.indexDnsCacheKey(cacheKey)
 	return previous, loaded
 }
 
@@ -47,6 +48,7 @@ func (c *DnsController) loadAndDeleteDnsCache(cacheKey string) (value any, loade
 	value, loaded = c.dnsCache.LoadAndDelete(cacheKey)
 	if loaded {
 		c.decrementDnsCacheSize()
+		c.unindexDnsCacheKey(cacheKey)
 	}
 	return value, loaded
 }
@@ -56,7 +58,66 @@ func (c *DnsController) compareAndDeleteDnsCache(cacheKey string, cache *DnsCach
 		return false
 	}
 	c.decrementDnsCacheSize()
+	c.unindexDnsCacheKey(cacheKey)
 	return true
+}
+
+func (c *DnsController) indexDnsCacheKey(cacheKey string) {
+	baseKey := dnsKnowledgeBaseKey(cacheKey)
+	if baseKey == "" {
+		return
+	}
+	c.dnsBaseIndexMu.Lock()
+	if c.dnsBaseIndex == nil {
+		c.dnsBaseIndex = make(map[string]map[string]struct{})
+	}
+	bucket := c.dnsBaseIndex[baseKey]
+	if bucket == nil {
+		bucket = make(map[string]struct{}, 2)
+		c.dnsBaseIndex[baseKey] = bucket
+	}
+	bucket[cacheKey] = struct{}{}
+	c.dnsBaseIndexMu.Unlock()
+}
+
+func (c *DnsController) unindexDnsCacheKey(cacheKey string) {
+	baseKey := dnsKnowledgeBaseKey(cacheKey)
+	if baseKey == "" {
+		return
+	}
+	c.dnsBaseIndexMu.Lock()
+	// Re-check live membership under lock so a concurrent storeDnsCache for the
+	// same key cannot be erased by a delayed unindex from a prior delete.
+	if _, stillLive := c.dnsCache.Load(cacheKey); !stillLive && c.dnsBaseIndex != nil {
+		if bucket := c.dnsBaseIndex[baseKey]; bucket != nil {
+			delete(bucket, cacheKey)
+			if len(bucket) == 0 {
+				delete(c.dnsBaseIndex, baseKey)
+			}
+		}
+	}
+	c.dnsBaseIndexMu.Unlock()
+}
+
+func (c *DnsController) indexedDnsCacheKeys(baseKey string, includeRouteOnly bool) []string {
+	if c == nil || c.dnsControllerStore == nil || baseKey == "" {
+		return nil
+	}
+	c.dnsBaseIndexMu.RLock()
+	bucket := c.dnsBaseIndex[baseKey]
+	if len(bucket) == 0 {
+		c.dnsBaseIndexMu.RUnlock()
+		return nil
+	}
+	keys := make([]string, 0, len(bucket))
+	for k := range bucket {
+		if !includeRouteOnly && strings.HasPrefix(k, dnsRouteOnlyPrefix) {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	c.dnsBaseIndexMu.RUnlock()
+	return keys
 }
 
 func (c *DnsController) decrementDnsCacheSize() {
@@ -276,21 +337,35 @@ func (c *DnsController) RemoveDnsRespCacheFamily(baseKey string) {
 	}
 	c.cacheProjectionMu.Lock()
 	defer c.cacheProjectionMu.Unlock()
-	c.dnsCache.Range(func(key, value any) bool {
-		cacheKey, ok := key.(string)
-		if !ok || dnsCacheBaseKey(cacheKey) != baseKey {
-			return true
+	keys := c.indexedDnsCacheKeys(baseKey, false)
+	seenBase := false
+	for _, cacheKey := range keys {
+		if cacheKey == baseKey {
+			seenBase = true
+		}
+		value, ok := c.dnsCache.Load(cacheKey)
+		if !ok {
+			c.unindexDnsCacheKey(cacheKey)
+			continue
 		}
 		cache, ok := value.(*DnsCache)
 		if !ok {
 			c.loadAndDeleteDnsCache(cacheKey)
-			return true
+			continue
 		}
 		if c.compareAndDeleteDnsCache(cacheKey, cache) {
 			c.invokeCacheDeleteCallback(cacheKey, cache)
 		}
-		return true
-	})
+	}
+	if !seenBase {
+		if value, ok := c.dnsCache.Load(baseKey); ok {
+			if cache, ok := value.(*DnsCache); !ok {
+				c.loadAndDeleteDnsCache(baseKey)
+			} else if c.compareAndDeleteDnsCache(baseKey, cache) {
+				c.invokeCacheDeleteCallback(baseKey, cache)
+			}
+		}
+	}
 	c.syncDnsKnowledge(baseKey)
 }
 
@@ -361,25 +436,36 @@ func (c *DnsController) syncDnsKnowledge(baseKey string) {
 
 func (c *DnsController) syncDnsKnowledgeLocked(baseKey string) {
 	entry := dnsKnowledgeEntry{}
-
-	c.dnsCache.Range(func(key, value any) bool {
-		cacheKey, ok := key.(string)
-		if !ok || dnsKnowledgeBaseKey(cacheKey) != baseKey {
-			return true
+	keys := c.indexedDnsCacheKeys(baseKey, true)
+	seenBase := false
+	processKey := func(cacheKey string) {
+		value, ok := c.dnsCache.Load(cacheKey)
+		if !ok {
+			c.unindexDnsCacheKey(cacheKey)
+			return
 		}
 		cache, ok := value.(*DnsCache)
 		if !ok {
 			c.loadAndDeleteDnsCache(cacheKey)
-			return true
+			return
 		}
-
 		expiresAt := cache.OriginalDeadline.UnixNano()
 		entry.cacheCount++
 		if expiresAt > entry.expiresAt {
 			entry.expiresAt = expiresAt
 		}
-		return true
-	})
+	}
+	for _, cacheKey := range keys {
+		if cacheKey == baseKey {
+			seenBase = true
+		}
+		processKey(cacheKey)
+	}
+	if !seenBase {
+		if _, ok := c.dnsCache.Load(baseKey); ok {
+			processKey(baseKey)
+		}
+	}
 
 	if entry.cacheCount == 0 {
 		c.dnsKnowledge.Delete(baseKey)
@@ -557,6 +643,9 @@ func (c *DnsController) evictExpiredDnsCache(now time.Time) {
 	if maxCacheSize > 0 {
 		c.evictLRUIfFull(maxCacheSize)
 	}
+
+	// Step 3: Sweep expired EnsureRealAnswers negative-miss dampeners.
+	c.evictExpiredEnsureRealMiss(now)
 }
 
 func (c *DnsController) takeLRUScratch(minCap int) []cacheEntry {
@@ -815,15 +904,14 @@ func (c *DnsController) LookupDnsRespCache_(msg *dnsmessage.Msg, cacheKey string
 }
 
 // NormalizeAndCacheDnsResp_ handle DNS resp in place.
-func (c *DnsController) NormalizeAndCacheDnsResp_(msg *dnsmessage.Msg, responseCacheKey string) (err error) {
-	// Check healthy resp.
-	if !msg.Response || len(msg.Question) != 1 || msg.Question[0].Qclass != dnsmessage.ClassINET || (msg.Rcode != dnsmessage.RcodeSuccess && msg.Rcode != dnsmessage.RcodeNameError) {
-		return nil
+// dnsResponseEffectiveTTL computes the bounded effective cache TTL for a DNS
+// response across its full answer chain (and SOA negative TTL when needed),
+// returning 0 when any controlling record carries a zero lifetime.
+func dnsResponseEffectiveTTL(msg *dnsmessage.Msg) uint32 {
+	if msg == nil || len(msg.Question) != 1 {
+		return 0
 	}
-
 	q := msg.Question[0]
-
-	// Bound the full answer chain, including CNAME + negative SOA replies.
 	var ttl uint32
 	positive := q.Qtype == dnsmessage.TypeANY && len(msg.Answer) > 0
 	if len(msg.Answer) > 0 {
@@ -849,11 +937,21 @@ func (c *DnsController) NormalizeAndCacheDnsResp_(msg *dnsmessage.Msg, responseC
 			ttl = negativeTTL
 		}
 	}
-
 	// Clamp TTL to 1 year max to prevent integer overflow when casting to int on 32-bit platforms
 	if ttl > 31536000 {
 		ttl = 31536000
 	}
+	return ttl
+}
+
+func (c *DnsController) NormalizeAndCacheDnsResp_(msg *dnsmessage.Msg, responseCacheKey string) (err error) {
+	// Check healthy resp.
+	if !msg.Response || len(msg.Question) != 1 || msg.Question[0].Qclass != dnsmessage.ClassINET || (msg.Rcode != dnsmessage.RcodeSuccess && msg.Rcode != dnsmessage.RcodeNameError) {
+		return nil
+	}
+
+	q := msg.Question[0]
+	ttl := dnsResponseEffectiveTTL(msg)
 
 	if ttl == 0 {
 		// A zero-lifetime result must not expose the old positive answer via

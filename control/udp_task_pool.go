@@ -359,25 +359,33 @@ func (q *UdpTaskQueue) convoy() {
 				continue
 			}
 
-			// CAS refs to lock out new acquireQueue while the queue is removed
-			if !q.refs.CompareAndSwap(0, -1000000) {
+			// Acquire enqueueMu BEFORE marking refs < 0 so a replacement convoy
+			// cannot start while this queue still holds already-accepted tasks.
+			// While enqueueMu is held and both tiers are empty, a successful
+			// refs CAS(0 -> -1000000) proves there are zero queued tasks, zero
+			// in-flight producers, and no future producer can acquire this queue.
+			q.enqueueMu.Lock()
+			if q.closed {
+				q.enqueueMu.Unlock()
+				return
+			}
+			if len(q.ch) > 0 || len(q.overflow) > 0 {
+				q.enqueueMu.Unlock()
 				q.safeTimerReset(timer)
 				continue
 			}
-
-			// Try to delete from pool using CAS-like semantics via sync.Map
-			if q.p.tryDeleteQueue(q.key, q) {
-				return
+			if !q.refs.CompareAndSwap(0, -1000000) {
+				q.enqueueMu.Unlock()
+				q.safeTimerReset(timer)
+				continue
 			}
-			// Check if mapping still points to current queue.
-			// If not, this convoy is stale and must exit to prevent goroutine leak.
-			if v, ok := q.p.queues.Load(q.key); !ok || v.(*UdpTaskQueue) != q {
-				return
-			}
+			q.closed = true
+			q.enqueueMu.Unlock()
 
-			// Restore refs to 0 if deletion failed
-			q.refs.Store(0)
-			q.safeTimerReset(timer)
+			// Delete from pool if still mapped; if a concurrent acquireQueue or
+			// Close already replaced/deleted it, this queue is empty and retired.
+			q.p.tryDeleteQueue(q.key, q)
+			return
 		}
 	}
 }

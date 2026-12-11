@@ -42,10 +42,11 @@ func DialEarlyOwned(
 	return OwnEarlyConnection(qc, conn), nil
 }
 
-// NewHTTPTransport builds the shared HTTP/1.1 (+TLS) transport parameters:
-// bounded idle pools and handshake timeouts around the injected dialer.
+// NewHTTPTransport builds the shared HTTP/2 + HTTP/1.1 (+TLS) transport
+// parameters: bounded idle pools and handshake timeouts around the injected dialer.
 func NewHTTPTransport(hostname string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Transport {
 	return &http.Transport{
+		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   20,
 		IdleConnTimeout:       httpIdleConnTimeout,

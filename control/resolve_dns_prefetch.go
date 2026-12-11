@@ -17,6 +17,9 @@ import (
 // distinguish DNS queries that actually leave through different paths.
 func resolveDNSResultKey(res *proxyDialResult, domain string, v6 bool) string {
 	key := proxyResolveDNSPinKey(res.Dialer, res.Dialer.ResolveDNS(), domain, v6)
+	if res.Dialer != nil && res.Dialer.ResolveDNSPrefer().IsStrict() {
+		key += "\x00strict"
+	}
 	class := ""
 	if res.Outbound != nil && res.Outbound.IsolateTransport {
 		class = res.Outbound.Name

@@ -8,7 +8,14 @@ on:
       - "**/*.h"
       - "go.mod"
       - "go.sum"
-      - ".github/workflows/lint.yml"
+      - "Makefile"
+      - "README.md"
+      - "docs/**"
+      - "scripts/**"
+      - "hack/**"
+      - "tools/**"
+      - ".cursor/**"
+      - ".github/workflows/**"
   push:
     branches:
       - main
@@ -19,7 +26,14 @@ on:
       - "**/*.h"
       - "go.mod"
       - "go.sum"
-      - ".github/workflows/lint.yml"
+      - "Makefile"
+      - "README.md"
+      - "docs/**"
+      - "scripts/**"
+      - "hack/**"
+      - "tools/**"
+      - ".cursor/**"
+      - ".github/workflows/**"
 
 jobs:
   go-lint:

@@ -7,6 +7,7 @@ package control
 
 import (
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -171,6 +172,56 @@ func TestUdpTaskPoolPanicDoesNotKillConvoy(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
+// TestUdpTaskPoolIdleGCRaceDoesNotDropAcceptedTasks hammers EmitTask right at
+// the convoy idle-GC expiry boundary and verifies every accepted task runs
+// (none are silently discarded by drainAndRelease).
+func TestUdpTaskPoolIdleGCRaceDoesNotDropAcceptedTasks(t *testing.T) {
+	origAging := UdpTaskPoolAgingTime
+	UdpTaskPoolAgingTime = 200 * time.Microsecond
+	t.Cleanup(func() { UdpTaskPoolAgingTime = origAging })
+
+	pool := NewUdpTaskPool()
+	t.Cleanup(func() { pool.Close() })
+
+	key := udpTaskPoolTestKey()
+	var accepted, executed, discarded atomic.Int64
+
+	const iterations = 400
+	for range iterations {
+		done := make(chan struct{})
+		task := &countingUdpTask{
+			onRun: func() {
+				executed.Add(1)
+				close(done)
+			},
+			onDiscard: func() {
+				discarded.Add(1)
+				close(done)
+			},
+		}
+		if pool.EmitTask(key, task) {
+			accepted.Add(1)
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("accepted task neither ran nor discarded")
+			}
+		}
+		// Sleep right around the 200us idle-GC timer to maximize overlap.
+		time.Sleep(180 * time.Microsecond)
+	}
+	require.Equal(t, int64(0), discarded.Load(), "accepted tasks must not be silently discarded on idle GC")
+	require.Equal(t, accepted.Load(), executed.Load())
+}
+
+type countingUdpTask struct {
+	onRun     func()
+	onDiscard func()
+}
+
+func (c *countingUdpTask) Run()     { c.onRun() }
+func (c *countingUdpTask) Discard() { c.onDiscard() }
+
 // TestUdpTaskPoolConcurrentSubmitAndClose hammers the pool from several
 // producers while it closes. The contract is termination without deadlock or
 // panic; after Close returns, new submissions must be rejected.
@@ -257,4 +308,54 @@ func TestUdpTaskPoolDropOldestKeepsNewestInOrder(t *testing.T) {
 	}
 	recorder.waitForCount(t, len(want))
 	require.Equal(t, want, recorder.snapshot())
+}
+
+// TestUdpTaskPoolIdleRetirementNoConcurrentOverlapOrReorder stresses idle
+// queue retirement against incoming tasks for the same UDP flow key, asserting
+// that two convoys never execute concurrently for the same flow and accepted
+// tasks always execute in strict FIFO submission order.
+func TestUdpTaskPoolIdleRetirementNoConcurrentOverlapOrReorder(t *testing.T) {
+	prevAging := UdpTaskPoolAgingTime
+	UdpTaskPoolAgingTime = 200 * time.Microsecond
+	defer func() { UdpTaskPoolAgingTime = prevAging }()
+
+	pool := NewUdpTaskPool()
+	t.Cleanup(func() { pool.Close() })
+
+	key := udpTaskPoolTestKey()
+	var (
+		inFlight  atomic.Int32
+		overlap   atomic.Bool
+		reordered atomic.Bool
+		lastSeq   atomic.Int64
+		completed atomic.Int64
+	)
+	const total = 1500
+	for seq := int64(1); seq <= total; seq++ {
+		s := seq
+		require.True(t, pool.EmitTask(key, udpTaskFunc(func() {
+			if inFlight.Add(1) > 1 {
+				overlap.Store(true)
+			}
+			// Small spin to widen any overlap window if two convoys ever raced.
+			runtime.Gosched()
+			prev := lastSeq.Swap(s)
+			if s <= prev {
+				reordered.Store(true)
+			}
+			inFlight.Add(-1)
+			completed.Add(1)
+		})))
+		if seq%3 == 0 {
+			time.Sleep(250 * time.Microsecond)
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for completed.Load() < total && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	require.Equal(t, int64(total), completed.Load(), "all emitted tasks must finish")
+	require.False(t, overlap.Load(), "old and replacement convoys must never overlap on the same UDP flow")
+	require.False(t, reordered.Load(), "tasks for the same UDP flow must never run out of order")
 }

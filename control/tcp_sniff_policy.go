@@ -127,11 +127,7 @@ func (c *prefixedConn) Read(p []byte) (int, error) {
 	if c.off < len(c.prefix) {
 		n := copy(p, c.prefix[c.off:])
 		c.off += n
-		if n == len(p) {
-			return n, nil
-		}
-		m, err := c.Conn.Read(p[n:])
-		return n + m, err
+		return n, nil
 	}
 	return c.Conn.Read(p)
 }

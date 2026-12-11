@@ -8,6 +8,7 @@ package control
 import (
 	stderrors "errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"time"
 
@@ -221,6 +222,16 @@ func (c *ControlPlane) CommitPreparedDatapath() error {
 		return nil
 	}
 	if c.core == nil {
+		if c.pendingFakeIPRangeApply != nil {
+			c.pendingFakeIPRangeApply()
+			c.pendingFakeIPRangeApply = nil
+		}
+		if c.pendingGlobalRuntimeApply {
+			SetFailedQuicDcidCache(c.failedQuicDcidCache)
+			SetAnyfromSoMark(c.soMarkFromDae)
+			c.pendingGlobalRuntimeApply = false
+		}
+		c.pendingFakeIPKernelSync = false
 		c.releaseCommittedDNSReloadState()
 		c.startConnStateJanitor()
 		c.preparedDatapathCommit = false
@@ -259,6 +270,45 @@ func (c *ControlPlane) CommitPreparedDatapath() error {
 			}
 			return err
 		}
+	}
+	var (
+		prevStore    *FakeIPStore
+		prevActive4  netip.Prefix
+		prevActive6  netip.Prefix
+		hadPrevStore bool
+	)
+	if c.pendingFakeIPRangeApply != nil {
+		prevStore = c.fakeIPStore()
+		if prevStore == nil {
+			prevStore = c.fakeIPSharedStore
+		}
+		if prevStore != nil && prevStore.Ready() {
+			active, _ := prevStore.Prefixes()
+			if len(active) >= 2 {
+				prevActive4, prevActive6 = active[0], active[1]
+				hadPrevStore = true
+			}
+		}
+		c.pendingFakeIPRangeApply()
+		c.pendingFakeIPRangeApply = nil
+	}
+	if c.pendingFakeIPKernelSync {
+		if err := c.syncFakeIPKernelPrefixes(); err != nil {
+			if hadPrevStore {
+				prevStore.ApplyRanges(prevActive4, prevActive6)
+			}
+			if rollbackErr := c.rollbackRoutingEpoch(); rollbackErr != nil {
+				return stderrors.Join(err, rollbackErr)
+			}
+			return err
+		}
+		c.syncMacAssocEnabled()
+		c.pendingFakeIPKernelSync = false
+	}
+	if c.pendingGlobalRuntimeApply {
+		SetFailedQuicDcidCache(c.failedQuicDcidCache)
+		SetAnyfromSoMark(c.soMarkFromDae)
+		c.pendingGlobalRuntimeApply = false
 	}
 	c.releaseCommittedDNSReloadState()
 	c.preparedDatapathCommit = false
@@ -302,11 +352,43 @@ func (c *ControlPlane) RollbackPreparedBpfHookFlip() error {
 	)
 }
 
+// RestoreSharedRuntimeStateForReloadRollback restores shared FakeIP store ranges,
+// shared FakeIP LPM prefixes, MAC association learning flag, and process-global
+// QUIC/SO_MARK pointers back to this generation's configuration after a staged
+// or fresh reload fails post-commit.
+func (c *ControlPlane) RestoreSharedRuntimeStateForReloadRollback() error {
+	if c == nil {
+		return nil
+	}
+	store := c.fakeIPStore()
+	if store == nil {
+		store = c.fakeIPSharedStore
+	}
+	if store != nil && store.Ready() {
+		if c.fakeIPConfiguredEnable {
+			store.ApplyRanges(c.fakeIPConfiguredInet4, c.fakeIPConfiguredInet6)
+		} else {
+			store.RetireActive(c.fakeIPConfiguredInet4, c.fakeIPConfiguredInet6)
+		}
+	}
+	var syncErr error
+	if c.core != nil && c.core.PeekBpf() != nil {
+		c.syncMacAssocEnabled()
+		syncErr = c.syncFakeIPKernelPrefixes()
+	}
+	SetFailedQuicDcidCache(c.failedQuicDcidCache)
+	SetAnyfromSoMark(c.soMarkFromDae)
+	return syncErr
+}
+
 // RebuildReloadDatapath restores this generation's datapath after a staged
 // reload attempt modified shared BPF state but failed before cutover completed.
 func (c *ControlPlane) RebuildReloadDatapath() error {
-	if c == nil || c.routingKernspaceSnapshot == nil || c.core == nil || c.core.PeekBpf() == nil {
+	if c == nil || c.core == nil || c.core.PeekBpf() == nil {
 		return nil
+	}
+	if c.routingKernspaceSnapshot == nil {
+		return c.RestoreSharedRuntimeStateForReloadRollback()
 	}
 	if !c.core.routingEpochEnabled() {
 		return c.rebuildLegacyReloadDatapath()
@@ -314,6 +396,9 @@ func (c *ControlPlane) RebuildReloadDatapath() error {
 	c.log.Warnln("[Reload] Rolling back to the previous routing epoch after staged handoff failure")
 	if err := c.publishRoutingEpoch(); err != nil {
 		return fmt.Errorf("publish previous routing epoch: %w", err)
+	}
+	if err := c.RestoreSharedRuntimeStateForReloadRollback(); err != nil {
+		return fmt.Errorf("restore previous shared runtime state: %w", err)
 	}
 	c.core.activateBpfHookFlip()
 	return nil
@@ -348,6 +433,9 @@ func (c *ControlPlane) RestoreDatapathForReloadRollback() error {
 	}
 	if err := c.publishRoutingEpoch(); err != nil {
 		return fmt.Errorf("restore publish routing epoch: %w", err)
+	}
+	if err := c.RestoreSharedRuntimeStateForReloadRollback(); err != nil {
+		return fmt.Errorf("restore shared runtime state: %w", err)
 	}
 	c.core.activateBpfHookFlip()
 	return nil

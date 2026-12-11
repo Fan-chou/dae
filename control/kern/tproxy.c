@@ -300,6 +300,12 @@ struct dae_param {
  * can be rewritten from userspace via RewriteConstants. */
 const volatile struct dae_param PARAM = {};
 
+/* Runtime-writable flag in .data (defaults to 1 for standalone BPF unit tests
+ * and pre-programming traffic). Userspace sets this to 1 when active routing
+ * rules include mac() or sip(mac:...) and 0 otherwise so LAN ingress skips
+ * mac_assoc_learn completely when MAC association is unused. */
+volatile __u32 mac_assoc_enabled = 1;
+
 /* direct_proof_skb_mark returns the skb->mark to use for a packet that dae has
  * just decided (or replayed from cache) to forward directly: the routing mark
  * plus the optional direct-proof bit. Only call it on paths where the final
@@ -1091,9 +1097,12 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 	__builtin_memset(tcph, 0, sizeof(struct tcphdr));
 	__builtin_memset(udph, 0, sizeof(struct udphdr));
 
-	// Pull 128 bytes: eth(14)+IP(20)+TCP(20)+options. Larger sizes hurt verifier.
+	// Pull up to 128 bytes: eth(14)+IP(20)+TCP(20)+options. Larger sizes hurt verifier.
+	// Clamp to skb->len so small packets (<128B, e.g. SYN/SYN-ACK/ACK/DNS) stay on the fast path.
 #define HEADER_PULL_SIZE 128
-	if (bpf_skb_pull_data(skb, HEADER_PULL_SIZE))
+	__u32 pull_len = skb->len < HEADER_PULL_SIZE ? skb->len : HEADER_PULL_SIZE;
+
+	if (pull_len == 0 || bpf_skb_pull_data(skb, pull_len))
 		return -1;
 
 	data = (void *)(long)skb->data;
@@ -1166,6 +1175,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tcph->doff = tcph_ptr->doff;
 			tcph->rst = tcph_ptr->rst;
 			tcph->syn = tcph_ptr->syn;
+			tcph->ack = tcph_ptr->ack;
 			tcph->fin = tcph_ptr->fin;
 			tcph->window = pkt_load16(&tcph_ptr->window, link_h_len);
 			*listener_l4proto = tcp_listener_l4proto(tcph_ptr);
@@ -1272,6 +1282,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tcph->doff = tcph_ptr->doff;
 			tcph->rst = tcph_ptr->rst;
 			tcph->syn = tcph_ptr->syn;
+			tcph->ack = tcph_ptr->ack;
 			tcph->fin = tcph_ptr->fin;
 			tcph->window = pkt_load16(&tcph_ptr->window, link_h_len);
 			*listener_l4proto = tcp_listener_l4proto(tcph_ptr);
@@ -2490,7 +2501,13 @@ fill_redirect_entry_from_forward_packet(__u32 ifindex, __u32 link_h_len,
 	__builtin_memset(redirect_entry, 0, sizeof(*redirect_entry));
 	redirect_entry->ifindex = ifindex;
 	redirect_entry->from_wan = from_wan;
-	redirect_entry->last_seen_ns = bpf_ktime_get_ns();
+	{
+		__u64 now = bpf_ktime_get_ns();
+
+		if (now > redirect_entry->last_seen_ns &&
+		    now - redirect_entry->last_seen_ns > 1000000000ULL)
+			redirect_entry->last_seen_ns = now;
+	}
 	if (link_h_len == ETH_HLEN && ethh) {
 		__builtin_memcpy(redirect_entry->smac, ethh->h_source, 6);
 		__builtin_memcpy(redirect_entry->dmac, ethh->h_dest, 6);
@@ -3044,10 +3061,7 @@ static __noinline int do_tproxy_lan_ingress(struct __sk_buff *skb, __u32 link_h_
 
 	bool dest_is_fakeip = fakeip_hit_dest(&pkt->tuples, pkt->ethh.h_proto);
 
-	if (!dest_is_fakeip)
-		dest_is_fakeip = fakeip_skb_daddr(skb, link_h_len);
-
-	if (link_h_len == ETH_HLEN)
+	if (link_h_len == ETH_HLEN && mac_assoc_enabled)
 		mac_assoc_learn(pkt->ethh.h_source,
 				pkt->tuples.five.sip.u6_addr8);
 
@@ -3430,22 +3444,17 @@ static __noinline int do_tproxy_wan_ingress(struct __sk_buff *skb, __u32 link_h_
 		return TC_ACT_OK;
 	}
 
-	{
-		struct tuples tuples;
+	struct tuples tuples;
 
-		get_tuples(skb, &tuples, &ctx->iph, &ctx->ipv6h,
-			   &ctx->tcph, &ctx->udph, ctx->l4proto);
-		if (fakeip_hit_dest(&tuples, ctx->ethh.h_proto))
-			return TC_ACT_SHOT;
-	}
+	get_tuples(skb, &tuples, &ctx->iph, &ctx->ipv6h,
+		   &ctx->tcph, &ctx->udph, ctx->l4proto);
+	if (fakeip_hit_dest(&tuples, ctx->ethh.h_proto))
+		return TC_ACT_SHOT;
 
 	// Reverse-direction conntrack refresh.
 	if (ctx->l4proto == IPPROTO_TCP) {
-		struct tuples tuples;
 		struct tuples_key reversed_tuples_key;
 
-		get_tuples(skb, &tuples, &ctx->iph, &ctx->ipv6h,
-			   &ctx->tcph, &ctx->udph, ctx->l4proto);
 		copy_reversed_tuples(&tuples.five, &reversed_tuples_key);
 		mark_tcp_seen(&reversed_tuples_key, &ctx->tcph, true,
 			      NULL, NULL, NULL, NULL,
@@ -3454,11 +3463,8 @@ static __noinline int do_tproxy_wan_ingress(struct __sk_buff *skb, __u32 link_h_
 		if (ctx->udph.source == bpf_htons(53) || ctx->udph.dest == bpf_htons(53))
 			return DAE_TC_CONTINUE;
 
-		struct tuples tuples;
 		struct tuples_key reversed_tuples_key;
 
-		get_tuples(skb, &tuples, &ctx->iph, &ctx->ipv6h,
-			   &ctx->tcph, &ctx->udph, ctx->l4proto);
 		copy_reversed_tuples(&tuples.five, &reversed_tuples_key);
 		mark_udp_seen(&reversed_tuples_key, true,
 			      NULL, NULL, NULL, NULL,
@@ -3998,10 +4004,12 @@ load_redirect_tuple_fast(struct __sk_buff *skb,
 {
 	void *data, *data_end;
 
-	// Pull header data to linear region for direct access.
-	// 128 bytes is enough for: ethhdr(14) + iphdr(40) + addresses.
+	// Pull up to 128 bytes to linear region for direct access.
+	// Clamp to skb->len so small packets (<128B) do not fail with -ENOMEM.
 #define REDIRECT_PULL_SIZE 128
-	if (bpf_skb_pull_data(skb, REDIRECT_PULL_SIZE))
+	__u32 pull_len = skb->len < REDIRECT_PULL_SIZE ? skb->len : REDIRECT_PULL_SIZE;
+
+	if (pull_len == 0 || bpf_skb_pull_data(skb, pull_len))
 		return LOAD_REDIRECT_TUPLE_FALLBACK;
 
 	data = (void *)(long)skb->data;
@@ -4107,7 +4115,13 @@ int tproxy_dae0_ingress(struct __sk_buff *skb)
 	if (!redirect_entry)
 		return TC_ACT_OK;
 
-	redirect_entry->last_seen_ns = bpf_ktime_get_ns();
+	{
+		__u64 now = bpf_ktime_get_ns();
+
+		if (now > redirect_entry->last_seen_ns &&
+		    now - redirect_entry->last_seen_ns > 1000000000ULL)
+			redirect_entry->last_seen_ns = now;
+	}
 
 	bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_source),
 			    redirect_entry->dmac, sizeof(redirect_entry->dmac),

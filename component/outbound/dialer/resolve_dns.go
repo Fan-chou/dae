@@ -24,35 +24,104 @@ import (
 )
 
 const (
-	LinkQuery_ResolveDNS  = "resolve_dns"
-	defaultResolveDNSPort = 53
+	LinkQuery_ResolveDNS       = "resolve_dns"
+	LinkQuery_ResolveDNSPrefer = "resolve_dns_prefer"
+	defaultResolveDNSPort      = 53
 )
 
+// ResolveDNSIPPreference controls whether node resolve_dns prefers IPv4, IPv6,
+// or strictly restricts resolution to one address family instead of deriving
+// the preference from the LAN destination address (which is always IPv4 under
+// IPv4-only FakeIP).
+type ResolveDNSIPPreference uint8
+
+const (
+	ResolveDNSPreferAuto ResolveDNSIPPreference = iota
+	ResolveDNSPreferIPv4
+	ResolveDNSPreferIPv6
+	ResolveDNSIPv4Only
+	ResolveDNSIPv6Only
+)
+
+func (p ResolveDNSIPPreference) String() string {
+	switch p {
+	case ResolveDNSPreferIPv4:
+		return "prefer_ipv4"
+	case ResolveDNSPreferIPv6:
+		return "prefer_ipv6"
+	case ResolveDNSIPv4Only:
+		return "ipv4_only"
+	case ResolveDNSIPv6Only:
+		return "ipv6_only"
+	default:
+		return ""
+	}
+}
+
+func (p ResolveDNSIPPreference) IsStrict() bool {
+	return p == ResolveDNSIPv4Only || p == ResolveDNSIPv6Only
+}
+
+func ParseResolveDNSIPPreference(val string) (ResolveDNSIPPreference, error) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "", "auto":
+		return ResolveDNSPreferAuto, nil
+	case "prefer_ipv4", "ipv4", "v4", "46":
+		return ResolveDNSPreferIPv4, nil
+	case "prefer_ipv6", "ipv6", "v6", "64":
+		return ResolveDNSPreferIPv6, nil
+	case "ipv4_only", "4":
+		return ResolveDNSIPv4Only, nil
+	case "ipv6_only", "6":
+		return ResolveDNSIPv6Only, nil
+	default:
+		return ResolveDNSPreferAuto, fmt.Errorf("invalid resolve_dns preference %q (use prefer_ipv4/v4/46, prefer_ipv6/v6/64, ipv4_only/4, ipv6_only/6, or auto)", val)
+	}
+}
+
 func parseResolveDNS(val string) (netip.AddrPort, error) {
+	ap, _, err := parseResolveDNSWithPrefer(val)
+	return ap, err
+}
+
+func parseResolveDNSWithPrefer(val string) (netip.AddrPort, ResolveDNSIPPreference, error) {
 	s := strings.TrimSpace(val)
 	s = strings.Trim(s, `'"`)
+	var prefer ResolveDNSIPPreference
+	if hostPart, prefPart, hasHash := strings.Cut(s, "#"); hasHash {
+		prefPart = strings.TrimSpace(prefPart)
+		if prefPart == "" {
+			return netip.AddrPort{}, ResolveDNSPreferAuto, fmt.Errorf("empty resolve_dns preference suffix")
+		}
+		var err error
+		prefer, err = ParseResolveDNSIPPreference(prefPart)
+		if err != nil {
+			return netip.AddrPort{}, ResolveDNSPreferAuto, err
+		}
+		s = strings.TrimSpace(hostPart)
+	}
 	s = strings.TrimPrefix(s, "udp://")
 	s = strings.TrimPrefix(s, "UDP://")
 	if strings.HasPrefix(strings.ToLower(s), "tcp://") {
-		return netip.AddrPort{}, fmt.Errorf("resolve_dns does not support TCP; use IP[:port] or udp://IP[:port]")
+		return netip.AddrPort{}, ResolveDNSPreferAuto, fmt.Errorf("resolve_dns does not support TCP; use IP[:port] or udp://IP[:port]")
 	}
 	if s == "" {
-		return netip.AddrPort{}, fmt.Errorf("resolve_dns must be an IP address")
+		return netip.AddrPort{}, ResolveDNSPreferAuto, fmt.Errorf("resolve_dns must be an IP address")
 	}
 	if ap, err := netip.ParseAddrPort(s); err == nil {
 		if err := validateResolveDNSAddr(ap.Addr()); err != nil {
-			return netip.AddrPort{}, err
+			return netip.AddrPort{}, ResolveDNSPreferAuto, err
 		}
-		return ap, nil
+		return ap, prefer, nil
 	}
 	addr, err := netip.ParseAddr(s)
 	if err != nil {
-		return netip.AddrPort{}, fmt.Errorf("resolve_dns must be an IP address: %s", val)
+		return netip.AddrPort{}, ResolveDNSPreferAuto, fmt.Errorf("resolve_dns must be an IP address: %s", val)
 	}
 	if err := validateResolveDNSAddr(addr); err != nil {
-		return netip.AddrPort{}, err
+		return netip.AddrPort{}, ResolveDNSPreferAuto, err
 	}
-	return netip.AddrPortFrom(addr, defaultResolveDNSPort), nil
+	return netip.AddrPortFrom(addr, defaultResolveDNSPort), prefer, nil
 }
 
 func validateResolveDNSAddr(addr netip.Addr) error {
@@ -68,26 +137,45 @@ func validateResolveDNSAddr(addr netip.Addr) error {
 // Named nodes are stored as "Name:scheme://..." (dae KeyableString). url.Parse
 // treats the name as the scheme and never sees the query, so the tag is split
 // off first the same way NewNetproxyDialerFromLink does.
-func extractLinkResolveDNS(link string) (stripped string, dns netip.AddrPort, err error) {
+func extractLinkResolveDNS(link string) (stripped string, dns netip.AddrPort, prefer ResolveDNSIPPreference, err error) {
 	tag, body := common.GetTagFromLinkLikePlaintext(link)
 	u, err := url.Parse(body)
 	if err != nil || u == nil {
-		return link, netip.AddrPort{}, nil
+		return link, netip.AddrPort{}, ResolveDNSPreferAuto, nil
 	}
-	raw := u.Query().Get(LinkQuery_ResolveDNS)
+	q := u.Query()
+	raw := q.Get(LinkQuery_ResolveDNS)
+	rawPrefer := q.Get(LinkQuery_ResolveDNSPrefer)
+	if raw == "" && rawPrefer == "" {
+		return link, netip.AddrPort{}, ResolveDNSPreferAuto, nil
+	}
 	if raw == "" {
-		return link, netip.AddrPort{}, nil
+		return "", netip.AddrPort{}, ResolveDNSPreferAuto, fmt.Errorf("node %s requires %s", LinkQuery_ResolveDNSPrefer, LinkQuery_ResolveDNS)
 	}
-	dns, err = parseResolveDNS(raw)
+	dns, inlinePrefer, err := parseResolveDNSWithPrefer(raw)
 	if err != nil {
-		return "", netip.AddrPort{}, fmt.Errorf("node %s: %w", LinkQuery_ResolveDNS, err)
+		return "", netip.AddrPort{}, ResolveDNSPreferAuto, fmt.Errorf("node %s: %w", LinkQuery_ResolveDNS, err)
+	}
+	prefer = inlinePrefer
+	if rawPrefer != "" {
+		queryPrefer, err := ParseResolveDNSIPPreference(rawPrefer)
+		if err != nil {
+			return "", netip.AddrPort{}, ResolveDNSPreferAuto, fmt.Errorf("node %s: %w", LinkQuery_ResolveDNSPrefer, err)
+		}
+		if inlinePrefer != ResolveDNSPreferAuto && queryPrefer != ResolveDNSPreferAuto && inlinePrefer != queryPrefer {
+			return "", netip.AddrPort{}, ResolveDNSPreferAuto, fmt.Errorf("node %s (%s) conflicts with %s (%s)", LinkQuery_ResolveDNSPrefer, queryPrefer, LinkQuery_ResolveDNS, inlinePrefer)
+		}
+		if queryPrefer != ResolveDNSPreferAuto {
+			prefer = queryPrefer
+		}
 	}
 	u.RawQuery = stripQueryParam(u.RawQuery, LinkQuery_ResolveDNS)
+	u.RawQuery = stripQueryParam(u.RawQuery, LinkQuery_ResolveDNSPrefer)
 	stripped = u.String()
 	if tag != "" {
 		stripped = tag + ":" + stripped
 	}
-	return stripped, dns, nil
+	return stripped, dns, prefer, nil
 }
 
 // stripQueryParam removes key from a raw query string without re-encoding
@@ -117,6 +205,7 @@ func stripQueryParam(rawQuery, key string) string {
 // circuit-breaker state for Admin API observability without leaking credentials.
 type ResolveDNSHealthSnapshot struct {
 	Server              string `json:"server"`
+	Prefer              string `json:"prefer,omitempty"`
 	State               string `json:"state"`
 	ConsecutiveFailures int    `json:"consecutive_failures"`
 	TotalSuccess        uint64 `json:"total_success"`
@@ -353,6 +442,7 @@ func (d *Dialer) SnapshotResolveDNSHealth(now time.Time) *ResolveDNSHealthSnapsh
 	}
 	snap := &ResolveDNSHealthSnapshot{
 		Server:              srv.String(),
+		Prefer:              d.resolveDNSPrefer.String(),
 		State:               state,
 		ConsecutiveFailures: h.consecutiveFailures,
 		TotalSuccess:        h.totalSuccess,

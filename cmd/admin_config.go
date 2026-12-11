@@ -36,7 +36,7 @@ var (
 	errAdminReloadQueueFull = errors.New("reload queue is full or unavailable; configuration changes were rolled back")
 )
 
-var nodeURIScheme = regexp.MustCompile(`(?i)(hy2|hysteria2?|ssr?|vmess|vless|trojan|tuic|juicity|anytls|socks5?)://`)
+var nodeURIScheme = regexp.MustCompile(`(?i)(?:^|[^a-z0-9+.-])(hy2|hysteria2?|ssr?|shadowsocksr?|vmess|vless|trojan(?:-go)?|tuic|juicity|anytls|socks5?|naive\+(?:https|quic))://`)
 var adminSecretAssign = regexp.MustCompile(`(?m)^([ \t]*admin_secret[ \t]*:[ \t]*)('[^']*'|"[^"]*"|[^\s#]+)`)
 var adminWebDirAssign = regexp.MustCompile(`(?m)^([ \t]*admin_web_dir[ \t]*:[ \t]*)('[^']*'|"[^"]*"|[^\s#]+)`)
 

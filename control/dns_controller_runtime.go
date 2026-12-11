@@ -250,21 +250,22 @@ func (c *DnsController) LookupCacheAnswers(qname string, qtype uint16) []dnsmess
 			return cache.Answer
 		}
 	}
-	prefix := key + "|"
-	var answers []dnsmessage.RR
-	c.dnsCache.Range(func(k, value any) bool {
-		ks, ok := k.(string)
-		if !ok || (ks != key && !strings.HasPrefix(ks, prefix)) {
-			return true
+	for _, ks := range c.indexedDnsCacheKeys(key, false) {
+		if ks == key {
+			continue
+		}
+		value, ok := c.dnsCache.Load(ks)
+		if !ok {
+			c.unindexDnsCacheKey(ks)
+			continue
 		}
 		cache, _ := value.(*DnsCache)
 		if cache == nil || len(cache.Answer) == 0 {
-			return true
+			continue
 		}
-		answers = cache.Answer
-		return false
-	})
-	return answers
+		return cache.Answer
+	}
+	return nil
 }
 
 func (c *DnsController) cacheHasRealIP(qname string, qtype uint16) bool {
@@ -279,7 +280,10 @@ func (c *DnsController) cacheHasRealIP(qname string, qtype uint16) bool {
 	return false
 }
 
-const ensureRealAnswersMissTTL = 2 * time.Second
+const (
+	ensureRealAnswersMissTTL = 2 * time.Second
+	ensureRealMissMaxEntries = 4096
+)
 
 type ensureRealMissEntry struct {
 	until time.Time
@@ -317,25 +321,9 @@ func (c *DnsController) lookupDnsCacheEntries(qname string, qtype uint16) []*Dns
 	if c == nil || c.dnsControllerStore == nil {
 		return nil
 	}
-	key := c.cacheKey(qname, qtype)
-	prefix := key + "|"
 	var caches []*DnsCache
-	if v, ok := c.dnsCache.Load(key); ok {
-		if cache, _ := v.(*DnsCache); cache != nil {
-			caches = append(caches, cache)
-		}
-	}
-	c.dnsCache.Range(func(k, value any) bool {
-		ks, ok := k.(string)
-		if !ok || !strings.HasPrefix(ks, prefix) {
-			return true
-		}
-		cache, _ := value.(*DnsCache)
-		if cache == nil {
-			return true
-		}
+	c.forEachDnsCacheEntry(qname, qtype, func(_ string, cache *DnsCache) {
 		caches = append(caches, cache)
-		return true
 	})
 	return caches
 }
@@ -399,6 +387,37 @@ func (c *DnsController) cacheNeedsRealRefresh(qname string, qtype uint16) bool {
 	return !hasFreshEmpty
 }
 
+func (c *DnsController) deleteEnsureRealMiss(cacheKey string) {
+	if c == nil || c.dnsControllerStore == nil || cacheKey == "" {
+		return
+	}
+	if _, loaded := c.ensureRealMiss.LoadAndDelete(cacheKey); loaded {
+		for {
+			cur := c.ensureRealMissSize.Load()
+			if cur <= 0 || c.ensureRealMissSize.CompareAndSwap(cur, cur-1) {
+				return
+			}
+		}
+	}
+}
+
+func (c *DnsController) evictExpiredEnsureRealMiss(now time.Time) {
+	if c == nil || c.dnsControllerStore == nil {
+		return
+	}
+	c.ensureRealMiss.Range(func(key, value any) bool {
+		ent, ok := value.(ensureRealMissEntry)
+		if !ok || now.After(ent.until) {
+			if ks, isStr := key.(string); isStr {
+				c.deleteEnsureRealMiss(ks)
+			} else if _, loaded := c.ensureRealMiss.LoadAndDelete(key); loaded {
+				c.ensureRealMissSize.Add(-1)
+			}
+		}
+		return true
+	})
+}
+
 func (c *DnsController) loadEnsureRealMiss(cacheKey string) (error, bool) {
 	if c == nil || c.dnsControllerStore == nil || cacheKey == "" {
 		return nil, false
@@ -409,7 +428,7 @@ func (c *DnsController) loadEnsureRealMiss(cacheKey string) (error, bool) {
 	}
 	ent, ok := v.(ensureRealMissEntry)
 	if !ok || time.Now().After(ent.until) {
-		c.ensureRealMiss.Delete(cacheKey)
+		c.deleteEnsureRealMiss(cacheKey)
 		return nil, false
 	}
 	return ent.err, true
@@ -419,10 +438,31 @@ func (c *DnsController) storeEnsureRealMiss(cacheKey string, err error) {
 	if c == nil || c.dnsControllerStore == nil || cacheKey == "" || err == nil {
 		return
 	}
-	c.ensureRealMiss.Store(cacheKey, ensureRealMissEntry{
-		until: time.Now().Add(ensureRealAnswersMissTTL),
+	now := time.Now()
+	if c.ensureRealMissSize.Load() >= ensureRealMissMaxEntries {
+		if _, exists := c.ensureRealMiss.Load(cacheKey); !exists {
+			c.evictExpiredEnsureRealMiss(now)
+			if excess := c.ensureRealMissSize.Load() - ensureRealMissMaxEntries + 1; excess > 0 {
+				c.ensureRealMiss.Range(func(key, _ any) bool {
+					if excess <= 0 {
+						return false
+					}
+					if ks, ok := key.(string); ok {
+						c.deleteEnsureRealMiss(ks)
+						excess--
+					}
+					return true
+				})
+			}
+		}
+	}
+	_, loaded := c.ensureRealMiss.Swap(cacheKey, ensureRealMissEntry{
+		until: now.Add(ensureRealAnswersMissTTL),
 		err:   err,
 	})
+	if !loaded {
+		c.ensureRealMissSize.Add(1)
+	}
 }
 
 func dnsAnswerIPSet(answers []dnsmessage.RR) map[netip.Addr]struct{} {
@@ -509,7 +549,13 @@ func (c *DnsController) queryAndMaybeStoreRealAnswers(ctx context.Context, qname
 		return dnsResponseRcodeError(resp.Rcode)
 	}
 	if len(c.lookupDnsCacheEntries(qname, qtype)) > 0 && dnsAnswerIPsEqual(c.existingAnswerRRs(qname, qtype), resp.Answer) {
-		c.refreshExistingDnsCacheTTL(qname, qtype, dnsMessageAnswerTTL(resp))
+		ttl := dnsResponseEffectiveTTL(resp)
+		if ttl == 0 {
+			baseKey := c.cacheKey(qname, qtype)
+			storeKey := c.ensureRealStoreKey(qname, qtype, c.responseCacheKey(baseKey, req, upstreamIndex, upstream))
+			return c.NormalizeAndCacheDnsResp_(resp, storeKey)
+		}
+		c.refreshExistingDnsCacheTTL(qname, qtype, ttl)
 		return nil
 	}
 	baseKey := c.cacheKey(qname, qtype)
@@ -541,22 +587,13 @@ func dnsResponseRcodeError(rcode int) error {
 }
 
 func dnsMessageAnswerTTL(msg *dnsmessage.Msg) uint32 {
-	if msg == nil || len(msg.Answer) == 0 {
-		return minFirefoxCacheTtl
-	}
-	ttl := msg.Answer[0].Header().Ttl
-	if ttl > 31536000 {
-		return 31536000
-	}
-	if ttl == 0 {
-		return minFirefoxCacheTtl
-	}
-	return ttl
+	return dnsResponseEffectiveTTL(msg)
 }
 
 func (c *DnsController) refreshExistingDnsCacheTTL(qname string, qtype uint16, ttl uint32) {
 	now := time.Now()
-	host := strings.TrimSuffix(dnsmessage.CanonicalName(qname), ".")
+	fqdn := dnsmessage.CanonicalName(qname)
+	host := strings.TrimSuffix(fqdn, ".")
 	originalDeadline := now.Add(time.Duration(ttl) * time.Second)
 	deadline := originalDeadline
 	if rt := c.runtime(); rt != nil {
@@ -568,16 +605,16 @@ func (c *DnsController) refreshExistingDnsCacheTTL(qname string, qtype uint16, t
 		if cache == nil {
 			return
 		}
-		next := cache.cloneWithDeadlines(deadline, originalDeadline)
+		next := cache.cloneWithRefreshedTTL(fqdn, qtype, deadline, originalDeadline, now)
 		if next == nil {
 			return
 		}
 		if next.RouteOwnerKey == "" {
 			next.RouteOwnerKey = key
 		}
-		// Swap the published object so Deadline/OriginalDeadline are never
-		// written in place. CAS loses to a concurrent full replace, which
-		// already carries its own TTL.
+		// Swap the published object so Deadline/OriginalDeadline and packed wire
+		// TTLs are never mutated in place. CAS loses to a concurrent full replace,
+		// which already carries its own TTL.
 		_ = c.dnsCache.CompareAndSwap(key, cache, next)
 	})
 	c.rememberDnsKnowledge(c.cacheKey(qname, qtype), originalDeadline, false)
@@ -588,23 +625,27 @@ func (c *DnsController) forEachDnsCacheEntry(qname string, qtype uint16, fn func
 		return
 	}
 	key := c.cacheKey(qname, qtype)
-	prefix := key + "|"
-	if v, ok := c.dnsCache.Load(key); ok {
-		if cache, _ := v.(*DnsCache); cache != nil {
-			fn(key, cache)
+	seenBase := false
+	for _, ks := range c.indexedDnsCacheKeys(key, false) {
+		if ks == key {
+			seenBase = true
 		}
-	}
-	c.dnsCache.Range(func(k, value any) bool {
-		ks, ok := k.(string)
-		if !ok || !strings.HasPrefix(ks, prefix) {
-			return true
+		value, ok := c.dnsCache.Load(ks)
+		if !ok {
+			c.unindexDnsCacheKey(ks)
+			continue
 		}
-		cache, _ := value.(*DnsCache)
-		if cache != nil {
+		if cache, _ := value.(*DnsCache); cache != nil {
 			fn(ks, cache)
 		}
-		return true
-	})
+	}
+	if !seenBase {
+		if v, ok := c.dnsCache.Load(key); ok {
+			if cache, _ := v.(*DnsCache); cache != nil {
+				fn(key, cache)
+			}
+		}
+	}
 }
 
 func (c *DnsController) EnsureRealAnswers(ctx context.Context, qname string, qtype uint16) error {
@@ -621,7 +662,7 @@ func (c *DnsController) EnsureRealAnswers(ctx context.Context, qname string, qty
 	}
 	_, err, _ := c.sf.Do(ensureRealFlightKey(cacheKey), func() (any, error) {
 		if !c.cacheNeedsRealRefresh(qname, qtype) {
-			c.ensureRealMiss.Delete(cacheKey)
+			c.deleteEnsureRealMiss(cacheKey)
 			return nil, nil
 		}
 		if err, ok := c.loadEnsureRealMiss(cacheKey); ok {
@@ -634,7 +675,7 @@ func (c *DnsController) EnsureRealAnswers(ctx context.Context, qname string, qty
 			c.storeEnsureRealMiss(cacheKey, err)
 			return nil, err
 		}
-		c.ensureRealMiss.Delete(cacheKey)
+		c.deleteEnsureRealMiss(cacheKey)
 		return nil, nil
 	})
 	return err
