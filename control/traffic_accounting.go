@@ -619,7 +619,7 @@ func (f *FlowRuntime) toClosedFlow(now time.Time) AdminClosedFlow {
 		Dialer:        item.Dialer,
 		Chain:         item.Chain,
 		Policy:        item.Policy,
-		Offloaded:     item.Offloaded,
+		Offloaded:     item.Offloaded || f.everOffloaded.Load(),
 		StartTime:     item.StartTime,
 		EndTime:       now.UTC().Format(time.RFC3339),
 		DurationMs:    item.DurationMs,

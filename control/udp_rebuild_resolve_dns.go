@@ -225,7 +225,11 @@ func (ue *UdpEndpoint) inheritAliasRebuild(slot *udpRebuildPeer) bool {
 func (p *UdpEndpointPool) prepareOrdinaryRebuildSuccessor(ue *UdpEndpoint, slot *udpRebuildPeer, option *DialOption) bool {
 	ue.prepared.Store(true)
 	old := slot.owner.Load().endpoint
-	if ue.inheritPinnedRebuildTarget(old, option) && ue.inheritAliasRebuild(slot) {
+	// A different outbound group cannot inherit this ledger entry.
+	// Decide before acquiring a DNS lease or installing the old peer.
+	record := slot.record.Load()
+	retiredGroup := record != nil && old.dead.Load() && ue.Outbound != nil && ue.Outbound.Name != record.key.group
+	if !retiredGroup && ue.inheritAliasRebuild(slot) && ue.inheritPinnedRebuildTarget(old, option) {
 		return true
 	}
 	// A closed pin/new target starts a new business flow.

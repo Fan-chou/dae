@@ -59,6 +59,15 @@ func runEstablishedTCPTask(task *establishedTCPTask) {
 	}
 }
 
+func (t *establishedTCPTask) tryOffload() (bool, string, error) {
+	if t.offload == nil {
+		return false, "offload disabled", nil
+	}
+	t.flow.offloadMu.Lock()
+	defer t.flow.offloadMu.Unlock()
+	return t.offload.run(t.flow.Context(), t.left, t.right, t.flow.recordDownload, t.flow.recordUpload, t.flow.offloadLiveAccounting())
+}
+
 func (t *establishedTCPTask) run() (err error) {
 	// Register lifecycle cleanup first so it also runs if capture/offload panics.
 	defer closeEstablishedTCPFlow(t.right, t.flow)
@@ -96,11 +105,13 @@ func (t *establishedTCPTask) run() (err error) {
 			}
 		}()
 	}
-	offloaded, reason, offloadErr := t.offload.run(t.flow.Context(), t.left, t.right, t.flow.recordDownload, t.flow.recordUpload, t.flow.offloadLiveAccounting())
+	offloaded, reason, offloadErr := t.tryOffload()
 	if offloadErr != nil {
 		if daerrors.IsIgnorableTCPRelayError(offloadErr) {
 			facts.Stage = "offload"
-			t.captured.Offloaded()
+			if offloaded {
+				t.captured.Offloaded()
+			}
 			return nil
 		}
 		outcome = "offload_error"

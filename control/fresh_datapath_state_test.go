@@ -18,11 +18,13 @@ import (
 func TestFreshDatapathStateReplacesProcessFlowMapsAndKeepsCapacity(t *testing.T) {
 	connState := newJanitorTestMap(t, "conn_state_map")
 	redirectTrack := newJanitorTestMap(t, "redirect_track")
+	udpReplyHints := newJanitorTestMap(t, "udp_reply_hints")
 	cookiePID := newJanitorTestMap(t, "cookie_pid_map")
 	plane := &ControlPlane{core: &controlPlaneCore{}}
 	plane.core.bpf.Store(&bpfObjects{bpfMaps: bpfMaps{
 		ConnStateMap:  connState,
 		RedirectTrack: redirectTrack,
+		UdpReplyHints: udpReplyHints,
 		CookiePidMap:  cookiePID,
 	}})
 
@@ -39,9 +41,10 @@ func TestFreshDatapathStateReplacesProcessFlowMapsAndKeepsCapacity(t *testing.T)
 		t.Fatalf("max entries = %d, want %d", maxEntries, connState.MaxEntries())
 	}
 	for name, want := range map[string]*ebpf.Map{
-		"conn_state_map": connState,
-		"redirect_track": redirectTrack,
-		"cookie_pid_map": cookiePID,
+		"conn_state_map":  connState,
+		"redirect_track":  redirectTrack,
+		"udp_reply_hints": udpReplyHints,
+		"cookie_pid_map":  cookiePID,
 	} {
 		if got := options.MapReplacements[name]; got != want {
 			t.Fatalf("replacement %s = %p, want %p", name, got, want)

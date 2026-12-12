@@ -3,10 +3,25 @@ package ruleprovider
 import (
 	"errors"
 	"fmt"
+
 	"github.com/daeuniverse/dae/component/routing"
 )
 
 var errDegradedProviderSkip = errors.New("rule provider is degraded and skipped")
+
+// cloneProviderExpr isolates the in-memory expression retained by the
+// configuration from expansion, which rewrites children, atoms and memo IDs.
+func cloneProviderExpr(e *routing.OrderedExpr) *routing.OrderedExpr {
+	node := *e
+	node.Atom = cloneFunction(e.Atom)
+	if len(e.Children) > 0 {
+		node.Children = make([]*routing.OrderedExpr, len(e.Children))
+		for i, child := range e.Children {
+			node.Children[i] = cloneProviderExpr(child)
+		}
+	}
+	return &node
+}
 
 func expandOrderedExpr(e *routing.OrderedExpr, registry Registry, inhibit bool) (*routing.OrderedExpr, error) {
 	if e.MemoID != 0 {

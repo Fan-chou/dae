@@ -810,7 +810,7 @@ func (c *ControlPlane) handlePktOwned(lConn *net.UDPConn, data []byte, src, real
 			} else {
 				// Update NAT timeout for QUIC connections to ensure proper timeout
 				// based on the actual forwarding state (QUIC needs longer timeout)
-				ue.UpdateNatTimeout(QuicNatTimeout)
+				ue.updateNatTimeoutAt(QuicNatTimeout, nowNano)
 
 				if c.log.IsLevelEnabled(logrus.TraceLevel) {
 					fields := logrus.Fields{
@@ -1135,7 +1135,7 @@ getNew:
 		// Keep the proxy-backed floor: without it every fast-path packet
 		// would shrink a hy2 endpoint to DefaultNatTimeout (30s), expiring
 		// long-lived game sessions during brief quiet phases.
-		ue.UpdateNatTimeout(effectiveUdpEndpointNatTimeout(ue.Dialer, natTimeout))
+		ue.updateNatTimeoutAt(effectiveUdpEndpointNatTimeout(ue.Dialer, natTimeout), nowNano)
 		isNew = false
 	} else {
 		connStateOwner := udpConnStateOwner(c.core)

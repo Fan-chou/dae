@@ -63,6 +63,7 @@ static int bpf_probe_read_kernel(void *dst, __u32 size, const void *src)
 	return 0;
 }
 
+#include "../include/ipv6_ext.h"
 #include "../include/tcp_offload.h"
 
 static void require(bool ok, const char *message)
@@ -175,6 +176,12 @@ static void check_headers(void)
 	skb = fixture(true, IPPROTO_FRAGMENT, 8);
 	check_key(&skb, true);
 
+	skb = fixture(true, IPPROTO_UDP, 0);
+	require(!tcp_offload_skb_key(&skb, &key), "IPv6 UDP counted as TCP");
+	skb = fixture(true, IPPROTO_DSTOPTS, 8);
+	packet[72] = IPPROTO_UDP;
+	require(!tcp_offload_skb_key(&skb, &key), "IPv6 extension to UDP counted as TCP");
+	skb = fixture(true, IPPROTO_TCP, 0);
 	skb.transport_header = 0xffff;
 	require(!tcp_offload_skb_key(&skb, &key), "unset transport offset accepted");
 	skb.transport_header = skb.network_header + 20;

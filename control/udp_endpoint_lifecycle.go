@@ -890,15 +890,9 @@ func (ue *UdpEndpoint) RefreshTtl() {
 }
 
 func (ue *UdpEndpoint) natTimeout() time.Duration {
-	ue.natTimeoutMu.RLock()
-	defer ue.natTimeoutMu.RUnlock()
-	return ue.NatTimeout
-}
-
-func (ue *UdpEndpoint) setNatTimeout(timeout time.Duration) {
 	ue.natTimeoutMu.Lock()
-	ue.NatTimeout = timeout
-	ue.natTimeoutMu.Unlock()
+	defer ue.natTimeoutMu.Unlock()
+	return ue.NatTimeout
 }
 
 // requiresInitialReplyGuard reports whether dae needs to verify the first
@@ -1058,7 +1052,10 @@ func (ue *UdpEndpoint) setExpiry(deadlineNano int64, refreshCachedResponseConns 
 // RefreshTtlWithTime updates the expiration time using a pre-calculated
 // timestamp (Unix nanoseconds). If nowNano is 0, time.Now() is used.
 func (ue *UdpEndpoint) RefreshTtlWithTime(nowNano int64) {
-	timeout := ue.natTimeout()
+	ue.refreshTtl(ue.natTimeout(), nowNano)
+}
+
+func (ue *UdpEndpoint) refreshTtl(timeout time.Duration, nowNano int64) {
 	if timeout <= 0 {
 		return
 	}
@@ -1090,11 +1087,24 @@ func (ue *UdpEndpoint) RefreshTtlWithTime(nowNano int64) {
 // UpdateNatTimeout updates the NAT timeout and refreshes TTL with the new timeout.
 // This allows the timeout to adapt to changing forwarding state (e.g., QUIC upgrade, fixed policy).
 func (ue *UdpEndpoint) UpdateNatTimeout(timeout time.Duration) {
+	ue.updateNatTimeoutAt(timeout, 0)
+}
+
+func (ue *UdpEndpoint) updateNatTimeoutAt(timeout time.Duration, now int64) {
 	if timeout <= 0 {
 		return
 	}
-	ue.setNatTimeout(timeout)
-	now := time.Now().UnixNano()
+	ue.natTimeoutMu.Lock()
+	changed := ue.NatTimeout != timeout
+	if changed {
+		ue.NatTimeout = timeout
+	}
+	ue.natTimeoutMu.Unlock()
+	if !changed {
+		ue.refreshTtl(timeout, now)
+		return
+	}
+	now = time.Now().UnixNano()
 	// Force immediate refresh on timeout change (bypass throttling).
 	ue.lastRefreshNano.Store(now)
 	ue.setExpiry(now+int64(timeout), true)

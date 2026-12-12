@@ -280,6 +280,8 @@ type FlowRuntime struct {
 	downloadBytes       atomic.Uint64
 	firstByte           atomic.Bool
 	offloaded           atomic.Bool
+	everOffloaded       atomic.Bool
+	offloadMu           sync.Mutex // protects socket lifetime through final offload accounting
 	closeReason         atomic.Int32
 	closedAccounted     atomic.Bool
 
@@ -1329,6 +1331,10 @@ func (f *FlowRuntime) abort() error {
 		if f.cancel != nil {
 			f.cancel()
 		}
+		// Cancel first so netpoll and blocked setup writes wake. The relay
+		// must finish sampling TCP_INFO before either descriptor is closed.
+		f.offloadMu.Lock()
+		f.offloadMu.Unlock()
 		var errs []error
 		if f.ingress != nil {
 			if closeErr := f.ingress.Close(); closeErr != nil && !commonerrors.IsClosedConnection(closeErr) {

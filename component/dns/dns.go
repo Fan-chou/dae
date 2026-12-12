@@ -40,6 +40,7 @@ func (d *Dns) UpstreamCount() int {
 }
 
 type NewOption struct {
+	DatReader               *routing.DatReaderOptimizer
 	Logger                  *logrus.Logger
 	LocationFinder          *assets.LocationFinder
 	UpstreamReadyCallback   func(dnsUpstream *Upstream) (err error)
@@ -52,6 +53,12 @@ func New(dns *config.Dns, opt *NewOption) (s *Dns, err error) {
 		log: opt.Logger,
 	}
 	s.upstream2Index.Store((*Upstream)(nil), int(consts.DnsRequestOutboundIndex_AsIs))
+	datReader := opt.DatReader
+	if datReader == nil {
+		datReader = &routing.DatReaderOptimizer{Logger: opt.Logger, LocationFinder: opt.LocationFinder}
+	}
+	// Do not retain the build-time geodata cache in long-lived resolver closures.
+	onReady := opt.UpstreamReadyCallback
 	// Parse upstream.
 	upstreamName2Id := map[string]uint8{}
 	for i, upstreamRaw := range dns.Upstream {
@@ -75,8 +82,8 @@ func New(dns *config.Dns, opt *NewOption) (s *Dns, err error) {
 			ResolveIp46: opt.UpstreamHostResolver,
 			FinishInitCallback: func(i int) func(raw *url.URL, upstream *Upstream) (err error) {
 				return func(raw *url.URL, upstream *Upstream) (err error) {
-					if opt.UpstreamReadyCallback != nil { // Redundant comparison 'opt != nil' removed
-						if err = opt.UpstreamReadyCallback(upstream); err != nil {
+					if onReady != nil {
+						if err = onReady(upstream); err != nil {
 							return err
 						}
 					}
@@ -90,7 +97,7 @@ func New(dns *config.Dns, opt *NewOption) (s *Dns, err error) {
 		s.upstream = append(s.upstream, r)
 	}
 	requestProgram, err := NewNormalizedRequestRoutingProgram(dns.Routing.Request.Rules, dns.Routing.Request.Fallback,
-		&routing.DatReaderOptimizer{Logger: opt.Logger, LocationFinder: opt.LocationFinder},
+		datReader,
 		&routing.MergeAndSortRulesOptimizer{},
 		&routing.DeduplicateParamsOptimizer{},
 	)
@@ -99,7 +106,7 @@ func New(dns *config.Dns, opt *NewOption) (s *Dns, err error) {
 	}
 
 	responseProgram, err := routing.NewNormalizedProgram(dns.Routing.Response.Rules, dns.Routing.Response.Fallback,
-		&routing.DatReaderOptimizer{Logger: opt.Logger, LocationFinder: opt.LocationFinder},
+		datReader,
 		&routing.MergeAndSortRulesOptimizer{},
 		&routing.DeduplicateParamsOptimizer{},
 	)
@@ -124,11 +131,11 @@ func New(dns *config.Dns, opt *NewOption) (s *Dns, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to build DNS response routing: %w", err)
 	}
-	if len(dns.Upstream) == 0 && opt.UpstreamReadyCallback != nil {
+	if len(dns.Upstream) == 0 && onReady != nil {
 		// Immediately ready. The callback is optional, and it may block until
 		// the caller finishes constructing the control plane, so it keeps
 		// running in its own goroutine.
-		go func() { _ = opt.UpstreamReadyCallback(nil) }()
+		go func() { _ = onReady(nil) }()
 	}
 	return s, nil
 }

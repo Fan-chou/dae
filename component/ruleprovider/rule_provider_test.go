@@ -3356,8 +3356,8 @@ func TestLoadAcceptsFreshValidProviderSemanticChange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initial Load() error = %v", err)
 	}
-	if rules, ok := initial[first.Name]; !ok || len(rules.Functions) != 1 || rules.Functions[0].Name != "domain" || len(rules.Functions[0].Params) != 1 || rules.Functions[0].Params[0].Key != "suffix" || rules.Functions[0].Params[0].Val != "example.com" {
-		t.Fatalf("initial registry = %#v, want one domain suffix rule", initial)
+	if rules, ok := initial[first.Name]; !ok || len(rules.Functions) != 1 || rules.Functions[0].Name != "domain" || len(rules.Functions[0].Params) != 1 || rules.Functions[0].Params[0].Key != "full" || rules.Functions[0].Params[0].Val != "example.com" {
+		t.Fatalf("initial registry = %#v, want one exact domain rule", initial)
 	}
 	initialDescriptor := testCacheDescriptor(t, first, dir)
 	initialSnapshot, err := readCacheSnapshot(initialDescriptor)

@@ -3753,7 +3753,7 @@ func parseItem(raw, behavior string) (*config_parser.Function, error) {
 	if len(parts) == 2 {
 		value = strings.TrimSpace(parts[1])
 	}
-	if strings.HasPrefix(raw, "+.") {
+	if behavior != "domain" && strings.HasPrefix(raw, "+.") {
 		kind = "DOMAIN-SUFFIX"
 		value = strings.TrimSpace(strings.TrimPrefix(raw, "+."))
 	}
@@ -3834,7 +3834,46 @@ func parseItem(raw, behavior string) (*config_parser.Function, error) {
 	if behavior != "domain" && behavior != "classical" {
 		return nil, fmt.Errorf("unsupported provider behavior %q", behavior)
 	}
-	return &config_parser.Function{Name: "domain", Params: []*config_parser.Param{{Key: "suffix", Val: raw}}}, nil
+	key := "suffix"
+	if behavior == "domain" {
+		var err error
+		key, raw, err = providerDomainPattern(raw)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &config_parser.Function{Name: "domain", Params: []*config_parser.Param{{Key: key, Val: raw}}}, nil
+}
+
+// Domain-provider wildcards match one label. The classical DOMAIN-WILDCARD
+// grammar deliberately allows crossing dots.
+func providerDomainPattern(raw string) (string, string, error) {
+	key, pattern, prefix := "full", raw, "^"
+	switch {
+	case strings.HasPrefix(raw, "+."):
+		key, pattern, prefix = "suffix", raw[2:], "^([^.]+\\.)*"
+	case strings.HasPrefix(raw, "."):
+		key, pattern, prefix = "suffix", raw[1:], "^([^.]+\\.)+"
+	}
+	if pattern == "" || strings.HasPrefix(pattern, ".") || strings.HasSuffix(pattern, ".") || strings.Contains(pattern, "..") || strings.Contains(pattern, "+") {
+		return "", "", fmt.Errorf("invalid provider domain %q", raw)
+	}
+	if !strings.Contains(pattern, "*") {
+		// Native suffix matching preserves the subdomains-only leading dot.
+		return key, strings.TrimPrefix(raw, "+."), nil
+	}
+	labels := strings.Split(strings.ToLower(pattern), ".")
+	for i, label := range labels {
+		switch {
+		case label == "*":
+			labels[i] = "[^.]+"
+		case strings.Contains(label, "*"):
+			return "", "", fmt.Errorf("invalid domain wildcard %q", raw)
+		default:
+			labels[i] = regexp.QuoteMeta(label)
+		}
+	}
+	return "regex", prefix + strings.Join(labels, "\\.") + "$", nil
 }
 
 func parseProviderPrefix(value string) (netip.Prefix, error) {
@@ -3989,6 +4028,9 @@ func expandRule(rule *config_parser.RoutingRule, registry Registry) ([]*config_p
 			e, err := routing.ExprFromFunction(cloneFunction(f))
 			if err != nil {
 				return nil, err
+			}
+			if f.CompiledExpr != nil {
+				e = cloneProviderExpr(e)
 			}
 			e, err = expandOrderedExpr(e, registry, false)
 			if err != nil {

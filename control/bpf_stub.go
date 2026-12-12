@@ -258,6 +258,7 @@ type bpfMapSpecs struct {
 	OutboundConnectivityMap  *ebpf.MapSpec `ebpf:"outbound_connectivity_map"`
 	ParseCtxScratchMap       *ebpf.MapSpec `ebpf:"parse_ctx_scratch_map"`
 	RedirectTrack            *ebpf.MapSpec `ebpf:"redirect_track"`
+	UdpReplyHints            *ebpf.MapSpec `ebpf:"udp_reply_hints"`
 	RouteCtxScratchMap       *ebpf.MapSpec `ebpf:"route_ctx_scratch_map"`
 	RoutingHandoffMap        *ebpf.MapSpec `ebpf:"routing_handoff_map"`
 	RoutingMap               *ebpf.MapSpec `ebpf:"routing_map"`
@@ -309,6 +310,7 @@ type bpfMaps struct {
 	OutboundConnectivityMap  *ebpf.Map `ebpf:"outbound_connectivity_map"`
 	ParseCtxScratchMap       *ebpf.Map `ebpf:"parse_ctx_scratch_map"`
 	RedirectTrack            *ebpf.Map `ebpf:"redirect_track"`
+	UdpReplyHints            *ebpf.Map `ebpf:"udp_reply_hints"`
 	RouteCtxScratchMap       *ebpf.Map `ebpf:"route_ctx_scratch_map"`
 	RoutingHandoffMap        *ebpf.Map `ebpf:"routing_handoff_map"`
 	RoutingMap               *ebpf.Map `ebpf:"routing_map"`
@@ -343,6 +345,7 @@ func (m *bpfMaps) Close() error {
 		m.OutboundConnectivityMap,
 		m.ParseCtxScratchMap,
 		m.RedirectTrack,
+		m.UdpReplyHints,
 		m.RouteCtxScratchMap,
 		m.RoutingHandoffMap,
 		m.RoutingMap,

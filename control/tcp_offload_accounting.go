@@ -27,8 +27,13 @@ func (f *FlowRuntime) offloadLiveAccounting() *tcpOffloadLiveAccounting {
 		return nil
 	}
 	return &tcpOffloadLiveAccounting{
-		Upload:       f.recordUpload,
-		Download:     f.recordDownloadLive,
-		SetOffloaded: func(v bool) { f.offloaded.Store(v) },
+		Upload:   f.recordUpload,
+		Download: f.recordDownloadLive,
+		SetOffloaded: func(v bool) {
+			if v {
+				f.everOffloaded.Store(true)
+			}
+			f.offloaded.Store(v)
+		},
 	}
 }

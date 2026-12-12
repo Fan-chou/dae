@@ -9,6 +9,7 @@ package tests
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -104,5 +105,49 @@ func BenchmarkLANUDPDirect(b *testing.B) {
 			}
 			b.ReportMetric(float64(duration.Nanoseconds()), "kernel-ns/op")
 		})
+	}
+}
+
+func TestUDPReverseHintAdmission(t *testing.T) {
+	obj := loadMarkAHLanUDPObjects(t)
+	defer obj.Close()
+	markAllOutboundsAlive(t, obj)
+	publishUDPFallback(t, obj, 0, 1, consts.OutboundBlock)
+	reply, key := lanUDPFixture()
+	incoming := append([]byte(nil), reply...)
+	copy(incoming[26:30], reply[30:34])
+	copy(incoming[30:34], reply[26:30])
+	copy(incoming[34:36], reply[36:38])
+	copy(incoming[36:38], reply[34:36])
+	if _, _, err := obj.TproxyWanIngressL2.Test(incoming); err != nil {
+		t.Fatal(err)
+	}
+	var state bpftestConnState
+	if err := obj.ConnStateMap.Lookup(&key, &state); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Fatalf("unexpected admission before reply: %v", err)
+	}
+	var stamp uint64
+	if err := obj.UdpReplyHints.Lookup(&key, &stamp); err != nil || stamp == 0 {
+		t.Fatalf("missing UDP hint: %d %v", stamp, err)
+	}
+	if got, _, err := obj.TproxyLanIngressL2.Test(reply); err != nil || got != 0 {
+		t.Fatalf("reply action=%d err=%v", got, err)
+	}
+	if err := obj.ConnStateMap.Lookup(&key, &state); err != nil || !state.IsWanIngressDirection {
+		t.Fatalf("missing reply state: %+v err=%v", state, err)
+	}
+	if err := obj.UdpReplyHints.Lookup(&key, &stamp); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Fatalf("reply left stale hint: %v", err)
+	}
+	if err := obj.ConnStateMap.Delete(&key); err != nil {
+		t.Fatal(err)
+	}
+	if err := obj.UdpReplyHints.Update(&key, uint64(1), ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	if monotonicNowNs() > 300e9 {
+		if got, _, err := obj.TproxyLanIngressL2.Test(reply); err != nil || got != 2 {
+			t.Fatalf("expired hint bypassed policy: action=%d err=%v", got, err)
+		}
 	}
 }

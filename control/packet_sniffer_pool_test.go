@@ -449,3 +449,22 @@ func TestGetOrCreateConcurrentReturnsSamePooledMember(t *testing.T) {
 		}
 	}
 }
+
+func TestJanitorKeepsBusySnifferPublished(t *testing.T) {
+	p := NewPacketSnifferPool()
+	defer p.Close()
+	key := NewPacketSnifferKey(mustParseAddrPort("192.0.2.10:40012"), mustParseAddrPort("198.51.100.20:443"), makeLikelyQuicInitialPayload(0x71))
+	ps, _ := p.GetOrCreate(key, nil)
+	ps.Mu.Lock()
+	ps.expiresAtNano.Store(1)
+	time.Sleep(2 * packetSnifferJanitorInterval)
+	got, ok := p.pool.Load(key)
+	ps.RefreshTtl()
+	ps.Mu.Unlock()
+	if !ok || got != ps {
+		t.Fatal("janitor unpublished a busy session")
+	}
+	if got, created := p.GetOrCreate(key, nil); created || got != ps {
+		t.Fatal("refreshed sniffer was replaced")
+	}
+}

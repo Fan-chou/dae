@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/dae/component/outbound/dialer"
@@ -48,8 +49,9 @@ type quicRejectFlowState struct {
 }
 
 type quicRejectShard struct {
-	mu    sync.Mutex
-	flows map[UdpFlowKey]quicRejectFlowState
+	populated atomic.Bool
+	mu        sync.Mutex
+	flows     map[UdpFlowKey]quicRejectFlowState
 }
 
 type quicRejectMemory struct {
@@ -76,6 +78,7 @@ func resetQuicRejectMemoryForTest() {
 		s := &m.shards[i]
 		s.mu.Lock()
 		s.flows = make(map[UdpFlowKey]quicRejectFlowState)
+		s.populated.Store(false)
 		s.mu.Unlock()
 	}
 }
@@ -113,7 +116,7 @@ func (m *quicRejectMemory) shard(key UdpFlowKey) *quicRejectShard {
 
 func (m *quicRejectMemory) recentlyIdentified(key UdpFlowKey, nowNano int64) bool {
 	s := m.shard(key)
-	if s == nil {
+	if s == nil || !s.populated.Load() {
 		return false
 	}
 	s.mu.Lock()
@@ -124,7 +127,7 @@ func (m *quicRejectMemory) recentlyIdentified(key UdpFlowKey, nowNano int64) boo
 
 func (m *quicRejectMemory) rememberedDomain(key UdpFlowKey, nowNano int64) string {
 	s := m.shard(key)
-	if s == nil {
+	if s == nil || !s.populated.Load() {
 		return ""
 	}
 	s.mu.Lock()
@@ -163,6 +166,7 @@ func (m *quicRejectMemory) noteRejected(key UdpFlowKey, nowNano int64) (sendICMP
 		nextICMPNano:        nowNano + int64(quicICMPMinInterval),
 	}
 	s.flows[key] = st
+	s.populated.Store(true)
 	return true
 }
 
@@ -188,6 +192,7 @@ func (m *quicRejectMemory) rememberIdentified(key UdpFlowKey, nowNano int64) {
 		s.evictOldestLocked(quicRejectMemoryPerShard / 2)
 	}
 	s.flows[key] = quicRejectFlowState{identifiedUntilNano: until}
+	s.populated.Store(true)
 }
 
 func (m *quicRejectMemory) rememberDomain(key UdpFlowKey, nowNano int64, domain string) {
@@ -217,6 +222,7 @@ func (m *quicRejectMemory) rememberDomain(key UdpFlowKey, nowNano int64, domain 
 		s.evictOldestLocked(quicRejectMemoryPerShard / 2)
 	}
 	s.flows[key] = quicRejectFlowState{domain: domain, domainUntilNano: until}
+	s.populated.Store(true)
 }
 
 func flowStateLiveUntil(st quicRejectFlowState) int64 {
@@ -276,8 +282,8 @@ func (m *quicRejectMemory) lenForTest() int {
 // enough: those fire on ~1/8 of random long-header lookalikes. Blocking
 // requires a strict client Initial, a persisted endpoint mark, or reject memory.
 func isIdentifiedQuicPacket(decision UdpFlowDecision, data []byte) bool {
-	if decision.IsStrictClientInitial {
-		return true
+	if decision.strictInitialChecked || decision.IsStrictClientInitial {
+		return decision.IsStrictClientInitial
 	}
 	return sniffing.IsStrictQuicClientInitialPacket(data)
 }

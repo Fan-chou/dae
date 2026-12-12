@@ -141,7 +141,11 @@ func TestConvertMatchesArchivedSidecar(t *testing.T) {
 				require.NoError(t, os.WriteFile(dest, data, 0o600))
 			}
 			wantRules, wantFallback := parseOracleRoutes(t, want.RoutesDae)
-			wantRules = expandExt(t, wantRules, assetDir)
+			var domainFiles []string
+			if name == "providers_full" {
+				domainFiles = []string{"dom_basic.yaml"}
+			}
+			wantRules = expandExt(t, wantRules, assetDir, domainFiles...)
 			wantProg, err := canonProgram(wantRules, wantFallback)
 			require.NoError(t, err)
 			gotProg, err := canonProgram(expanded, got.Fallback)

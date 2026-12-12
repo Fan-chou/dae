@@ -101,7 +101,6 @@ struct {
 #define MAX_ARG_LEN 128
 #define IPV6_MAX_EXTENSIONS 8
 
-#define ipv6_optlen(p) (((p)+1) << 3)
 
 #define TPROXY_MARK 0x8000000
 
@@ -362,9 +361,11 @@ struct {
  * keyed by the skb's reversed four-tuple. Partial writes and retries can
  * overcount; this is diagnostic data, not proof of delivery or queue drain.
  * The Go backlog fuse uses TCP acceptance counters instead.
+ * The probe also sees sockets outside dae. Bound their retention by LRU
+ * eviction, since only registered pairs have a userspace cleanup callback.
  */
 struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
 	__type(key, struct tuples_key);
 	__type(value, __u64);
 	__uint(max_entries, MAX_TCP_OFFLOAD_NUM * 2);
@@ -818,6 +819,15 @@ struct {
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 } conn_state_map SEC(".maps");
 
+// A remote datagram alone must not reserve an outbound conntrack slot.
+// Keep only a bounded hint until a local or forwarded reply is observed.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct tuples_key);
+	__type(value, __u64);
+} udp_reply_hints SEC(".maps");
+
 // key=0: UDP conn overflow count; key=1: TCP conn overflow count.
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -1011,32 +1021,7 @@ static __always_inline bool equal16(const __be32 x[4], const __be32 y[4])
 	       ((__be64 *)x)[1] == ((__be64 *)y)[1];
 }
 
-static __always_inline bool is_extension_header(__u8 nexthdr)
-{
-	switch (nexthdr) {
-	case IPPROTO_HOPOPTS:
-	case IPPROTO_ROUTING:
-	case IPPROTO_FRAGMENT:
-	case IPPROTO_DSTOPTS:
-	case IPPROTO_AH:
-	case IPPROTO_MH:
-		return true;
-	default:
-		return false;
-	}
-}
-
-/* Total length in bytes of a walkable IPv6 extension header. AH (RFC 4302)
- * encodes its length in 4-octet units excluding the first 8 octets:
- * (payload_len + 2) * 4. Every other extension header (incl. MH) uses
- * 8-octet units, which is what ipv6_optlen computes.
- */
-static __always_inline __u32 ipv6_exthdr_len(__u8 nexthdr, __u8 len_field)
-{
-	if (nexthdr == IPPROTO_AH)
-		return (__u32)(len_field + 2) * 4;
-	return ipv6_optlen(len_field);
-}
+#include "include/ipv6_ext.h"
 
 #define PARSE_FRAGMENT 2
 
@@ -2633,6 +2618,11 @@ __mark_udp_seen(struct tuples_key *key, bool is_wan_ingress_direction,
 	struct conn_state *state =
 		bpf_map_lookup_elem(&conn_state_map, key);
 
+	if (is_wan_ingress_direction && (!state || udp_conn_state_expired(state, now))) {
+		bpf_map_update_elem(&udp_reply_hints, key, &now, BPF_ANY);
+		return NULL;
+	}
+
 	if (udp_conn_state_expired(state, now)) {
 		bpf_map_delete_elem(&conn_state_map, key);
 		state = NULL;
@@ -2667,7 +2657,12 @@ __mark_udp_seen(struct tuples_key *key, bool is_wan_ingress_direction,
 	bool has_rt = args && (args->flags & CT_ARGS_HAS_ROUTING);
 	struct conn_state new_state = {};
 
-	new_state.is_wan_ingress_direction = is_wan_ingress_direction;
+	__u64 *hint = bpf_map_lookup_elem(&udp_reply_hints, key);
+	if (hint && !has_rt) {
+		__u64 seen = *hint;
+		new_state.is_wan_ingress_direction =
+			now <= seen || now - seen <= UDP_CONN_STATE_TIMEOUT_NS;
+	}
 	new_state.last_seen_ns = now;
 	new_state.meta.data.dscp = args ? args->dscp : 0;
 	new_state.pid = args ? args->pid : 0;
@@ -2702,6 +2697,8 @@ __mark_udp_seen(struct tuples_key *key, bool is_wan_ingress_direction,
 		return NULL;
 	}
 
+	if (hint)
+		bpf_map_delete_elem(&udp_reply_hints, key);
 	return bpf_map_lookup_elem(&conn_state_map, key);
 }
 
@@ -2767,8 +2764,13 @@ __mark_tcp_seen(struct tuples_key *key, bool is_wan_ingress_direction,
 	bool new_conn_syn = tcp_flags & 1;
 	bool is_fin_rst   = tcp_flags & 2;
 
+	// Only the forward hook owns TCP admission. Replies to inbound TCP
+	// already pass through on a cache miss, including the SYN-ACK.
+	if (is_wan_ingress_direction && new_conn_syn)
+		return NULL;
+
 	/*
-	 * A pure SYN always starts a fresh TCP lifecycle. If an older entry still
+	 * A forward SYN always starts a fresh TCP lifecycle. If an older entry still
 	 * exists under the same 4-tuple (for example because only the reverse-side
 	 * FIN/RST was observed previously), drop it now so the new connection does
 	 * not inherit stale routing metadata.

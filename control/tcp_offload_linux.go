@@ -33,10 +33,6 @@ import (
 )
 
 const (
-	// tcpOffloadIdlePollInterval is the cadence at which the offload session
-	// samples tcp_info receive counters to detect progress (idle watchdog) and
-	// to compute final traffic accounting.
-	tcpOffloadIdlePollInterval = 30 * time.Second
 	// tcpOffloadEpollWaitCap caps each epoll wait so the idle watchdog and the
 	// half-close timer stay responsive.
 	tcpOffloadEpollWaitCap = 1 * time.Second
@@ -46,9 +42,9 @@ const (
 	// bpf-next 2025-04 series issue #4). Exceeding it engages the backlog
 	// fuse: the verdict passes data through and the userspace fallback
 	// forwards it only after the kernel has drained the queue.
-	tcpOffloadMaxPeerBacklog          = 64 << 20
-	tcpOffloadLowMemMaxPeerBacklog    = 16 << 20
-	tcpOffloadLowMemHostRAMThreshold  = 1536 << 20
+	tcpOffloadMaxPeerBacklog         = 64 << 20
+	tcpOffloadLowMemMaxPeerBacklog   = 16 << 20
+	tcpOffloadLowMemHostRAMThreshold = 1536 << 20
 	// relayPassWriteTimeout bounds a userspace-fallback write to a congested
 	// peer socket so one stalled direction cannot wedge the session loop.
 	relayPassWriteTimeout = 5 * time.Second
@@ -222,21 +218,21 @@ func (r *tcpRelayOffloadRuntime) run(ctx context.Context, left, right netproxy.C
 	if r == nil {
 		return false, "offload disabled", nil
 	}
-	// Flush any userspace-buffered prefix (sniff leftovers) before registering,
-	// so the kernel receive queues are the only source of pending data.
-	// Direction note: bytes taken from left (client side) are written to right
-	// (egress), i.e. upload traffic; relayCore's l2r direction counts them via
-	// rightRecord. Drained kernel-queue bytes are not covered by the tcp_info
-	// baselines (which are sampled after the drain), so record them explicitly.
-	prefixN, err := tcpOffloadFlushLeftPrefix(left, right)
-	if err != nil {
-		return false, "prefix flush failed", err
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if prefixN > 0 {
-		rightRecord(int64(prefixN))
+	if err := ctx.Err(); err != nil {
+		return false, "canceled", err
 	}
-
+	// Cancellation also has to interrupt prefix and early-data writes
+	// before Run installs its poll waiter.
+	stop := context.AfterFunc(ctx, func() {
+		now := time.Now()
+		_ = left.SetWriteDeadline(now)
+		_ = right.SetWriteDeadline(now)
+	})
 	session, err := newTCPRelayOffloadSession(r.log, r.maps[0], r.maps[1], r.maps[2], left, right, leftRecord, rightRecord)
+	stop()
 	if err != nil {
 		if errors.Is(err, errTCPRelayOffloadUnavailable) {
 			return false, tcpRelayOffloadReason(err), nil
@@ -260,8 +256,6 @@ func (r *tcpRelayOffloadRuntime) run(ctx context.Context, left, right netproxy.C
 }
 
 func newTCPRelayOffloadSession(log *logrus.Logger, fastSock, pauseMap, sentMap *ebpf.Map, left, right netproxy.Conn, leftRecord, rightRecord func(int64)) (*tcpRelayOffloadSession, error) {
-	// Callers must flush the userspace prefix via tcpOffloadFlushLeftPrefix
-	// before this call; only the kernel receive queue matters for TIOCINQ.
 	leftTCP, ok := unwrapRelayTCPConn(left)
 	if !ok {
 		return nil, fmt.Errorf("%w: left connection cannot be unwrapped to *net.TCPConn", errTCPRelayOffloadUnavailable)
@@ -277,25 +271,21 @@ func newTCPRelayOffloadSession(log *logrus.Logger, fastSock, pauseMap, sentMap *
 		return nil, fmt.Errorf("%w: right connection is not ipv4/ipv6 tcp", errTCPRelayOffloadUnavailable)
 	}
 
-	// Drain any early data already sitting in the kernel receive queues into
-	// the peer before registration: the user-space prefix flush only covers
-	// userspace-buffered bytes, while clients (and server-first protocols)
-	// routinely have payload queued in-kernel by the time the dial completes.
-	// Drained bytes are recorded explicitly because the tcp_info baselines
-	// below are sampled after the drain.
-	drainedN, err := tcpConnDrainKernelQueue(leftTCP, rightTCP)
+	// Do not consume any prefix until both sockets qualify. Record successful
+	// bytes even when the final write fails. A consumed but unwritten suffix
+	// cannot be reconstructed by restarting the userspace relay.
+	prefixN, err := tcpOffloadFlushLeftPrefix(left, right)
+	if prefixN > 0 {
+		rightRecord(int64(prefixN))
+	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: drain left kernel queue: %v", errTCPRelayOffloadUnavailable, err)
+		return nil, fmt.Errorf("flush offload prefix: %w", err)
 	}
-	if drainedN > 0 {
-		rightRecord(int64(drainedN)) // left -> right is upload traffic
+	if err := drainOffloadDirection(leftTCP, rightTCP, rightRecord); err != nil {
+		return nil, err
 	}
-	drainedN, err = tcpConnDrainKernelQueue(rightTCP, leftTCP)
-	if err != nil {
-		return nil, fmt.Errorf("%w: drain right kernel queue: %v", errTCPRelayOffloadUnavailable, err)
-	}
-	if drainedN > 0 {
-		leftRecord(int64(drainedN)) // right -> left is download traffic
+	if err := drainOffloadDirection(rightTCP, leftTCP, leftRecord); err != nil {
+		return nil, err
 	}
 
 	leftPending, err := tcpConnHasPendingReadData(leftTCP)
@@ -518,7 +508,11 @@ func (s *tcpRelayOffloadSession) fuseStep() (engage, startFallback bool, err err
 // The counters mirror what the user-space relay would have recorded: the
 // left/right record callbacks count bytes written to the peer, which equals
 // the bytes received on the corresponding socket.
-func (s *tcpRelayOffloadSession) Run(ctx context.Context) (leftRx, rightRx int64, err error) {
+func (s *tcpRelayOffloadSession) Run(ctx context.Context) (int64, int64, error) {
+	return s.runWithTimeouts(ctx, relayIdleTimeout, relayHalfCloseTimeout)
+}
+
+func (s *tcpRelayOffloadSession) runWithTimeouts(ctx context.Context, idleTimeout, halfTimeout time.Duration) (leftRx, rightRx int64, err error) {
 	tcpOffloadActive.Add(1)
 	defer tcpOffloadActive.Add(-1)
 	finPending := false
@@ -556,6 +550,15 @@ func (s *tcpRelayOffloadSession) Run(ctx context.Context) (leftRx, rightRx int64
 	}
 	pollFile := os.NewFile(uintptr(epfd), "tcp-offload-epoll")
 	defer pollFile.Close()
+	// The epoll fd is already registered with Go netpoll. Expiring its read
+	// deadline wakes the waiter without another descriptor per flow.
+	stopWake := context.AfterFunc(ctx, func() {
+		now := time.Now()
+		_ = pollFile.SetReadDeadline(now)
+		_ = s.left.SetDeadline(now)
+		_ = s.right.SetDeadline(now)
+	})
+	defer stopWake()
 	if err := pollFile.SetReadDeadline(time.Time{}); err != nil {
 		return 0, 0, err
 	}
@@ -572,11 +575,9 @@ func (s *tcpRelayOffloadSession) Run(ctx context.Context) (leftRx, rightRx int64
 
 	var (
 		events       [2]unix.EpollEvent
-		firstClose   time.Time
 		lastProgress = time.Now()
-		lastPoll     = time.Now()
 		lastGuard    = time.Now()
-		lastRxTotal  uint64
+		lastRxTotal  = s.leftRxBase + s.rightRxBase
 	)
 
 	for {
@@ -603,7 +604,8 @@ func (s *tcpRelayOffloadSession) Run(ctx context.Context) (leftRx, rightRx int64
 		// the pause or start permanent userspace forwarding. Checked at the
 		// top of every iteration (throttled) so a busy event stream cannot
 		// starve it.
-		if time.Since(lastGuard) >= tcpOffloadEpollWaitCap {
+		guardDue := time.Since(lastGuard) >= tcpOffloadEpollWaitCap
+		if guardDue {
 			lastGuard = time.Now()
 			s.reportLive()
 			engage, startFallback, err := s.fuseStep()
@@ -646,22 +648,33 @@ func (s *tcpRelayOffloadSession) Run(ctx context.Context) (leftRx, rightRx int64
 			// of adding the normal one-second maintenance wait to the reply.
 			waitMs = 10
 		}
-		if !firstClose.IsZero() && relayHalfCloseTimeout > 0 {
-			remaining := relayHalfCloseTimeout - time.Since(firstClose)
+		timeout := idleTimeout
+		if poller.closed != 0 && halfTimeout > 0 && (timeout <= 0 || halfTimeout < timeout) {
+			timeout = halfTimeout
+		}
+		if timeout > 0 {
+			// Redirected traffic does not generate EPOLLIN. Sample only at
+			// maintenance ticks or an expiring deadline, never per event.
+			if guardDue || time.Since(lastProgress) >= timeout {
+				if rx, ok := s.rxTotalOK(); ok && rx != lastRxTotal {
+					lastRxTotal = rx
+					lastProgress = time.Now()
+				}
+			}
+			remaining := timeout - time.Since(lastProgress)
 			if remaining <= 0 {
 				s.forceClose()
 				return 0, 0, nil
 			}
-			if int(remaining.Milliseconds()) < waitMs {
-				waitMs = int(remaining.Milliseconds())
-				if waitMs < 1 {
-					waitMs = 1
-				}
-			}
+			waitMs = min(waitMs, max(1, int(remaining.Milliseconds())))
 		}
 
 		if err := pollFile.SetReadDeadline(time.Now().Add(time.Duration(waitMs) * time.Millisecond)); err != nil {
 			return 0, 0, err
+		}
+		// Cancellation may have fired immediately before the deadline reset.
+		if ctx.Err() != nil {
+			continue
 		}
 		var n int
 		var waitErr error
@@ -687,26 +700,10 @@ func (s *tcpRelayOffloadSession) Run(ctx context.Context) (leftRx, rightRx int64
 			return 0, 0, fmt.Errorf("epoll_wait: %w", err)
 		}
 
-		if n == 0 {
-			// Refresh lastProgress from tcp_info so the backlog fuse still
-			// sees real traffic. Do not force-close a fully idle offload:
-			// kernel TCP keepalive reaps vanished peers.
-			if time.Since(lastPoll) >= tcpOffloadIdlePollInterval {
-				lastPoll = time.Now()
-				if rx, ok := s.rxTotalOK(); ok {
-					if rx != lastRxTotal {
-						lastRxTotal = rx
-						lastProgress = time.Now()
-					}
-				}
-			}
-			if halfCloseForceClose(firstClose, relayHalfCloseTimeout, time.Now()) {
-				s.forceClose()
-				return 0, 0, nil
-			}
+		if n == 0 || ctx.Err() != nil {
 			continue
 		}
-
+		wasOpen := poller.closed == 0
 		for i := 0; i < n; i++ {
 			index := events[i].Fd
 			if poller.closed&(1<<uint(index)) != 0 {
@@ -717,7 +714,7 @@ func (s *tcpRelayOffloadSession) Run(ctx context.Context) (leftRx, rightRx int64
 			if events[i].Events&(unix.EPOLLIN|unix.EPOLLRDHUP|unix.EPOLLHUP|unix.EPOLLERR) == 0 {
 				continue
 			}
-			closed, err := s.relayPassData(index, &lastProgress)
+			closed, err := s.relayPassData(ctx, index, &lastProgress)
 			if err != nil {
 				s.forceClose()
 				return 0, 0, fmt.Errorf("relay pass data: %w", err)
@@ -742,8 +739,13 @@ func (s *tcpRelayOffloadSession) Run(ctx context.Context) (leftRx, rightRx int64
 		if s.finSent == 3 {
 			return 0, 0, nil
 		}
-		if firstClose.IsZero() && poller.closed != 0 {
-			firstClose = time.Now()
+		if wasOpen && poller.closed != 0 {
+			lastProgress = time.Now()
+			if halfTimeout > 0 || idleTimeout > 0 {
+				if rx, ok := s.rxTotalOK(); ok {
+					lastRxTotal = rx
+				}
+			}
 		}
 	}
 }
@@ -755,7 +757,7 @@ func (s *tcpRelayOffloadSession) Run(ctx context.Context) (leftRx, rightRx int64
 // receive baselines used for final accounting.
 // The first return value reports a read EOF (peer half-close); a non-nil
 // error is a read/write failure that should end the session.
-func (s *tcpRelayOffloadSession) relayPassData(index int32, lastProgress *time.Time) (bool, error) {
+func (s *tcpRelayOffloadSession) relayPassData(ctx context.Context, index int32, lastProgress *time.Time) (bool, error) {
 	src, dst := s.left, s.right
 	if index == 1 {
 		src, dst = s.right, s.left
@@ -768,6 +770,9 @@ func (s *tcpRelayOffloadSession) relayPassData(index int32, lastProgress *time.T
 	defer func() { _ = src.SetReadDeadline(time.Time{}) }()
 	_ = dst.SetWriteDeadline(time.Now().Add(relayPassWriteTimeout))
 	defer func() { _ = dst.SetWriteDeadline(time.Time{}) }()
+	if ctx.Err() != nil {
+		return false, nil
+	}
 	n, err := src.Read(buf)
 	if err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
 		return false, nil // transiently empty; level-triggered epoll re-reports
@@ -922,52 +927,53 @@ const (
 	tcpOffloadQueueDrainMaxByte = 512 << 10
 )
 
-// tcpConnDrainKernelQueue moves data already sitting in src's kernel receive
-// queue onto dst before the sockmap pair is registered, returning the number
-// of bytes moved. The user-space prefix flush only covers userspace-buffered
-// bytes; early client payload or server-first greetings arrive in the kernel
-// queue instead.
-func tcpConnDrainKernelQueue(src, dst *net.TCPConn) (int, error) {
-	srcFD, err := tcpConnFD(src)
+// Only pre-read failures allow fallback. Once data leaves the receive queue,
+// a failed write must terminate the flow, even if zero bytes were accepted.
+func drainOffloadDirection(src *net.TCPConn, dst io.Writer, record func(int64)) error {
+	raw, err := src.SyscallConn()
 	if err != nil {
-		return 0, err
+		return fmt.Errorf("%w: drain fd: %v", errTCPRelayOffloadUnavailable, err)
 	}
 	total := 0
 	for i := 0; i < tcpOffloadQueueDrainMaxIter; i++ {
 		pending, err := tcpConnPendingBytes(src)
-		if err != nil || pending <= 0 {
-			return total, err
+		if err != nil {
+			return fmt.Errorf("%w: drain queue: %v", errTCPRelayOffloadUnavailable, err)
+		}
+		if pending <= 0 {
+			return nil
 		}
 		if pending > tcpOffloadQueueDrainMaxByte-total {
-			return total, fmt.Errorf("kernel queue too large (%d pending)", pending)
+			return fmt.Errorf("%w: kernel queue too large (%d pending)", errTCPRelayOffloadUnavailable, pending)
 		}
 		buf := make([]byte, pending)
-		n, err := unix.Read(srcFD, buf)
-		if err != nil {
-			if err == unix.EAGAIN {
-				continue
-			}
-			return total, err
+		var n int
+		var readErr error
+		if err := raw.Control(func(fd uintptr) { n, readErr = unix.Read(int(fd), buf) }); err != nil {
+			return fmt.Errorf("%w: drain read: %v", errTCPRelayOffloadUnavailable, err)
+		}
+		if readErr == unix.EAGAIN {
+			continue
+		}
+		if readErr != nil {
+			return fmt.Errorf("%w: drain read: %v", errTCPRelayOffloadUnavailable, readErr)
 		}
 		if n == 0 {
-			return total, nil
+			return nil
 		}
-		written := 0
-		for written < n {
-			w, werr := dst.Write(buf[written:n])
-			if w > 0 {
-				written += w
-			}
-			if werr != nil {
-				return total, werr
-			}
-			if w == 0 {
-				return total, io.ErrShortWrite
-			}
+		written, err := dst.Write(buf[:n])
+		if written > 0 {
+			record(int64(written))
+		}
+		if err != nil {
+			return fmt.Errorf("offload early data write: %w", err)
+		}
+		if written != n {
+			return io.ErrShortWrite
 		}
 		total += n
 	}
-	return total, nil
+	return nil
 }
 
 // tcpConnPendingBytes reports the byte count in the socket's kernel receive

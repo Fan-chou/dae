@@ -82,6 +82,7 @@ type lookupCall struct {
 }
 
 type NewOption struct {
+	DatReader      *routing.DatReaderOptimizer
 	LocationFinder *assets.LocationFinder
 	DirectDialer   netproxy.Dialer
 }
@@ -121,7 +122,9 @@ func NewWithOption(log *logrus.Logger, global *config.Global, dnsCfg *config.Dns
 
 	locationFinder := assets.NewLocationFinder(nil)
 	directDialer := direct.SymmetricDirect
+	var datReader *routing.DatReaderOptimizer
 	if opt != nil {
+		datReader = opt.DatReader
 		if opt.LocationFinder != nil {
 			locationFinder = opt.LocationFinder
 		}
@@ -129,8 +132,11 @@ func NewWithOption(log *logrus.Logger, global *config.Global, dnsCfg *config.Dns
 			directDialer = opt.DirectDialer
 		}
 	}
+	if datReader == nil {
+		datReader = &routing.DatReaderOptimizer{Logger: log, LocationFinder: locationFinder}
+	}
 	requestProgram, err := componentdns.NewNormalizedRequestRoutingProgram(dnsCfg.Routing.Request.Rules, dnsCfg.Routing.Request.Fallback,
-		&routing.DatReaderOptimizer{Logger: log, LocationFinder: locationFinder},
+		datReader,
 		&routing.MergeAndSortRulesOptimizer{},
 		&routing.DeduplicateParamsOptimizer{},
 	)

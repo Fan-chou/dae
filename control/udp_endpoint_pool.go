@@ -96,7 +96,7 @@ type UdpEndpoint struct {
 	handler                         UdpHandler
 	// NatTimeout is guarded by natTimeoutMu after endpoint creation.
 	NatTimeout   time.Duration
-	natTimeoutMu sync.RWMutex
+	natTimeoutMu sync.Mutex
 	closeOnce    sync.Once
 	closeErr     error
 
@@ -634,6 +634,18 @@ func (p *UdpEndpointPool) Reset() {
 			_ = ue.Close()
 		}
 	}
+	// Closed rebuild owners otherwise keep shadowing ordinary endpoints
+	// for the remainder of the recovery window.
+	p.rebuildOverrides.Range(func(key, value any) bool {
+		slot := value.(*udpRebuildPeer)
+		slot.mu.Lock()
+		// An endpoint admitted into an already-reset shard can be live.
+		if owner := slot.owner.Load(); owner == nil || owner.endpoint.IsDead() {
+			p.rebuildOverrides.CompareAndDelete(key, slot)
+		}
+		slot.mu.Unlock()
+		return true
+	})
 	// Clear index maps by deleting entries rather than reassigning a new
 	// sync.Map struct. Struct assignment races with background goroutines
 	// (e.g. endpoint retire → unregisterEndpoint) that concurrently Load
@@ -1056,7 +1068,7 @@ func (p *UdpEndpointPool) classifyUdpEndpointHit(ue *UdpEndpoint, createOption *
 		return udpEndpointHitStale
 	default:
 		if createOption != nil && createOption.NatTimeout > 0 {
-			ue.UpdateNatTimeout(effectiveUdpEndpointNatTimeout(ue.Dialer, createOption.NatTimeout))
+			ue.updateNatTimeoutAt(effectiveUdpEndpointNatTimeout(ue.Dialer, createOption.NatTimeout), createOption.NowNano)
 		} else {
 			var nowNano int64
 			if createOption != nil {

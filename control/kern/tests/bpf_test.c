@@ -3078,14 +3078,19 @@ int testsetup_conntrack_refresh_bypass(struct __sk_buff *skb)
 	key.dport = bpf_htons(443);
 	state = mark_udp_seen(&key, true, NULL, NULL, NULL, NULL, 0, NULL, 0,
 			      ROUTING_EPOCH_SLOT_UNKNOWN);
-	if (!state || state->pid || state->meta.data.dscp || args->flags != 0x80 ||
+	if (state || args->flags != 0x80 || args->pid != 123)
+		return TC_ACT_SHOT;
+	state = mark_udp_seen(&key, false, NULL, NULL, NULL, NULL, 0, NULL, 0,
+			      ROUTING_EPOCH_SLOT_UNKNOWN);
+	if (!state || !state->is_wan_ingress_direction || state->pid ||
+	    state->meta.data.dscp || args->flags != 0x80 ||
 	    args->pid != 123)
 		return TC_ACT_SHOT;
 	bpf_map_delete_elem(&conn_state_map, &key);
 
 	key.l4proto = IPPROTO_TCP;
 	tcp.syn = 1;
-	state = mark_tcp_seen(&key, &tcp, true, NULL, NULL, NULL, NULL, 0, NULL, 0,
+	state = mark_tcp_seen(&key, &tcp, false, NULL, NULL, NULL, NULL, 0, NULL, 0,
 			      ROUTING_EPOCH_SLOT_UNKNOWN);
 	if (!state || state->pid || state->meta.data.dscp || args->flags != 0x80)
 		return TC_ACT_SHOT;

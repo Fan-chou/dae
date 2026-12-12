@@ -62,6 +62,26 @@ tcp_offload_skb_key(struct sk_buff *skb, struct tuples_key *key)
 			return false;
 		if (bpf_probe_read_kernel(&ip6, sizeof(ip6), head + nh))
 			return false;
+		/* Validate the final protocol as well as the kernel's transport
+		 * offset. Limit the work done by this diagnostic probe. */
+		__u32 pos = (__u32)nh + sizeof(ip6);
+		__u8 next = ip6.nexthdr;
+
+#pragma unroll
+		for (int i = 0; i < 8; i++) {
+			__u8 ext[2];
+
+			if (next == IPPROTO_TCP)
+				break;
+			if (!is_extension_header(next) || pos + sizeof(ext) > th ||
+			    bpf_probe_read_kernel(ext, sizeof(ext), head + pos))
+				return false;
+			pos += next == IPPROTO_FRAGMENT ? 8 :
+			       ipv6_exthdr_len(next, ext[1]);
+			next = ext[0];
+		}
+		if (next != IPPROTO_TCP || pos != th)
+			return false;
 		__builtin_memcpy(&key->sip, &ip6.saddr, IPV6_BYTE_LENGTH);
 		__builtin_memcpy(&key->dip, &ip6.daddr, IPV6_BYTE_LENGTH);
 	} else {

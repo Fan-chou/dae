@@ -1,3 +1,5 @@
+//go:build linux
+
 /*
  * SPDX-License-Identifier: AGPL-3.0-only
  * Copyright (c) 2026, daeuniverse Organization <dae@v2raya.org>
@@ -9,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
 	"testing"
 
 	"github.com/daeuniverse/dae/common/consts"
@@ -94,3 +97,22 @@ func BenchmarkMatchDomainBitmapTHP(b *testing.B) {
 type discardWriter struct{}
 
 func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func BenchmarkBuildSuffixMatcher(b *testing.B) {
+	patterns := syntheticSuffixes(4096)
+	// Simulate a reload while a previous generation is still live.
+	previous := NewAhocorasickSlimtrie(logrus.New(), 1)
+	previous.AddSet(0, patterns, consts.RoutingDomainKey_Suffix)
+	if err := previous.Build(); err != nil {
+		b.Fatal(err)
+	}
+	defer runtime.KeepAlive(previous)
+	logger := logrus.New()
+	for b.Loop() {
+		m := NewAhocorasickSlimtrie(logger, 1)
+		m.AddSet(0, patterns, consts.RoutingDomainKey_Suffix)
+		if err := m.Build(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

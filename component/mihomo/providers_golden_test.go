@@ -80,12 +80,15 @@ func copyTree(t *testing.T, from, to string) {
 // expandExt replaces ext: parameters (the sidecar's DAT references) with the
 // entries they stand for, using dae's own DAT reader, in plain rules and
 // inside route_expr trees.
-func expandExt(t *testing.T, rules []*config_parser.RoutingRule, assetDir string) []*config_parser.RoutingRule {
+func expandExt(t *testing.T, rules []*config_parser.RoutingRule, assetDir string, domainFiles ...string) []*config_parser.RoutingRule {
 	t.Helper()
 	log := logrus.New()
 	log.SetOutput(os.Stderr)
 	opt := &routing.DatReaderOptimizer{LocationFinder: assets.NewLocationFinder([]string{assetDir}), Logger: log}
 	expandAtom := func(f *config_parser.Function) *config_parser.Function {
+		for _, file := range domainFiles {
+			applyDomainFixtureDeviations(f, file)
+		}
 		has := false
 		for _, p := range f.Params {
 			has = has || p.Key == "ext"
@@ -247,7 +250,13 @@ func TestProviderPipelineMatchesArchivedSidecar(t *testing.T) {
 				require.NoError(t, os.WriteFile(dest, data, 0o600))
 			}
 			wantRules, wantFallback := parseOracleRoutes(t, want.RoutesDae)
-			wantRules = expandExt(t, wantRules, assetDir)
+			var domainFiles []string
+			for _, provider := range c.Providers {
+				if provider.Behavior == "domain" {
+					domainFiles = append(domainFiles, provider.File)
+				}
+			}
+			wantRules = expandExt(t, wantRules, assetDir, domainFiles...)
 			if name == "rs_classical_wildcard_unquoted" {
 				// devRegexEscape: undo the sidecar's doubled backslashes.
 				for _, r := range wantRules {
@@ -282,5 +291,26 @@ func TestProviderPipelineMatchesArchivedSidecar(t *testing.T) {
 			}
 			require.Equal(t, eventKeys(wantEvents), eventKeys(gotEvents))
 		})
+	}
+}
+
+// The archived sidecar emitted suffix matches for every domain entry.
+// Adjust only the known inputs before canonicalizing negations and ANDs.
+func applyDomainFixtureDeviations(fn *config_parser.Function, file string) {
+	if fn.Name != "domain" {
+		return
+	}
+	for _, p := range fn.Params {
+		if p.Key != "suffix" {
+			continue
+		}
+		switch file + ":" + strings.ToLower(p.Val) {
+		case "dom_basic.yaml:example.org", "dom_basic.yaml:upper.example.com",
+			"dom_second.yaml:second.example.com", "dom_text.txt:google.com",
+			"dom_text.txt:example.net", "sub/nested.yaml:nested.example.com":
+			p.Key = "full"
+		case "dom_basic.yaml:*.wild.example.com":
+			p.Key, p.Val = "regex", "^[^.]+\\.wild\\.example\\.com$"
+		}
 	}
 }

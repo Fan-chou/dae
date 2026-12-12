@@ -6,17 +6,18 @@
 package cmd
 
 import (
+	"archive/tar"
 	"bytes"
-	"context"
+	"compress/gzip"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/mholt/archives"
-	"github.com/shirou/gopsutil/v4/net"
 	"github.com/spf13/cobra"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -221,8 +222,13 @@ func dumpNetInterfaces(outputDir string) {
 	for _, iface := range interfaces {
 		fmt.Fprintf(&buffer, "Name: %s, MTU: %d, HardwareAddr: %s, Flags: %v\n",
 			iface.Name, iface.MTU, iface.HardwareAddr, iface.Flags)
-		for _, addr := range iface.Addrs {
-			fmt.Fprintf(&buffer, "  Address: %s\n", addr.Addr)
+		addrs, err := iface.Addrs()
+		if err != nil {
+			fmt.Fprintf(&buffer, "  Addresses unavailable: %v\n", err)
+			continue
+		}
+		for _, addr := range addrs {
+			fmt.Fprintf(&buffer, "  Address: %s\n", addr)
 		}
 	}
 
@@ -290,32 +296,24 @@ func dumpIPTables(outputDir string) {
 	}
 }
 
-// createTarGz creates a tar.gz archive from a directory using the modern archives library
+// createTarGz archives the contents with paths relative to srcDir.
 func createTarGz(srcDir, outputFile string) error {
-	ctx := context.Background()
-
-	// Map files from disk to archive paths
-	files, err := archives.FilesFromDisk(ctx, nil, map[string]string{
-		srcDir: "",
-	})
+	out, err := os.OpenFile(outputFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-
-	// Create the output file
-	out, err := os.Create(outputFile)
+	gz, err := gzip.NewWriterLevel(out, gzip.BestSpeed)
 	if err != nil {
+		_ = out.Close()
+		_ = os.Remove(outputFile)
 		return err
 	}
-	defer func() { _ = out.Close() }()
-
-	// Create a gzipped tarball
-	format := archives.CompressedArchive{
-		Compression: archives.Gz{},
-		Archival:    archives.Tar{},
+	tw := tar.NewWriter(gz)
+	err = errors.Join(tw.AddFS(os.DirFS(srcDir)), tw.Close(), gz.Close(), out.Close())
+	if err != nil {
+		_ = os.Remove(outputFile)
 	}
-
-	return format.Archive(ctx, out, files)
+	return err
 }
 
 func init() {

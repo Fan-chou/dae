@@ -351,6 +351,7 @@ type bpfDataplaneMaps struct {
 	ParseCtxScratchMap       *ebpf.Map `ebpf:"parse_ctx_scratch_map"`
 	PktScratchMap            *ebpf.Map `ebpf:"pkt_scratch_map"`
 	RedirectTrack            *ebpf.Map `ebpf:"redirect_track"`
+	UdpReplyHints            *ebpf.Map `ebpf:"udp_reply_hints"`
 	RouteCtxScratchMap       *ebpf.Map `ebpf:"route_ctx_scratch_map"`
 	RoutingEpochMap          *ebpf.Map `ebpf:"routing_epoch_map"`
 	RoutingHandoffMap        *ebpf.Map `ebpf:"routing_handoff_map"`
@@ -697,6 +698,7 @@ func assignDataplaneToBpf(bpf *bpfObjects, dp *bpfDataplane) {
 	bpf.ParseCtxScratchMap = dp.ParseCtxScratchMap
 	bpf.PktScratchMap = dp.PktScratchMap
 	bpf.RedirectTrack = dp.RedirectTrack
+	bpf.UdpReplyHints = dp.UdpReplyHints
 	bpf.RouteCtxScratchMap = dp.RouteCtxScratchMap
 	bpf.RoutingEpochMap = dp.RoutingEpochMap
 	bpf.RoutingHandoffMap = dp.RoutingHandoffMap

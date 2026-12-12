@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/dae/common"
-	"github.com/daeuniverse/dae/common/assets"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/component/routing/domain_matcher"
@@ -30,18 +29,18 @@ type fakeIPFilterMatcher struct {
 
 func buildFakeIPFilterMatcher(
 	log *logrus.Logger,
-	locationFinder *assets.LocationFinder,
+	datReader *routing.DatReaderOptimizer,
 	fake config.FakeIP,
 	nodeHostnames []string,
 ) (*fakeIPFilterMatcher, error) {
-	user, err := compileFakeIPQnameMatcher(log, locationFinder, fake.Filter, true)
+	user, err := compileFakeIPQnameMatcher(log, datReader, fake.Filter, true)
 	if err != nil {
 		return nil, fmt.Errorf("dns.fakeip.filter: %w", err)
 	}
 	var builtin routing.DomainMatcher
 	if fake.FilterBuiltin {
 		fns := builtinFakeIPFilterFunctions(nodeHostnames)
-		builtin, err = compileFakeIPQnameMatcher(log, locationFinder, fns, false)
+		builtin, err = compileFakeIPQnameMatcher(log, datReader, fns, false)
 		if err != nil {
 			return nil, fmt.Errorf("dns.fakeip builtin filter: %w", err)
 		}
@@ -86,7 +85,7 @@ func fakeIPMatcherHit(m routing.DomainMatcher, qname string) bool {
 
 func compileFakeIPQnameMatcher(
 	log *logrus.Logger,
-	locationFinder *assets.LocationFinder,
+	datReader *routing.DatReaderOptimizer,
 	fns []*config_parser.Function,
 	strict bool,
 ) (routing.DomainMatcher, error) {
@@ -119,10 +118,10 @@ func compileFakeIPQnameMatcher(
 		&routing.AliasOptimizer{},
 		&routing.DeduplicateParamsOptimizer{},
 	}
-	if locationFinder != nil {
+	if datReader != nil {
 		optimizers = []routing.RulesOptimizer{
 			&routing.AliasOptimizer{},
-			&routing.DatReaderOptimizer{Logger: log, LocationFinder: locationFinder},
+			datReader,
 			&routing.DeduplicateParamsOptimizer{},
 		}
 	} else {

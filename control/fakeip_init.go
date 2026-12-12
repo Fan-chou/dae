@@ -9,7 +9,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/daeuniverse/dae/common/assets"
+	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/config"
 	"github.com/sirupsen/logrus"
 )
@@ -19,7 +19,7 @@ func (c *ControlPlane) initFakeIP(
 	log *logrus.Logger,
 	dnsConfig *config.Dns,
 	tagToNodeList map[string][]string,
-	locationFinder *assets.LocationFinder,
+	datReader *routing.DatReaderOptimizer,
 ) error {
 	if c == nil || dnsConfig == nil {
 		return nil
@@ -77,7 +77,7 @@ func (c *ControlPlane) initFakeIP(
 		log.WithError(warn).Warn("fakeip store snapshot reset")
 	}
 
-	filter, err := buildFakeIPFilterMatcher(log, locationFinder, fake, hostnamesFromNodeList(tagToNodeList))
+	filter, err := buildFakeIPFilterMatcher(log, datReader, fake, hostnamesFromNodeList(tagToNodeList))
 	if err != nil {
 		return err
 	}

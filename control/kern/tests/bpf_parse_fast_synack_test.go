@@ -10,6 +10,7 @@ package tests
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -91,10 +92,10 @@ func TestParseTransportFastPreservesSynAckRouting(t *testing.T) {
 		}
 		var got bpftestConnState
 		if err := obj.ConnStateMap.Lookup(&key, &got); err != nil {
-			t.Fatalf("lookup conn_state_map after SYN-ACK: %v", err)
+			t.Fatalf("lookup conn_state_map after reverse TCP: %v", err)
 		}
 		if got.Meta.Data.HasRouting != 1 || got.Meta.Data.Outbound != 2 || got.Meta.Data.Mark != 0x1234 {
-			t.Fatalf("SYN-ACK corrupted conn_state: has_routing=%d outbound=%d mark=%#x",
+			t.Fatalf("reverse TCP corrupted conn_state: has_routing=%d outbound=%d mark=%#x",
 				got.Meta.Data.HasRouting, got.Meta.Data.Outbound, got.Meta.Data.Mark)
 		}
 	}
@@ -111,6 +112,18 @@ func TestParseTransportFastPreservesSynAckRouting(t *testing.T) {
 	keyV4.Dport = testHtons16(443)
 	keyV4.L4proto = unix.IPPROTO_TCP
 
+	t.Run("reverse SYN cannot admit or replace an outbound flow", func(t *testing.T) {
+		pkt := buildTestIPv4TCPSynAck(serverV4, clientV4, 443, 12345, 0)
+		pkt[47] = 0x02
+		if _, _, err := obj.TproxyWanIngressL2.Test(pkt); err != nil {
+			t.Fatal(err)
+		}
+		var state bpftestConnState
+		if err := obj.ConnStateMap.Lookup(&keyV4, &state); !errors.Is(err, ebpf.ErrKeyNotExist) {
+			t.Fatalf("unexpected reverse TCP admission: %v", err)
+		}
+		checkPreserved(t, keyV4, pkt)
+	})
 	t.Run("IPv4_54B_SYN_ACK", func(t *testing.T) {
 		checkPreserved(t, keyV4, buildTestIPv4TCPSynAck(serverV4, clientV4, 443, 12345, 0))
 	})

@@ -417,6 +417,7 @@ func NewControlPlaneWithContextOptions(
 	}
 
 	var bpf *bpfObjects
+	var pendingBPF *bpfObjects
 	if _bpf != nil {
 		if obj, ok := _bpf.(*bpfObjects); ok {
 			bpf = obj
@@ -425,6 +426,15 @@ func NewControlPlaneWithContextOptions(
 		}
 	} else {
 		bpf = new(bpfObjects)
+		pendingBPF = bpf
+		// The loader can fail after assigning handles. Keep ownership here
+		// through map validation, but never close a borrowed generation.
+		defer func() {
+			if pendingBPF != nil {
+				unregisterBpfDatapathGeneration(pendingBPF)
+				_ = pendingBPF.Close()
+			}
+		}()
 		datapathGeneration := nextDatapathGeneration()
 		if err = fullLoadBpfObjects(log, bpf, &loadBpfOptions{
 			PinPath:                pinPath,
@@ -456,6 +466,7 @@ func NewControlPlaneWithContextOptions(
 		buildOpts.IsReload,
 		!sharedBpfReload,
 	)
+	pendingBPF = nil // core now owns newly loaded objects
 	// A prepared shared-BPF routing-epoch generation must not overwrite the
 	// active generation's health map while it is still only a candidate. The
 	// runtime supervisor resumes its writes after publish, or leaves it paused
@@ -526,9 +537,11 @@ func NewControlPlaneWithContextOptions(
 	}
 
 	locationFinder := assets.NewLocationFinder(externGeoDataDirs)
+	datReader := &routing.DatReaderOptimizer{Logger: log, LocationFinder: locationFinder}
 	option := dialer.NewGlobalOption(global, log)
 	option.SetRuntimeDependencies(directDialer, fullconeDirectDialer, systemDNSResolver)
 	option.DaeDNS, err = daedns.NewWithOption(log, global, dnsConfig, &daedns.NewOption{
+		DatReader:      datReader,
 		LocationFinder: locationFinder,
 		DirectDialer:   directDialer,
 	})
@@ -831,7 +844,7 @@ func NewControlPlaneWithContextOptions(
 	}
 	routingProgram, err := routing.NewNormalizedProgram(routingA.Rules, routingA.Fallback,
 		&routing.AliasOptimizer{},
-		&routing.DatReaderOptimizer{Logger: log, LocationFinder: locationFinder},
+		datReader,
 		&routing.MergeAndSortRulesOptimizer{},
 		&routing.DeduplicateParamsOptimizer{},
 	)
@@ -1045,7 +1058,7 @@ func NewControlPlaneWithContextOptions(
 		return nil, err
 	}
 	plane.bindFakeIPLeafResolver()
-	if err := plane.initFakeIP(ctx, log, dnsConfig, tagToNodeList, locationFinder); err != nil {
+	if err := plane.initFakeIP(ctx, log, dnsConfig, tagToNodeList, datReader); err != nil {
 		return nil, err
 	}
 	if err := plane.validateUDPCrossFamilyPools(); err != nil {
@@ -1075,6 +1088,7 @@ func NewControlPlaneWithContextOptions(
 
 	/// DNS upstream.
 	dnsUpstream, err := dns.New(dnsConfig, &dns.NewOption{
+		DatReader:               datReader,
 		Logger:                  log,
 		LocationFinder:          locationFinder,
 		UpstreamReadyCallback:   plane.dnsUpstreamReadyCallback,

@@ -82,6 +82,7 @@ type UdpFlowDecision struct {
 	HasSnifferSession     bool
 	IsQuicInitial         bool
 	IsStrictClientInitial bool
+	strictInitialChecked  bool
 	AllowsSniffing        bool
 }
 
@@ -113,6 +114,7 @@ func ClassifyUdpFlow(src, dst netip.AddrPort, data []byte) UdpFlowDecision {
 		HasSnifferSession:     allowsSniffing && DefaultPacketSnifferSessionMgr.HasFlowFamilySession(snifferKey),
 		IsQuicInitial:         isQuicInitial,
 		IsStrictClientInitial: strictInitial,
+		strictInitialChecked:  true,
 		AllowsSniffing:        allowsSniffing,
 	}
 }

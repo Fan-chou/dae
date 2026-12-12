@@ -5,7 +5,10 @@
 
 package config_parser
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParse(t *testing.T) {
 	sections, err := Parse(`
@@ -89,6 +92,13 @@ routing {
 	}
 	for _, section := range sections {
 		t.Logf("\n%v", section.String(false, false))
+	}
+}
+
+func TestParseEmptyOutboundReportsSyntaxError(t *testing.T) {
+	_, err := Parse("routing { domain(example.org) -> group() }")
+	if err == nil || !strings.Contains(err.Error(), "empty parameter list") {
+		t.Fatalf("want empty parameter list error, got %v", err)
 	}
 }
 

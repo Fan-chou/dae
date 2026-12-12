@@ -847,3 +847,68 @@ func TestUDPRebuildReplyAndReloadCancelPreparation(t *testing.T) {
 		})
 	}
 }
+
+func TestUDPRebuildGroupChangeAfterClose(t *testing.T) {
+	f := newRebuildFixture(t, "shadowsocks", "enforce")
+	f.qualify(t)
+	slot := f.old.rebuildPeer(f.b)
+	waitRebuild(t, func() bool { return slot.owner.Load().endpoint != f.old })
+	old := slot.owner.Load().endpoint
+	key := old.poolKey
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.pool.rebuildOverride(key); !ok {
+		t.Fatal("expected retired claim")
+	}
+	g := newTestFixedOutboundGroup(old.Dialer)
+	g.Name = "replacement"
+	t.Cleanup(func() { _ = g.Close() })
+	opts := *f.options
+	opts.replyDrought = nil
+	opts.GetDialOption = func(ctx context.Context) (*DialOption, error) {
+		o, err := f.options.GetDialOption(ctx)
+		if err != nil {
+			return nil, err
+		}
+		o.Outbound = g
+		o.Binding.Egress.Outbound = g
+		o.Target = f.b.String()
+		o.Binding.Egress.Target = o.Target
+		return o, nil
+	}
+	next, _, err := f.pool.GetOrCreate(key, &opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.pool.rebuildOverride(key); ok || next.prepared.Load() || next.Outbound != g {
+		t.Fatal("stale claim survived group change")
+	}
+	if got, created, err := f.pool.GetOrCreate(key, &opts); err != nil || created || got != next {
+		t.Fatalf("replacement not reusable: %v", err)
+	}
+	f.pool.rebuildOverrides.Store(key, slot)
+	f.pool.Reset()
+	if _, ok := f.pool.rebuildOverride(key); ok {
+		t.Fatal("reset retained claim")
+	}
+}
+
+func TestUDPStableTimeoutThrottlesRefresh(t *testing.T) {
+	ue := &UdpEndpoint{NatTimeout: time.Minute}
+	ue.RefreshTtl()
+	first := ue.expiresAtNano.Load()
+	ue.UpdateNatTimeout(time.Minute)
+	if ue.expiresAtNano.Load() != first {
+		t.Fatal("unnecessary refresh")
+	}
+	ue.UpdateNatTimeout(5 * time.Second)
+	if ue.expiresAtNano.Load() >= first || ue.natTimeout() != 5*time.Second {
+		t.Fatal("timeout change was throttled")
+	}
+	ue.lastRefreshNano.Store(0)
+	ue.UpdateNatTimeout(5 * time.Second)
+	if ue.lastRefreshNano.Load() == 0 {
+		t.Fatal("missed periodic refresh")
+	}
+}

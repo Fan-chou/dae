@@ -571,7 +571,6 @@ type PacketSnifferPool struct {
 	janitorStop  chan struct{}
 	janitorDone  chan struct{}
 	resetMu      sync.RWMutex
-	resetEpoch   atomic.Uint64
 	createMu     sync.Mutex
 }
 
@@ -682,11 +681,7 @@ func NewPacketSnifferPool() *PacketSnifferPool {
 // Uses LoadAndDelete for atomic removal that races safely with concurrent GetOrCreate.
 func (p *PacketSnifferPool) Reset() {
 	p.resetMu.Lock()
-	p.resetEpoch.Add(1) // Odd while a reset is in progress.
-	defer func() {
-		p.resetEpoch.Add(1)
-		p.resetMu.Unlock()
-	}()
+	defer p.resetMu.Unlock()
 
 	// Two-phase deletion: collect keys first, then delete
 	var keys []any
@@ -817,7 +812,7 @@ func (p *PacketSnifferPool) RemoveFlowFamilySessions(key PacketSnifferKey) int {
 	}
 
 	// Keep membership removal and pool CAS under the same family lock used by
-	// janitor reinsertion. Failed CAS entries are owned by their remover.
+	// janitor retirement. Failed CAS entries are owned by their remover.
 	family.mu.Lock()
 	members := family.members
 	family.members = nil
@@ -931,18 +926,29 @@ func (p *PacketSnifferPool) retireExpiredPacketSniffer(key any, ps *PacketSniffe
 	if p == nil || ps == nil {
 		return false
 	}
+	// ObserveFlowFamilyQuicInitial locks the family before the session.
+	// Keep that order and skip busy entries without removing a live key.
+	k := key.(PacketSnifferKey)
+	family := p.loadFlowFamily(k)
+	if family != nil {
+		if !family.mu.TryLock() {
+			return false
+		}
+		defer family.mu.Unlock()
+	}
 	if !ps.Mu.TryLock() {
 		return false
 	}
 	defer ps.Mu.Unlock()
-	if !ps.IsExpired(nowNano) {
+	if !ps.IsExpired(nowNano) || !p.pool.CompareAndDelete(key, ps) {
 		return false
 	}
-	if !p.pool.CompareAndDelete(key, ps) {
-		return false
+	if family != nil {
+		if family.members[k] == ps {
+			delete(family.members, k)
+		}
+		p.releaseFlowFamilyRef(k, family)
 	}
-	p.deleteFlowFamilyMember(key.(PacketSnifferKey), ps)
-	p.releaseFlowFamily(key.(PacketSnifferKey))
 	_ = ps.closeLocked()
 	return true
 }
@@ -985,69 +991,9 @@ func (p *PacketSnifferPool) startJanitor() {
 						ps := value.(*PacketSniffer)
 						if ps.IsExpired(nowNano) {
 							consecutiveFresh = 0
-							snifferKey := key.(PacketSnifferKey)
-							observedResetEpoch := p.resetEpoch.Load()
-							family := p.loadFlowFamily(snifferKey)
-							if family != nil {
-								// Serialize deletion/reinsertion with takeMembers so a
-								// concurrent family removal cannot lose this member.
-								family.mu.Lock()
+							if p.retireExpiredPacketSniffer(key, ps, nowNano) {
+								expiredFound++
 							}
-							// Use CompareAndDelete for atomic CAS - only delete if still the same expired sniffer
-							if !p.pool.CompareAndDelete(key, ps) {
-								if family != nil {
-									family.mu.Unlock()
-								}
-								return true
-							}
-
-							// Wait for an in-flight sniff section, then take a
-							// fresh TTL sample. RefreshTtl itself is atomic; the
-							// packet path's post-lock map check is the final guard
-							// against using a concurrently retired sniffer.
-							ps.Mu.Lock()
-							stillExpired := ps.IsExpired(nowNano)
-							ps.Mu.Unlock()
-
-							resetStable := observedResetEpoch&1 == 0 &&
-								p.resetEpoch.Load() == observedResetEpoch
-							if !stillExpired && resetStable {
-								if _, loaded := p.pool.LoadOrStore(key, ps); !loaded {
-									if family != nil {
-										if family.members == nil {
-											family.members = make(map[PacketSnifferKey]*PacketSniffer)
-										}
-										family.members[snifferKey] = ps
-									}
-									// Close the last race where Reset starts after
-									// the first epoch check but before reinsertion.
-									if p.resetEpoch.Load() == observedResetEpoch {
-										if family != nil {
-											family.mu.Unlock()
-										}
-										return true
-									}
-									if !p.pool.CompareAndDelete(key, ps) {
-										// Reset now owns cleanup.
-										if family != nil {
-											family.mu.Unlock()
-										}
-										return true
-									}
-								}
-							}
-
-							// Release the family object captured with ps. Releasing
-							// by key here could decrement a post-Reset replacement.
-							if family != nil {
-								if current, ok := family.members[snifferKey]; ok && current == ps {
-									delete(family.members, snifferKey)
-								}
-								family.mu.Unlock()
-								p.releaseFlowFamilyRef(snifferKey, family)
-							}
-							_ = ps.Close()
-							expiredFound++
 							// Continue scanning - there might be more expired items
 							return true
 						}

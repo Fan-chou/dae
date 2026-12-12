@@ -188,7 +188,7 @@ func TestTCPOffloadHalfCloseStopsReadinessAndSurvivesFuseRearm(t *testing.T) {
 	}
 	s := &tcpRelayOffloadSession{left: left, right: right}
 	last := time.Now()
-	closed, err := s.relayPassData(0, &last)
+	closed, err := s.relayPassData(context.Background(), 0, &last)
 	if err != nil || !closed {
 		t.Fatalf("EOF closed=%v err=%v", closed, err)
 	}
@@ -218,7 +218,7 @@ func TestTCPOffloadHalfCloseStopsReadinessAndSurvivesFuseRearm(t *testing.T) {
 	if err != nil || n != 1 || events[0].Fd != 1 {
 		t.Fatalf("response readiness n=%d err=%v events=%v", n, err, events)
 	}
-	closed, err = s.relayPassData(1, &last)
+	closed, err = s.relayPassData(context.Background(), 1, &last)
 	if err != nil || closed {
 		t.Fatalf("response closed=%v err=%v", closed, err)
 	}

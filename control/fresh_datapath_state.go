@@ -18,6 +18,7 @@ import (
 type FreshDatapathState struct {
 	connState     *ebpf.Map
 	redirectTrack *ebpf.Map
+	udpReplyHints *ebpf.Map
 	cookiePID     *ebpf.Map
 	connStateMax  uint32
 }
@@ -37,6 +38,7 @@ func (c *ControlPlane) SnapshotFreshDatapathState() (*FreshDatapathState, error)
 	return &FreshDatapathState{
 		connState:     bpf.ConnStateMap,
 		redirectTrack: bpf.RedirectTrack,
+		udpReplyHints: bpf.UdpReplyHints,
 		cookiePID:     bpf.CookiePidMap,
 		connStateMax:  bpf.ConnStateMap.MaxEntries(),
 	}, nil
@@ -49,12 +51,15 @@ func (s *FreshDatapathState) apply(options *ebpf.CollectionOptions, requestedCon
 	if options == nil || s.connState == nil || s.redirectTrack == nil || s.cookiePID == nil || s.connStateMax == 0 {
 		return 0, fmt.Errorf("apply fresh datapath state: invalid flow-state snapshot")
 	}
-	replacements := make(map[string]*ebpf.Map, len(options.MapReplacements)+3)
+	replacements := make(map[string]*ebpf.Map, len(options.MapReplacements)+4)
 	for name, replacement := range options.MapReplacements {
 		replacements[name] = replacement
 	}
 	replacements["conn_state_map"] = s.connState
 	replacements["redirect_track"] = s.redirectTrack
+	if s.udpReplyHints != nil {
+		replacements["udp_reply_hints"] = s.udpReplyHints
+	}
 	replacements["cookie_pid_map"] = s.cookiePID
 	options.MapReplacements = replacements
 	if requestedConnStateMax != 0 && requestedConnStateMax != s.connStateMax && log != nil {

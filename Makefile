@@ -91,10 +91,11 @@ submodule submodules: $(submodule_paths)
 EBPF_CONFIG_FILE := .ebpf.config
 EBPF_CONTROL_STAMP := .ebpf.control.stamp
 EBPF_TEST_STAMP := .ebpf.test.stamp
-EBPF_CONTROL_SOURCES := control/control.go control/kern/tproxy.c control/kern/ebpf_sync_defs.h \
+EBPF_DATAPATH_SOURCES := control/kern/tproxy.c control/kern/ebpf_sync_defs.h $(wildcard control/kern/include/*.h)
+EBPF_CONTROL_SOURCES := control/control.go $(EBPF_DATAPATH_SOURCES) \
 	trace/trace.go trace/kern/trace.c \
 	$(wildcard control/kern/headers/*.h) $(wildcard trace/kern/headers/*.h)
-EBPF_TEST_SOURCES := control/bpf_bug_verification_test.go \
+EBPF_TEST_SOURCES := control/bpf_bug_verification_test.go $(EBPF_DATAPATH_SOURCES) \
 	control/kern/tests/bpf_test.go control/kern/tests/bpf_test.c control/kern/tests/bpf_test.h \
 	$(wildcard control/kern/headers/*.h)
 ifeq ($(FORCE_EBPF),y)
