@@ -25,7 +25,7 @@ const maxTCPInspectionBytes = 32 << 10
 // Sniffer instances are not recycled through a sync.Pool: they embed sync.Once
 // and sync.Mutex and callers (such as ConnSniffer and concurrent Read/Close
 // paths) may retain a *Sniffer across Close. The large payload buffers (s.buf
-// and quicPlaintexts) are still pooled individually.
+// and QUIC plaintext) are still pooled individually.
 
 type Sniffer struct {
 	// Stream
@@ -47,11 +47,13 @@ type Sniffer struct {
 	deadline     time.Time
 
 	// Packet
-	data           [][]byte
-	needMore       bool
-	quicNextRead   int
-	quicReasm      quicutils.CryptoReassembly
-	quicPlaintexts []pool.PB
+	data         [][]byte
+	needMore     bool
+	quicNextRead int
+	quicReasm    quicutils.CryptoReassembly
+	// Cursors are offsets because an append may move the stream buffer.
+	httpScan   httpHeaderScan
+	tlsRecords *helloRecords
 
 	// Created only for readers without deadline support. After a timeout
 	// only the outstanding goroutine owns the buffer until its read ends.
@@ -181,6 +183,8 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 		} else if oerr != nil {
 			err = fmt.Errorf("%w: %w", oerr, err)
 		}
+		s.tlsRecords = nil
+		s.httpScan = httpHeaderScan{}
 		s.closeDataReady()
 		s.readMu.Unlock()
 	}()
@@ -327,10 +331,6 @@ func (s *Sniffer) CompactPacketState() {
 		return
 	}
 
-	for _, p := range s.quicPlaintexts {
-		p.Put()
-	}
-	s.quicPlaintexts = nil
 	s.quicReasm.Reset()
 	s.quicNextRead = 0
 	s.needMore = false
@@ -411,7 +411,7 @@ func (s *Sniffer) Close() (err error) {
 		// observe ErrClosed and exit instead of leaking the goroutine.
 		s.closeDataReady()
 		// Hold readMu to synchronize with CompactPacketState which also
-		// touches s.buf and s.quicPlaintexts under the same lock.
+		// touches s.buf and s.quicReasm under the same lock.
 		s.readMu.Lock()
 		if s.buf != nil {
 			if s.readerLingering {
@@ -427,10 +427,6 @@ func (s *Sniffer) Close() (err error) {
 				s.buf = nil
 			}
 		}
-		for _, p := range s.quicPlaintexts {
-			p.Put()
-		}
-		s.quicPlaintexts = nil
 		s.quicReasm.Reset()
 		s.readMu.Unlock()
 	})

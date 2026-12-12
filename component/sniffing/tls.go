@@ -29,6 +29,11 @@ func clientHelloComplete(payload []byte) bool {
 	return n >= 0 && len(payload) >= 4+n
 }
 
+type helloRecords struct {
+	off     int
+	payload []byte
+}
+
 func (s *Sniffer) tlsClientHelloPayload() ([]byte, error) {
 	buf := s.buf.Bytes()
 	if len(buf) == 0 || buf[0] != ContentType_HandShake {
@@ -56,8 +61,17 @@ func (s *Sniffer) tlsClientHelloPayload() ([]byte, error) {
 	// ClientHello can span TLS records. Concatenate handshake payloads until
 	// the 3-byte handshake length is satisfied, instead of parsing only the
 	// first record (which misses SNI that landed in a later record).
-	var payload []byte
-	off := 0
+	records := s.tlsRecords
+	if records == nil {
+		records = &helloRecords{}
+		if s.stream {
+			s.tlsRecords = records
+		}
+	}
+	payload, off := records.payload, records.off
+	if clientHelloComplete(payload) {
+		return payload, nil
+	}
 	for {
 		if len(buf)-off < 5 {
 			return nil, ErrNeedMore
@@ -77,6 +91,7 @@ func (s *Sniffer) tlsClientHelloPayload() ([]byte, error) {
 		}
 		payload = append(payload, buf[off+5:off+5+n]...)
 		off += 5 + n
+		records.off, records.payload = off, payload
 		if clientHelloComplete(payload) {
 			return payload, nil
 		}

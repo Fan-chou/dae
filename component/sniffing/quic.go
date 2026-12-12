@@ -268,10 +268,10 @@ func sniffQuicBlock(s *Sniffer, buf []byte) (next []byte, err error) {
 	if err != nil {
 		return nil, ErrNotApplicable
 	}
-	s.quicPlaintexts = append(s.quicPlaintexts, plaintext)
 	// CRYPTO fragments are owned by s.quicReasm (contiguous prefix from 0).
 	// Unknown frames stop the walk without failing the packet. ACK is skipped;
 	// CONNECTION_CLOSE is skipped but marks the reassembly closed.
 	_ = quicutils.CollectCryptoFrames(plaintext, &s.quicReasm)
+	plaintext.Put() // CryptoReassembly owns a copy of each fragment.
 	return buf[blockEnd:], nil
 }

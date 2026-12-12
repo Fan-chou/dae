@@ -88,42 +88,38 @@ func hostFromRequestLine(requestLine []byte) string {
 	return hostFromAbsoluteURI(target)
 }
 
+type httpHeaderScan struct {
+	requestEnd, lineStart, scanned int
+}
+
 func sniffHTTPHostHeader(data []byte) (string, error) {
-	// The first line is the request line ("METHOD SP target SP version"); it is
-	// never a Host header, so jump past it to avoid a wasted scan per request.
-	start := 0
-	nl := bytes.IndexByte(data, '\n')
-	if nl < 0 {
-		return "", ErrNeedMore
-	}
-	requestLine := data[:nl]
-	if n := len(requestLine); n > 0 && requestLine[n-1] == '\r' {
-		requestLine = requestLine[:n-1]
-	}
-	start = nl + 1
-	for start < len(data) {
-		// Split on LF. HTTP lines end with CRLF, and a single-byte search for
-		// '\n' is markedly cheaper than a two-byte search for "\r\n"; the
-		// preceding CR (if present) is stripped from the header content.
-		nl := bytes.IndexByte(data[start:], '\n')
+	var scan httpHeaderScan
+	return scan.host(data)
+}
+
+func (scan *httpHeaderScan) host(data []byte) (string, error) {
+	for scan.scanned < len(data) {
+		nl := bytes.IndexByte(data[scan.scanned:], '\n')
 		if nl < 0 {
-			// A later Host line (or the rest of the current one) has not
-			// arrived yet. Wait instead of giving up the way we used to
-			// with ErrNotFound — prefetch often stops after the request line.
+			scan.scanned = len(data)
 			return "", ErrNeedMore
 		}
-		lineEnd := start + nl
+		start, lineEnd := scan.lineStart, scan.scanned+nl
+		scan.scanned, scan.lineStart = lineEnd+1, lineEnd+1
+		if start == 0 {
+			scan.requestEnd = lineEnd
+			continue
+		}
 		var line []byte
 		if lineEnd > start && data[lineEnd-1] == '\r' {
 			line = data[start : lineEnd-1]
 		} else {
 			line = data[start:lineEnd]
 		}
-		start = lineEnd + 1
 
 		// Empty line marks end-of-headers.
 		if len(line) == 0 {
-			if host := hostFromRequestLine(requestLine); host != "" {
+			if host := hostFromRequestLine(bytes.TrimSuffix(data[:scan.requestEnd], []byte("\r"))); host != "" {
 				return host, nil
 			}
 			return "", ErrNotFound
@@ -169,5 +165,12 @@ func (s *Sniffer) SniffHttp() (d string, err error) {
 
 	// Now we assume it is an HTTP packet. We should not return NotApplicableError after here.
 
-	return sniffHTTPHostHeader(s.buf.Bytes())
+	if !s.stream {
+		return sniffHTTPHostHeader(search)
+	}
+	host, err := s.httpScan.host(search)
+	if err != ErrNeedMore {
+		s.httpScan = httpHeaderScan{}
+	}
+	return host, err
 }

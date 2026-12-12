@@ -253,11 +253,10 @@ func skipConnectionCloseFrame(body []byte, hasFrameType bool) (int, error) {
 		return 0, err
 	}
 	pos += n
-	end := pos + int(reasonLen)
-	if end > len(body) {
+	if reasonLen > uint64(len(body)-pos) {
 		return 0, fmt.Errorf("connection close reason out of range: %w", ErrOutOfRange)
 	}
-	return end, nil
+	return pos + int(reasonLen), nil
 }
 
 var (
