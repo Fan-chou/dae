@@ -246,6 +246,14 @@ func (d *Dialer) snapshotLatencyForPolicy(
 	typ *NetworkType,
 	policy consts.DialerSelectionPolicy,
 ) (rawLatency time.Duration, hasLatency bool) {
+	var now time.Time
+	if policy == consts.DialerSelectionPolicy_UrlTest {
+		now = time.Now()
+	}
+	return d.snapshotLatencyAt(typ, policy, now)
+}
+
+func (d *Dialer) snapshotLatencyAt(typ *NetworkType, policy consts.DialerSelectionPolicy, now time.Time) (rawLatency time.Duration, hasLatency bool) {
 	// Data-UDP has no latency probe of its own: real proxied UDP traffic only
 	// flips the alive flag and never records a delay, so its collection always
 	// reports hasLatency=false and node selection fell back to configuration
@@ -285,7 +293,7 @@ func (d *Dialer) snapshotLatencyForPolicy(
 	d.collectionFineMu.RUnlock()
 
 	if policy == consts.DialerSelectionPolicy_UrlTest {
-		quality, ok := d.health.quality(typ.Index(), rawLatency, hasLatency, time.Now())
+		quality, ok := d.health.quality(typ.Index(), rawLatency, hasLatency, now)
 		if ok {
 			rawLatency, hasLatency = quality, true
 		}

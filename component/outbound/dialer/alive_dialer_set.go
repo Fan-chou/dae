@@ -237,6 +237,7 @@ func (a *AliveDialerSet) minLatencySkipping(skip map[*Dialer]struct{}, peek bool
 }
 
 func (a *AliveDialerSet) liveMinLatencyLocked(skip map[*Dialer]struct{}) (*Dialer, time.Duration) {
+	now := time.Now()
 	var nextBest *Dialer
 	nextBestSortingLatency := time.Hour
 	var unscored []*Dialer
@@ -245,7 +246,7 @@ func (a *AliveDialerSet) liveMinLatencyLocked(skip map[*Dialer]struct{}) (*Diale
 		if _, skipped := skip[entry.dialer]; skipped {
 			continue
 		}
-		lat, ok := entry.dialer.snapshotLatencyForPolicy(a.CheckTyp, a.selectionPolicy)
+		lat, ok := entry.dialer.snapshotLatencyAt(a.CheckTyp, a.selectionPolicy, now)
 		if !ok {
 			unscored = append(unscored, entry.dialer)
 			continue
@@ -269,7 +270,7 @@ func (a *AliveDialerSet) liveMinLatencyLocked(skip map[*Dialer]struct{}) (*Diale
 	if _, skipped := skip[incumbent]; skipped || !a.isAdmittedLocked(incumbent) {
 		return nextBest, nextBestSortingLatency
 	}
-	incLat, ok := incumbent.snapshotLatencyForPolicy(a.CheckTyp, a.selectionPolicy)
+	incLat, ok := incumbent.snapshotLatencyAt(a.CheckTyp, a.selectionPolicy, now)
 	if !ok {
 		return nextBest, nextBestSortingLatency
 	}

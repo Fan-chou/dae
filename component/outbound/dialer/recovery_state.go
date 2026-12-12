@@ -297,7 +297,7 @@ func (m *dialerRecoveryManager) resetStabilityCountByIndex(protoIdx int) {
 }
 
 func (m *dialerRecoveryManager) incrementBackoffLevelByIndex(protoIdx int) {
-	now := CachedTimeNano()
+	now := time.Now().UnixNano()
 	if now-m.lastPunish[protoIdx].Swap(now) < int64(time.Second) {
 		return
 	}

@@ -22,7 +22,7 @@ func newTestNetworkType() *NetworkType {
 }
 
 // newNamedTestDialer builds a real Dialer backed by SymmetricDirect for tests.
-func newNamedTestDialer(t *testing.T, name string) *Dialer {
+func newNamedTestDialer(t testing.TB, name string) *Dialer {
 	t.Helper()
 
 	log := logrus.New()

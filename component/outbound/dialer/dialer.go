@@ -71,21 +71,8 @@ var (
 	ErrInvalidParameter = fmt.Errorf("invalid parameters")
 )
 
-var cachedTimeNano atomic.Int64
-
-func init() {
-	cachedTimeNano.Store(time.Now().UnixNano())
-	go func() {
-		ticker := time.NewTicker(time.Second)
-		for range ticker.C {
-			cachedTimeNano.Store(time.Now().UnixNano())
-		}
-	}()
-}
-
-func CachedTimeNano() int64 {
-	return cachedTimeNano.Load()
-}
+// CachedTimeNano is kept for callers of the former coarse clock.
+func CachedTimeNano() int64 { return time.Now().UnixNano() }
 
 type Dialer struct {
 	load                    *nodeLoad
