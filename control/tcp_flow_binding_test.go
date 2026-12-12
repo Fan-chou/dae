@@ -65,6 +65,28 @@ func TestTcpFlowBindingCapturesFinalRouteAndEgress(t *testing.T) {
 	}
 }
 
+func TestExplicitInboundSkipsPinAndRetainsProcessOnReplay(t *testing.T) {
+	c := &ControlPlane{}
+	src := netip.MustParseAddrPort("192.0.2.1:4040")
+	dst := netip.MustParseAddrPort("203.0.113.1:443")
+	binding := TcpFlowBinding{Inbound: "socks", Process: "test-client"}
+	flow, err := c.adoptTCPFlow(t.Context(), nil, &memoryLayoutConn{id: 1}, nil, binding, src, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.sessionManager.Close()
+	defer flow.finish()
+	if flow.pinKeyCount != 0 {
+		t.Fatalf("inbound pinned %d kernel keys", flow.pinKeyCount)
+	}
+	if !flow.rebindAfterEarlyReplay(0, nil, &memoryLayoutConn{id: 2}, nil, &proxyDialResult{}) {
+		t.Fatal("rebind failed")
+	}
+	if got := flow.Binding(); got.Process != binding.Process || got.Inbound != binding.Inbound {
+		t.Fatalf("identity changed to %s/%s", got.Process, got.Inbound)
+	}
+}
+
 func TestAdoptTCPStoresConnectionIdentity(t *testing.T) {
 	manager := NewSessionManager(context.Background())
 	t.Cleanup(func() { _ = manager.Close() })

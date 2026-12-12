@@ -740,6 +740,13 @@ func (c *bufioConn) TakeRelayPrefix() []byte {
 	return prefix
 }
 
+func (c *bufioConn) RelayCleanUnderlying() (net.Conn, error, bool) {
+	if c == nil || c.Conn == nil || c.reader == nil || c.reader.Buffered() != 0 {
+		return nil, nil, false
+	}
+	return c.Conn, nil, true
+}
+
 func (c *bufioConn) CopyRelayRemainder(ctx context.Context, dst io.Writer, buf []byte, record func(int64), onActive func(int64)) (int64, error) {
 	if c == nil {
 		return 0, nil
@@ -754,7 +761,7 @@ func (c *bufioConn) CopyRelayRemainder(ctx context.Context, dst io.Writer, buf [
 		if dstConn, ok := dst.(netproxy.Conn); ok {
 			if dstTCP, ok := unwrapRelayTCPConn(dstConn); ok {
 				if srcTCP, ok := unwrapRelayTCPConn(c.Conn); ok {
-					return relaySpliceCopyExact(ctx, dstTCP, srcTCP, record, onActive)
+					return relayFastCopy(ctx, dstTCP, srcTCP, record, onActive)
 				}
 			}
 		}

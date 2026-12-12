@@ -6,7 +6,6 @@
 package control
 
 import (
-	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -659,12 +658,3 @@ func (f *UDPFlowRuntime) toClosedFlow(now time.Time) AdminClosedFlow {
 		CloseReason:   flowCloseReasonString(f.closeReason.Load()),
 	}
 }
-
-func formatRuleBucketNote(r *RoutingRuleMeta) string {
-	if r == nil {
-		return ""
-	}
-	return fmt.Sprintf("%d:%s", r.Index, r.Raw)
-}
-
-var _ = formatRuleBucketNote

@@ -137,15 +137,6 @@ func tryRelayGatherWrite(ctx context.Context, dst netproxy.Conn, src netproxy.Co
 		return written, readErr, true
 	}
 
-	if continuationSource, ok := src.(relayContinuationSource); ok {
-		// Check context cancellation. relayCore.run ensures ctx is never nil.
-		if cerr := ctx.Err(); cerr != nil {
-			return written, cerr, true
-		}
-		n, err := continuationSource.CopyRelayRemainder(ctx, dst, buf, record, onActive)
-		return written + n, err, true
-	}
-
 	if cleanSrc, cleanErr, peeled := peelCleanRelaySource(src); peeled {
 		if cleanErr != nil {
 			if cleanErr == io.EOF {
@@ -164,6 +155,15 @@ func tryRelayGatherWrite(ctx context.Context, dst netproxy.Conn, src netproxy.Co
 			}
 		}
 		n, err := relayCopyLoop(ctx, dst, cleanSrc, buf, record, onActive)
+		return written + n, err, true
+	}
+
+	if continuationSource, ok := src.(relayContinuationSource); ok {
+		// Check context cancellation. relayCore.run ensures ctx is never nil.
+		if cerr := ctx.Err(); cerr != nil {
+			return written, cerr, true
+		}
+		n, err := continuationSource.CopyRelayRemainder(ctx, dst, buf, record, onActive)
 		return written + n, err, true
 	}
 

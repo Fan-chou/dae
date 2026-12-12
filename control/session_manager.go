@@ -487,9 +487,13 @@ func (c *ControlPlane) adoptTCPFlow(
 		}
 		return nil, ErrSessionManagerClosed
 	}
-	keys := []bpfTuplesKey{
-		bpfTuplesKeyFromAddrPorts(src, dst, uint8(unix.IPPROTO_TCP)),
-		bpfTuplesKeyFromAddrPorts(dst, src, uint8(unix.IPPROTO_TCP)),
+	var keys []bpfTuplesKey
+	// Explicit proxy inbounds have no transparent kernel flow to pin.
+	if binding.Inbound == "" {
+		keys = []bpfTuplesKey{
+			bpfTuplesKeyFromAddrPorts(src, dst, uint8(unix.IPPROTO_TCP)),
+			bpfTuplesKeyFromAddrPorts(dst, src, uint8(unix.IPPROTO_TCP)),
+		}
 	}
 	// Writer-side adoption: the ownership mutex only serializes writers now
 	// (adoption, attach, close, abort snapshots); steady-state readers run
@@ -618,6 +622,7 @@ func (f *FlowRuntime) rebindAfterEarlyReplay(
 	}
 	nextBinding := newTcpFlowBinding(cur.binding.Route.PolicyEpoch, res, cur.binding.Mac)
 	nextBinding.Inbound = cur.binding.Inbound
+	nextBinding.Process = cur.binding.Process
 	nextBinding.Egress.Outbound = retainedOutbound
 
 	cur.binding.Egress.Dialer.LoadFinish()
@@ -642,7 +647,9 @@ func (f *FlowRuntime) recordUpload(n int64) {
 	if f == nil || n <= 0 {
 		return
 	}
-	f.Binding().Egress.Dialer.LoadBytes(uint64(n), 0)
+	if state := f.egressState.Load(); state != nil {
+		state.binding.Egress.Dialer.LoadBytes(uint64(n), 0)
+	}
 	f.uploadBytes.Add(uint64(n))
 	f.capture.Load().Add(uint64(n), 0)
 }
@@ -669,7 +676,9 @@ func (f *FlowRuntime) recordDownloadLive(n int64) {
 }
 
 func (f *FlowRuntime) addDownloadBytes(n uint64) {
-	f.Binding().Egress.Dialer.LoadBytes(0, n)
+	if state := f.egressState.Load(); state != nil {
+		state.binding.Egress.Dialer.LoadBytes(0, n)
+	}
 	f.downloadBytes.Add(n)
 	f.capture.Load().Add(0, n)
 }
@@ -690,7 +699,7 @@ func (f *FlowRuntime) confirmFirstByte() {
 }
 
 func (f *FlowRuntime) reportFirstByte(measured bool) {
-	if f == nil {
+	if f == nil || f.firstByte.Load() {
 		return
 	}
 	binding := f.Binding()
