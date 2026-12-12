@@ -82,7 +82,7 @@ func (p *FakeIPPolicy) PackedOrReal(qname string, qtype uint16, realPacked []byt
 	if err := msg.Unpack(realPacked); err != nil {
 		return realPacked, nil
 	}
-	if !p.ShouldFake(qname, qtype, src, mac, fakeIPMsgAddrs(msg)) || !p.shouldRewrite(msg, qtype) {
+	if !p.shouldFakeResponse(qname, qtype, src, mac, msg) || !p.shouldRewrite(msg, qtype) {
 		return realPacked, nil
 	}
 	return p.packedAnswer(qname, qtype)
@@ -93,7 +93,7 @@ func (p *FakeIPPolicy) RewriteMsg(msg *dnsmessage.Msg, src netip.Addr, mac [6]by
 		return nil
 	}
 	q := msg.Question[0]
-	if !p.ShouldFake(q.Name, q.Qtype, src, mac, fakeIPMsgAddrs(msg)) {
+	if !p.shouldFakeResponse(q.Name, q.Qtype, src, mac, msg) {
 		return nil
 	}
 	if !p.shouldRewrite(msg, q.Qtype) {
@@ -227,11 +227,17 @@ func fakeIPMsgHasIP(msg *dnsmessage.Msg, ipv6 bool) bool {
 	return false
 }
 
-func fakeIPMsgAddrs(msg *dnsmessage.Msg) []netip.Addr {
+func (p *FakeIPPolicy) shouldFakeResponse(qname string, qtype uint16, src netip.Addr, mac [6]byte, msg *dnsmessage.Msg) bool {
+	// The matcher copies cache keys and never retains this slice. Larger
+	// answers grow normally and still participate in full rule evaluation.
+	var local [fakeIPEligibilityCacheMaxDests]netip.Addr
+	return p.ShouldFake(qname, qtype, src, mac, appendFakeIPMsgAddrs(local[:0], msg))
+}
+
+func appendFakeIPMsgAddrs(out []netip.Addr, msg *dnsmessage.Msg) []netip.Addr {
 	if msg == nil {
-		return nil
+		return out
 	}
-	var out []netip.Addr
 	for _, rr := range msg.Answer {
 		if ip, ok := dnsAnswerIP(rr); ok {
 			out = append(out, ip)

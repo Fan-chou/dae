@@ -678,6 +678,7 @@ fallback: direct
 			{"1 . ipv4hint=203.0.113.10", true},
 			{"1 . ipv4hint=192.0.2.1 ipv6hint=2001:db8:1::2", true},
 			{"1 . ipv4hint=192.0.2.1,203.0.113.10", true},
+			{"1 . ipv4hint=192.0.2.1,192.0.2.2,192.0.2.3,192.0.2.4,203.0.113.10", true},
 			{"1 . ipv4hint=192.0.2.1 ipv6hint=2001:db8:2::2", false},
 			{"1 . alpn=h2", false},
 			{"0 alt.example.", false},
@@ -714,5 +715,36 @@ fallback: direct
 	}
 	if s.seq != 0 {
 		t.Fatal("service bindings allocated a mapping")
+	}
+}
+
+func BenchmarkFakeIPDirectResponse(b *testing.B) {
+	s := NewFakeIPStore(b.TempDir(), 8)
+	if err := s.Open(netip.MustParsePrefix("198.18.0.0/24"), netip.Prefix{}); err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	m := testFakeIPMatcher(b, "dip(203.0.113.0/24) -> proxy\nfallback: direct", []string{"proxy"})
+	p := NewFakeIPPolicy(config.FakeIP{Enable: true}, s, m, nil, 1)
+	for _, record := range []string{"A 192.0.2.1", "HTTPS 1 . ipv4hint=192.0.2.1 ipv6hint=2001:db8::1"} {
+		rr, err := dnsmessage.NewRR("svc.example. 60 IN " + record)
+		if err != nil {
+			b.Fatal(err)
+		}
+		msg := new(dnsmessage.Msg)
+		msg.SetQuestion("svc.example.", rr.Header().Rrtype)
+		msg.Response = true
+		msg.Answer = []dnsmessage.RR{rr}
+		b.Run(dnsmessage.TypeToString[rr.Header().Rrtype], func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := p.RewriteMsg(msg, netip.Addr{}, [6]byte{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if len(msg.Answer) != 1 {
+				b.Fatal("direct answer changed")
+			}
+		})
 	}
 }
