@@ -49,6 +49,12 @@ func TestUDPCrossFamilyMappingPersistence(t *testing.T) {
 		if err != nil || !ok || got != peer {
 			t.Fatalf("round trip: %s %v %v", got, ok, err)
 		}
+		if alias.Addr().Is4() {
+			mapped := netip.AddrPortFrom(netip.AddrFrom16(alias.Addr().As16()), alias.Port())
+			if got, ok, err := s.decode(mapped); err != nil || !ok || got != peer {
+				t.Fatalf("mapped alias: %v %v %v", got, ok, err)
+			}
+		}
 		aliases[i] = alias
 	}
 	// Capacity must never evict the older peer, even when it has been idle.

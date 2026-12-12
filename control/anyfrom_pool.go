@@ -56,7 +56,7 @@ func (a *Anyfrom) afterWrite(err error) {
 	// Only a GSO-related failure flips the flag, and CompareAndSwap keeps the
 	// transition strictly false→true so concurrent writers pay the store cost
 	// at most once per connection.
-	if isGSOError(err) {
+	if err != nil && a.gso && isGSOError(err) {
 		a.gotGSOError.CompareAndSwap(false, true)
 	}
 	a.refreshTtl()

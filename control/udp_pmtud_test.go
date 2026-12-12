@@ -267,7 +267,36 @@ func TestResolveDNSSpeculativeCooldownAndHotRenewal(t *testing.T) {
 	}
 }
 
+func TestUDPPmtudFullConeBudgets(t *testing.T) {
+	original := sendUDPPmtudHint
+	defer func() { sendUDPPmtudHint = original }()
+	calls := 0
+	sendUDPPmtudHint = func([]byte, netip.AddrPort, netip.AddrPort, uint32, uint32) error {
+		calls++
+		if calls == 1 {
+			return io.ErrClosedPipe
+		}
+		return nil
+	}
+	ue := &UdpEndpoint{conn: &sizedPacketConnStub{maxPayload: 1200}}
+	cp := &ControlPlane{}
+	src := netip.MustParseAddrPort("192.0.2.1:51234")
+	hint := func(i int, dst string) {
+		cp.maybeSendUDPPmtudHint(ue, make([]byte, 1400), src, netip.MustParseAddrPort(dst), "", int64(i)*int64(udpPmtudHintInterval))
+	}
+	for i := 1; i <= udpPmtudMaxHintsFlow+2; i++ {
+		hint(i, "192.0.2.2:443")
+	}
+	hint(udpPmtudMaxHintsFlow+2, "192.0.2.3:443")
+	if calls != udpPmtudMaxHintsFlow+2 || ue.pmtudHintsSent.Load() != udpPmtudMaxHintsFlow+1 {
+		t.Fatalf("attempts=%d sent=%d", calls, ue.pmtudHintsSent.Load())
+	}
+}
+
 func TestUDPPmtudHintRunsOnFastPathAndRetainedEndpoint(t *testing.T) {
+	original := sendUDPPmtudHint
+	defer func() { sendUDPPmtudHint = original }()
+	sendUDPPmtudHint = func([]byte, netip.AddrPort, netip.AddrPort, uint32, uint32) error { return nil }
 	d := newTestEndpointDialer()
 	group := newTestFixedOutboundGroup(d)
 	cp := testDialControlPlane(group)

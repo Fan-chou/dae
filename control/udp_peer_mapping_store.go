@@ -10,12 +10,25 @@ import (
 // leases, peer identities remain usable after a pool expansion or replacement.
 // Never recycle an alias: clients may still have it cached after a UDP timeout.
 func (s *FakeIPStore) peerMapping(peer netip.Addr, allocate bool) (netip.Addr, error) {
+	alias, seq, err := s.reservePeerMapping(peer, allocate)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	if err = s.WaitDurable(seq); err != nil {
+		return netip.Addr{}, err
+	}
+	return alias, nil
+}
+
+// reservePeerMapping queues a WAL entry without publishing it. Only
+// peerMapping may expose the alias, after checking durability.
+func (s *FakeIPStore) reservePeerMapping(peer netip.Addr, allocate bool) (netip.Addr, uint64, error) {
 	peer = peer.Unmap()
 	name := canonicalizeFakeIPQname(peer.String())
 	s.mu.Lock()
 	if !s.stableAliases || !s.ready || s.closed || s.active == nil {
 		s.mu.Unlock()
-		return netip.Addr{}, errFakeIPNotReady
+		return netip.Addr{}, 0, errFakeIPNotReady
 	}
 	if id, ok := s.names[name]; ok && int(id) < len(s.records) {
 		rec := s.records[id]
@@ -26,24 +39,21 @@ func (s *FakeIPStore) peerMapping(peer netip.Addr, allocate bool) (netip.Addr, e
 		if alias.IsValid() {
 			seq := rec.seq
 			s.mu.Unlock()
-			if err := s.WaitDurable(seq); err != nil {
-				return netip.Addr{}, err
-			}
-			return alias, nil
+			return alias, seq, nil
 		}
 	}
 	if !allocate {
 		s.mu.Unlock()
-		return netip.Addr{}, fmt.Errorf("new UDP cross-family peer mappings are disabled")
+		return netip.Addr{}, 0, fmt.Errorf("new UDP cross-family peer mappings are disabled")
 	}
 	if _, err := s.evictIfNeededLocked(); err != nil {
 		s.mu.Unlock()
-		return netip.Addr{}, err
+		return netip.Addr{}, 0, err
 	}
 	alias, err := s.allocateLocked(name, !peer.Is4())
 	if err != nil {
 		s.mu.Unlock()
-		return netip.Addr{}, fmt.Errorf("UDP peer mapping capacity exhausted; expand the mapping pool without deleting existing mappings: %w", err)
+		return netip.Addr{}, 0, fmt.Errorf("UDP peer mapping capacity exhausted; expand the mapping pool without deleting existing mappings: %w", err)
 	}
 	rec := fakeIPRecord{qname: name, origin4: s.active.inet4, origin6: s.active.inet6, updatedUnix: time.Now().Unix(), seq: s.seq + 1}
 	if peer.Is4() {
@@ -53,7 +63,7 @@ func (s *FakeIPStore) peerMapping(peer netip.Addr, allocate bool) (netip.Addr, e
 	}
 	if err := s.appendWalLocked(rec); err != nil {
 		s.mu.Unlock()
-		return netip.Addr{}, err
+		return netip.Addr{}, 0, err
 	}
 	s.seq = rec.seq
 	id := s.internLocked(name)
@@ -62,8 +72,5 @@ func (s *FakeIPStore) peerMapping(peer netip.Addr, allocate bool) (netip.Addr, e
 	s.indexReverseLocked(id, rec)
 	s.markUsedLocked(s.active, id, rec)
 	s.mu.Unlock()
-	if err := s.WaitDurable(rec.seq); err != nil {
-		return netip.Addr{}, err
-	}
-	return alias, nil
+	return alias, rec.seq, nil
 }

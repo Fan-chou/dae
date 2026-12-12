@@ -8,6 +8,7 @@ package control
 import (
 	"encoding/binary"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,6 +31,56 @@ const (
 )
 
 var udpPmtudHintsSent atomic.Uint64
+var sendUDPPmtudHint = sendICMPPacketTooBig
+
+// Allocate peer budgets only for full-cone sockets that actually encounter
+// oversized packets. Bound the table even for a stream of new destinations.
+type udpPmtudPeers struct {
+	sync.Mutex
+	peers [16]struct {
+		dest netip.Addr
+		last int64
+		sent int
+	}
+}
+
+func (p *udpPmtudPeers) reserve(dest netip.Addr, now int64) (int, bool) {
+	p.Lock()
+	defer p.Unlock()
+	idx := 0
+	for i := range p.peers {
+		e := &p.peers[i]
+		if e.dest == dest {
+			idx = i
+			break
+		}
+		if e.last < p.peers[idx].last {
+			idx = i
+		}
+	}
+	e := &p.peers[idx]
+	if e.last != 0 && now-e.last < int64(udpPmtudHintInterval) {
+		return 0, false
+	}
+	if e.dest != dest {
+		e.dest = dest
+		e.sent = 0
+	}
+	if e.sent >= udpPmtudMaxHintsFlow {
+		return 0, false
+	}
+	e.last = now
+	e.sent++
+	return idx, true
+}
+
+func (p *udpPmtudPeers) refund(idx int, dest netip.Addr) {
+	p.Lock()
+	defer p.Unlock()
+	if e := &p.peers[idx]; e.dest == dest {
+		e.sent--
+	}
+}
 
 func effectiveUDPTunnelMTU(clientAddr netip.Addr, maxUnfragmentedPayload int) uint32 {
 	if maxUnfragmentedPayload <= 0 || !clientAddr.IsValid() {
@@ -116,21 +167,39 @@ func (c *ControlPlane) maybeSendUDPPmtudHint(
 	if nextHopMTU == 0 || nextHopMTU >= packetTotalBytes {
 		return
 	}
-	if ue.pmtudHintsSent.Load() >= udpPmtudMaxHintsFlow {
-		return
-	}
 	if nowNano == 0 {
 		nowNano = time.Now().UnixNano()
 	}
-	lastNano := ue.pmtudHintLastNano.Load()
-	if lastNano != 0 && nowNano-lastNano < int64(udpPmtudHintInterval) {
-		return
+	var peers *udpPmtudPeers
+	var idx int
+	if !ue.poolKey.Dst.IsValid() {
+		peers = ue.pmtudPeers.Load()
+		if peers == nil {
+			ue.pmtudPeers.CompareAndSwap(nil, new(udpPmtudPeers))
+			peers = ue.pmtudPeers.Load()
+		}
+		var ok bool
+		idx, ok = peers.reserve(destAddr, nowNano)
+		if !ok {
+			return
+		}
+	} else {
+		if ue.pmtudHintsSent.Load() >= udpPmtudMaxHintsFlow {
+			return
+		}
+		lastNano := ue.pmtudHintLastNano.Load()
+		if lastNano != 0 && nowNano-lastNano < int64(udpPmtudHintInterval) {
+			return
+		}
+		if !ue.pmtudHintLastNano.CompareAndSwap(lastNano, nowNano) {
+			return
+		}
 	}
-	if !ue.pmtudHintLastNano.CompareAndSwap(lastNano, nowNano) {
-		return
-	}
-	ue.pmtudHintsSent.Add(1)
-	if err := sendICMPPacketTooBig(payload, client, dest, nextHopMTU, c.soMarkFromDae); err != nil {
+	err := sendUDPPmtudHint(payload, client, dest, nextHopMTU, c.soMarkFromDae)
+	if err != nil {
+		if peers != nil {
+			peers.refund(idx, destAddr)
+		}
 		if c.log != nil && c.log.IsLevelEnabled(logrus.DebugLevel) {
 			c.log.WithError(err).WithFields(logrus.Fields{
 				"src": client,
@@ -140,5 +209,6 @@ func (c *ControlPlane) maybeSendUDPPmtudHint(
 		}
 		return
 	}
+	ue.pmtudHintsSent.Add(1)
 	udpPmtudHintsSent.Add(1)
 }

@@ -7,6 +7,7 @@ package control
 
 import (
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -258,6 +259,60 @@ func (ue *UdpEndpoint) releaseCachedResponseConns() {
 // generous enough to absorb burst game server ticks without dropping, while
 // still bounded to avoid unbounded memory under pathological conditions.
 const udpEndpointReplyQueueSize = 256
+const udpReplyBatchSize = 8
+
+// Keep established peers moving before a group commit for new cross-family
+// aliases. Preserve per-peer order even if another endpoint publishes a
+// mapping during this scan. Only the ordinary handler may publish an alias.
+func (ue *UdpEndpoint) preparePeerBatch(batch []*udpEndpointReply) {
+	client := ue.poolKey.Src.Addr().Unmap()
+	s := ue.crossFamily
+	if !client.IsValid() || s.store == nil || s.readOnly || ue.poolKey.Dst.IsValid() {
+		return
+	}
+	// Only speculate when the head packet would block on a new mapping.
+	// Established batches should not pay for a second lookup per packet.
+	head := batch[0].from.Addr().Unmap()
+	if !head.IsValid() || head.Is4() == client.Is4() {
+		return
+	}
+	if _, known := s.forward.Load(head); known {
+		return
+	}
+	var cold [udpReplyBatchSize]*udpEndpointReply
+	var peers [udpReplyBatchSize]netip.Addr
+	cold[0] = batch[0]
+	peers[0] = head
+	pending := peers[:1]
+	n := 1
+	for i := 1; i < len(batch); i++ {
+		r := batch[i]
+		peer := r.from.Addr().Unmap()
+		if peer.IsValid() && peer.Is4() != client.Is4() {
+			_, known := s.forward.Load(peer)
+			if alreadyPending := slices.Contains(pending, peer); !known || alreadyPending {
+				if !alreadyPending {
+					pending = append(pending, peer)
+				}
+				cold[n] = r
+				n++
+				continue
+			}
+		}
+		batch[i-n] = r
+	}
+	copy(batch[len(batch)-n:], cold[:n])
+	if len(pending) < 2 {
+		return
+	}
+	for _, peer := range pending {
+		if s.store.Contains(peer) {
+			continue
+		}
+		// Best effort. The handler retries and reports any mapping error.
+		_, _, _ = s.store.reservePeerMapping(peer, true)
+	}
+}
 
 type udpEndpointReply struct {
 	queuedAt time.Time
@@ -319,7 +374,7 @@ func releaseUdpEndpointReplies(replies []*udpEndpointReply) {
 // failed push registration has left behind a closed shared queue.
 func (ue *UdpEndpoint) replySender(replyCh <-chan *udpEndpointReply, stop chan<- struct{}, done chan<- struct{}, retire func()) {
 	defer close(done)
-	batch := make([]*udpEndpointReply, 0, 8)
+	batch := make([]*udpEndpointReply, 0, udpReplyBatchSize)
 	for reply := range replyCh {
 		batch = append(batch[:0], reply)
 		for len(batch) < cap(batch) {
@@ -336,6 +391,9 @@ func (ue *UdpEndpoint) replySender(replyCh <-chan *udpEndpointReply, stop chan<-
 		}
 
 	drainBatch:
+		if ue.crossFamily != nil && len(batch) > 1 {
+			ue.preparePeerBatch(batch)
+		}
 		for i := range batch {
 			queued := batch[i]
 			udpReplyWait.finish(queued.queuedAt)

@@ -412,14 +412,14 @@ type inboundUDPSession struct {
 	closed     bool
 
 	// Shown in the connection list once the session is established.
-	id             uint64
-	startUnixNano  int64
-	outbound       string
-	dialer         string
-	policy         string
-	domain         string
-	ruleMatchIndex uint16
-	rule           *RoutingRuleMeta
+	id              uint64
+	startUnixNano   int64
+	outbound        string
+	dialer          string
+	policy          string
+	domain          string
+	ruleMatchIndex  uint16
+	rule            *RoutingRuleMeta
 	upload          atomic.Uint64
 	download        atomic.Uint64
 	closeReason     atomic.Int32
@@ -549,7 +549,7 @@ func (s *inboundUDPSession) dial() {
 		_ = conn.Close()
 		return
 	}
-	s.conn, s.dialTarget, s.ready = conn, res.DialTarget, true
+	s.conn, s.dialTarget = conn, res.DialTarget
 	s.startUnixNano = time.Now().UnixNano()
 	s.domain = domain
 	s.ruleMatchIndex = res.RuleMatchIndex
@@ -561,8 +561,6 @@ func (s *inboundUDPSession) dial() {
 	if res.Dialer != nil && res.Dialer.Property() != nil {
 		s.dialer = res.Dialer.Property().Name
 	}
-	queued := s.pending
-	s.pending = nil
 	s.mu.Unlock()
 
 	if plane.log.IsLevelEnabled(logrus.DebugLevel) {
@@ -576,8 +574,28 @@ func (s *inboundUDPSession) dial() {
 	}
 
 	go s.readLoop(conn)
-	for _, p := range queued {
-		s.write(conn, res.DialTarget, p)
+	s.flushPending(func(p []byte) { s.write(conn, res.DialTarget, p) })
+}
+
+// New arrivals join the pending queue until the last write completes.
+// Do not hold mu across a write: on failure write can call close.
+func (s *inboundUDPSession) flushPending(write func([]byte)) {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		if len(s.pending) == 0 {
+			s.ready = true
+			s.mu.Unlock()
+			return
+		}
+		p := s.pending[0]
+		s.pending[0] = nil
+		s.pending = s.pending[1:]
+		s.mu.Unlock()
+		write(p)
 	}
 }
 
@@ -631,7 +649,7 @@ func (s *inboundUDPSession) close() {
 	conn := s.conn
 	s.pending = nil
 	var closedFlow AdminClosedFlow
-	recordClosed := s.ready
+	recordClosed := s.ready || conn != nil
 	if recordClosed {
 		now := time.Now()
 		item := s.toAdminConnectionLocked(now)

@@ -217,6 +217,7 @@ type UdpEndpoint struct {
 	transportDone     atomic.Value
 	sessionRuntime    *UDPFlowRuntime
 	pinnedTarget      *udpPinnedTargetIdentity
+	pmtudPeers        atomic.Pointer[udpPmtudPeers]
 	pmtudHintLastNano atomic.Int64
 }
 

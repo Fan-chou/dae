@@ -48,6 +48,7 @@ func WithUDPCrossFamilyStore(ctx context.Context, s *UDPCrossFamilyStore) contex
 }
 func (s *UDPCrossFamilyStore) Close() error { return s.store.Close() }
 func (s *UDPCrossFamilyStore) decode(dst netip.AddrPort) (netip.AddrPort, bool, error) {
+	dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
 	if s == nil {
 		return dst, false, nil
 	}

@@ -163,7 +163,7 @@ func (ue *UdpEndpoint) applyUpstreamReadErrorPolicy(err error, retire func()) bo
 			if ue.log != nil && ue.log.IsLevelEnabled(logrus.DebugLevel) && ue.softErrorCount%10 == 1 {
 				ue.log.WithFields(logrus.Fields{
 					"lAddr":      ue.lAddr.String(),
-					"dialer":     ue.Dialer.Property().Name,
+					"dialer":     ue.dialerName(),
 					"proxy_addr": ue.DialTarget,
 					"sniffed":    ue.SniffedDomain,
 				}).WithError(err).Debugf("UdpEndpoint soft error (hit %d/%d, ignored)", ue.softErrorCount, threshold)
@@ -300,7 +300,7 @@ func (ue *UdpEndpoint) startReadLoop() {
 			if ue.log != nil && ue.log.IsLevelEnabled(logrus.DebugLevel) {
 				ue.log.WithFields(logrus.Fields{
 					"lAddr":      ue.lAddr.String(),
-					"dialer":     ue.Dialer.Property().Name,
+					"dialer":     ue.dialerName(),
 					"proxy_addr": ue.DialTarget,
 					"from":       from.String(),
 				}).Debug("[UdpEndpoint] Dropped unmatched initial UDP reply during probing")
@@ -474,4 +474,13 @@ func (p *UdpEndpointPool) stopTransportWatchers() {
 	for _, wait := range done {
 		<-wait
 	}
+}
+
+func (ue *UdpEndpoint) dialerName() string {
+	if ue != nil && ue.Dialer != nil {
+		if prop := ue.Dialer.Property(); prop != nil {
+			return prop.Name
+		}
+	}
+	return ""
 }

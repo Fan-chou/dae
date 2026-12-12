@@ -173,7 +173,7 @@ func (c *ControlPlane) checkUdpEndpointHealth(ue *UdpEndpoint, isFastPath bool) 
 				path = "fast-path UDP"
 			}
 			c.log.WithFields(logrus.Fields{
-				"dialer": ue.Dialer.Property().Name,
+				"dialer": ue.dialerName(),
 				"alive":  ue.Dialer.MustGetAlive(&networkType),
 			}).Debugf("Re-selecting outbound for existing %s endpoint due to dialer health.", path)
 		}
@@ -817,7 +817,7 @@ func (c *ControlPlane) handlePktOwned(lConn *net.UDPConn, data []byte, src, real
 						"network":  "udp(fp)",
 						"outbound": ue.Outbound.Name,
 						"policy":   ue.Outbound.GetSelectionPolicy(),
-						"dialer":   ue.Dialer.Property().Name,
+						"dialer":   ue.dialerName(),
 						"sniffed":  domain,
 						"ip":       RefineAddrPortToShow(realDst),
 						"pid":      routingResult.Pid,
@@ -1097,7 +1097,7 @@ getNew:
 		c.log.WithFields(logrus.Fields{
 			"src":     RefineSourceToShow(realSrc, realDst.Addr()),
 			"network": networkType.String(),
-			"dialer":  ue.Dialer.Property().Name,
+			"dialer":  ue.dialerName(),
 			"retry":   retry,
 		}).Warnln("Touch max retry limit.")
 		return fmt.Errorf("touch max retry limit")
@@ -1362,7 +1362,7 @@ getNew:
 			"network":  networkType.StringWithoutDns(),
 			"outbound": ue.Outbound.Name,
 			"policy":   ue.Outbound.GetSelectionPolicy(),
-			"dialer":   ue.Dialer.Property().Name,
+			"dialer":   ue.dialerName(),
 			"sniffed":  domain,
 			"ip":       RefineAddrPortToShow(realDst),
 			"pid":      routingResult.Pid,
