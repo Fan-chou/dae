@@ -455,9 +455,9 @@ func handleEvents(ctx context.Context, objs *bpfObjects, outputFile string, kfre
 			if !dropOnly || slices.Contains(skb2symNames[event.Skb], "kfree_skb_reason") {
 				// trace dropOnly with drop reason or all skb
 				writeEvents(writer, skb2events[event.Skb], true)
-				delete(skb2events, event.Skb)
-				delete(skb2symNames, event.Skb)
 			}
+			delete(skb2events, event.Skb)
+			delete(skb2symNames, event.Skb)
 		}
 	}
 }
