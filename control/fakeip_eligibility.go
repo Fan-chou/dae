@@ -350,10 +350,18 @@ func (f *fakeIPEligibilityFacts) evalKnown(match compiledRoutingMatch, index int
 		}
 		return fakeIPKleeneFalse, true
 	case consts.MatchType_IpVersion:
-		if ipVersion == nil {
+		var version consts.IpVersionType
+		switch {
+		case ipVersion != nil:
+			version = *ipVersion
+		case !dest.IsValid():
 			return fakeIPKleeneUnknown, true
+		case dest.Unmap().Is4():
+			version = consts.IpVersion_4
+		default:
+			version = consts.IpVersion_6
 		}
-		if *ipVersion&consts.IpVersionType(match.mask) > 0 {
+		if version&consts.IpVersionType(match.mask) > 0 {
 			return fakeIPKleeneTrue, true
 		}
 		return fakeIPKleeneFalse, true
@@ -405,7 +413,7 @@ func (f *fakeIPEligibilityFacts) evalKnown(match compiledRoutingMatch, index int
 // Address-only rules require known facts. l4proto and dport/sport are FALSE
 // (continue), except a port range covering 0-65535, which is TRUE.
 // DNS sip/mac are evaluated from this query when present. dest ip() uses real
-// A/AAAA answers. With no address, standalone address rules cannot
+// A/AAAA answers or HTTPS/SVCB address hints. With no address, standalone address rules cannot
 // shadow a later domain rule. Mixed domain/IP predicates stay UNKNOWN.
 // Multiple dests:
 // any PROXY wins, all DIRECT is DIRECT, Direct+Unknown stays UNKNOWN (ShouldFake

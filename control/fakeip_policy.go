@@ -233,11 +233,42 @@ func fakeIPMsgAddrs(msg *dnsmessage.Msg) []netip.Addr {
 	}
 	var out []netip.Addr
 	for _, rr := range msg.Answer {
-		ip, ok := dnsAnswerIP(rr)
-		if !ok || !ip.IsValid() {
+		if ip, ok := dnsAnswerIP(rr); ok {
+			out = append(out, ip)
 			continue
 		}
-		out = append(out, ip)
+		var svc *dnsmessage.SVCB
+		switch r := rr.(type) {
+		case *dnsmessage.HTTPS:
+			svc = &r.SVCB
+		case *dnsmessage.SVCB:
+			svc = r
+		default:
+			continue
+		}
+		// AliasMode ignores service parameters. Only usable ServiceMode
+		// hints are destinations, and only for service-binding queries.
+		if svc.Priority == 0 || len(msg.Question) == 0 ||
+			(msg.Question[0].Qtype != dnsmessage.TypeHTTPS && msg.Question[0].Qtype != dnsmessage.TypeSVCB) {
+			continue
+		}
+		for _, param := range svc.Value {
+			var hints []net.IP
+			var ipv4 bool
+			switch h := param.(type) {
+			case *dnsmessage.SVCBIPv4Hint:
+				hints, ipv4 = h.Hint, true
+			case *dnsmessage.SVCBIPv6Hint:
+				hints = h.Hint
+			default:
+				continue
+			}
+			for _, hint := range hints {
+				if ip, ok := netip.AddrFromSlice(hint); ok && ip.Unmap().Is4() == ipv4 {
+					out = append(out, ip.Unmap())
+				}
+			}
+		}
 	}
 	return out
 }

@@ -657,3 +657,62 @@ func BenchmarkFakeIPPackedMappingHit(b *testing.B) {
 		}
 	}
 }
+
+func TestFakeIPServiceBindingDestinations(t *testing.T) {
+	s := NewFakeIPStore(t.TempDir(), 1)
+	if err := s.Open(netip.MustParsePrefix("198.18.0.0/24"), netip.Prefix{}); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := testFakeIPMatcher(t, `
+dip(203.0.113.0/24) -> proxy
+ipversion(6) && dip('2001:db8:1::/48') -> proxy
+fallback: direct
+`, []string{"proxy"})
+	p := NewFakeIPPolicy(config.FakeIP{Enable: true}, s, m, nil, 1)
+	for _, typ := range []string{"HTTPS", "SVCB"} {
+		for _, tc := range []struct {
+			record   string
+			suppress bool
+		}{
+			{"1 . ipv4hint=203.0.113.10", true},
+			{"1 . ipv4hint=192.0.2.1 ipv6hint=2001:db8:1::2", true},
+			{"1 . ipv4hint=192.0.2.1,203.0.113.10", true},
+			{"1 . ipv4hint=192.0.2.1 ipv6hint=2001:db8:2::2", false},
+			{"1 . alpn=h2", false},
+			{"0 alt.example.", false},
+		} {
+			rr, err := dnsmessage.NewRR("svc.example. 60 IN " + typ + " " + tc.record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := new(dnsmessage.Msg)
+			msg.SetQuestion("svc.example.", rr.Header().Rrtype)
+			msg.Response = true
+			msg.Answer = []dnsmessage.RR{rr}
+			wire, err := msg.Pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := p.PackedOrReal("svc.example.", rr.Header().Rrtype, wire, netip.Addr{}, [6]byte{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var packed dnsmessage.Msg
+			if err := packed.Unpack(out); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.RewriteMsg(msg, netip.Addr{}, [6]byte{}); err != nil {
+				t.Fatal(err)
+			}
+			for _, got := range []*dnsmessage.Msg{msg, &packed} {
+				if (len(got.Answer) == 0) != tc.suppress || got.Rcode != dnsmessage.RcodeSuccess {
+					t.Errorf("%s %s: got %v, want NODATA=%t", typ, tc.record, got.Answer, tc.suppress)
+				}
+			}
+		}
+	}
+	if s.seq != 0 {
+		t.Fatal("service bindings allocated a mapping")
+	}
+}
