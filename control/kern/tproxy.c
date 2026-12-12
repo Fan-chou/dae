@@ -565,18 +565,18 @@ static __noinline int fakeip_icmp4_echo_reply(struct __sk_buff *skb,
 }
 
 static __noinline int fakeip_icmp6_echo_reply(struct __sk_buff *skb,
-					      __u32 link_h_len)
+					      __u32 link_h_len, __u32 icmp_off)
 {
 	struct ipv6hdr ip6h;
 	struct fakeip_icmphdr icmph;
 	__u32 ip_off = link_h_len;
-	__u32 icmp_off = ip_off + sizeof(struct ipv6hdr);
 	union {
 		struct in6_addr a;
 		__u8 b[16];
 	} tmp;
 
-	if (bpf_skb_load_bytes(skb, ip_off, &ip6h, sizeof(ip6h)))
+	if (icmp_off < ip_off + sizeof(ip6h) ||
+	    bpf_skb_load_bytes(skb, ip_off, &ip6h, sizeof(ip6h)))
 		return TC_ACT_SHOT;
 	if (bpf_skb_load_bytes(skb, icmp_off, &icmph, sizeof(icmph)))
 		return TC_ACT_SHOT;
@@ -605,14 +605,14 @@ static __noinline int fakeip_icmp6_echo_reply(struct __sk_buff *skb,
 	return bpf_redirect(skb->ifindex, 0);
 }
 
-static __noinline int fakeip_lan_non_tcpudp(struct __sk_buff *skb,
+static __always_inline int fakeip_lan_non_tcpudp(struct __sk_buff *skb,
 					    __u32 link_h_len, __u16 eth_proto,
-					    __u8 ip_proto, __u8 l4proto)
+					    __u8 ip_proto, __u8 l4proto, __u32 icmp6_off)
 {
 	if (eth_proto == bpf_htons(ETH_P_IP) && ip_proto == IPPROTO_ICMP)
 		return fakeip_icmp4_echo_reply(skb, link_h_len);
 	if (eth_proto == bpf_htons(ETH_P_IPV6) && l4proto == IPPROTO_ICMPV6)
-		return fakeip_icmp6_echo_reply(skb, link_h_len);
+		return fakeip_icmp6_echo_reply(skb, link_h_len, icmp6_off);
 	return TC_ACT_SHOT;
 }
 
@@ -891,6 +891,7 @@ struct parse_transport_ctx {
 	struct iphdr iph;
 	struct ipv6hdr ipv6h;
 	struct icmp6hdr icmp6h;
+	__u32 icmp6_off;
 	struct tcphdr tcph;
 	struct udphdr udph;
 	__u8 ihl;
@@ -964,6 +965,14 @@ send_blocked_alive_event(__u8 outbound, __u8 l4proto, const __u32 *sip,
 	send_dae_event(DAE_EVENT_BLOCKED_ALIVE, 0, NULL, outbound, l4proto,
 		       sip, dip, sport, dport);
 	return true;
+}
+
+// Keep ring buffer event construction off the routing stack.
+static __noinline void wan_blocked_alive_event(__u8 outbound, const struct tuples *tuples)
+{
+	send_blocked_alive_event(outbound, tuples->five.l4proto,
+				 tuples->five.sip.u6_addr32, tuples->five.dip.u6_addr32,
+				 tuples->five.sport, tuples->five.dport);
 }
 
 static __always_inline __u8 ipv4_get_dscp(const struct iphdr *iph)
@@ -1082,6 +1091,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 	__builtin_memset(ethh, 0, sizeof(struct ethhdr));
 	__builtin_memset(iph, 0, sizeof(struct iphdr));
 	__builtin_memset(ipv6h, 0, sizeof(struct ipv6hdr));
+	ctx->icmp6_off = 0;
 	__builtin_memset(icmp6h, 0, sizeof(struct icmp6hdr));
 	__builtin_memset(tcph, 0, sizeof(struct tcphdr));
 	__builtin_memset(udph, 0, sizeof(struct udphdr));
@@ -1294,6 +1304,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 
 			if ((void *)(icmp6h_ptr + 1) > data_end)
 				return -1;
+			ctx->icmp6_off = offset;
 			icmp6h->icmp6_type = icmp6h_ptr->icmp6_type;
 			icmp6h->icmp6_code = icmp6h_ptr->icmp6_code;
 			return 0;
@@ -1340,6 +1351,7 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 	*listener_l4proto = 0;
 	__builtin_memset(iph, 0, sizeof(struct iphdr));
 	__builtin_memset(ipv6h, 0, sizeof(struct ipv6hdr));
+	ctx->icmp6_off = 0;
 	__builtin_memset(icmp6h, 0, sizeof(struct icmp6hdr));
 	__builtin_memset(tcph, 0, sizeof(struct tcphdr));
 	__builtin_memset(udph, 0, sizeof(struct udphdr));
@@ -1454,6 +1466,7 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 			*listener_l4proto = IPPROTO_UDP;
 			break;
 		case IPPROTO_ICMPV6:
+			ctx->icmp6_off = offset;
 			ret = bpf_skb_load_bytes(skb, offset, icmp6h,
 						 sizeof(struct icmp6hdr));
 			if (ret)
@@ -2361,7 +2374,7 @@ static __always_inline __u32 get_dae0_ifindex(void)
 	__u32 key = 0;
 	__u32 *val = bpf_map_lookup_elem(&dae_ifindex_map, &key);
 
-	if (val)
+	if (val && *val)
 		return *val;
 	return PARAM.dae0_ifindex;
 }
@@ -3095,10 +3108,10 @@ static __noinline int do_tproxy_lan_ingress(struct __sk_buff *skb, __u32 link_h_
 			struct parse_transport_ctx *tctx =
 				bpf_map_lookup_elem(&parse_ctx_scratch_map, &k);
 
-			if (tctx)
+			if (tctx && ret != PARSE_FRAGMENT)
 				return fakeip_lan_non_tcpudp(
 					skb, link_h_len, tctx->ethh.h_proto,
-					tctx->iph.protocol, tctx->l4proto);
+					tctx->iph.protocol, tctx->l4proto, tctx->icmp6_off);
 			return TC_ACT_SHOT;
 		}
 		return TC_ACT_OK;
@@ -3156,8 +3169,9 @@ static __noinline int do_tproxy_lan_ingress(struct __sk_buff *skb, __u32 link_h_
 		}
 
 		// Load routing from the conn_state we already looked up
-		outbound = tcp_state->meta.data.outbound;
-		mark = tcp_state->meta.data.mark;
+		union routing_meta meta = { .raw = tcp_state->meta.raw };
+		outbound = meta.data.outbound;
+		mark = meta.data.mark;
 
 		if (outbound == OUTBOUND_DIRECT && !dest_is_fakeip) {
 			skb->mark = direct_proof_skb_mark(mark);
@@ -3167,9 +3181,10 @@ static __noinline int do_tproxy_lan_ingress(struct __sk_buff *skb, __u32 link_h_
 			outbound = OUTBOUND_CONTROL_PLANE_ROUTING;
 		if (unlikely(outbound == OUTBOUND_BLOCK))
 			return TC_ACT_SHOT;
+		meta.data.outbound = outbound;
 		pkt->datapath_generation = tcp_state->datapath_generation;
 		return redirect_lan_packet_to_control_plane(
-			skb, link_h_len, pkt, tcp_state->meta.raw,
+			skb, link_h_len, pkt, meta.raw,
 			tcp_state->routing_epoch_slot);
 	}
 
@@ -3726,8 +3741,10 @@ do_tproxy_wan_egress_tcp(struct __sk_buff *skb, __u32 link_h_len,
 
 	if (tcp_state_syn &&
 	    !wan_outbound_is_alive(skb, outbound, IPPROTO_TCP,
-				   tuples->five.dport))
+				   tuples->five.dport)) {
+		wan_blocked_alive_event(outbound, tuples);
 		return TC_ACT_SHOT;
+	}
 
 	struct routing_result routing_result = {};
 
@@ -3885,8 +3902,10 @@ fast_path_skip_routing:
 
 	if (!cached_routing &&
 	    !wan_outbound_is_alive(skb, outbound, IPPROTO_UDP,
-				   tuples->five.dport))
+				   tuples->five.dport)) {
+		wan_blocked_alive_event(outbound, tuples);
 		return TC_ACT_SHOT;
+	}
 
 	struct routing_result routing_result = {};
 	bool handoff_mandatory = udp_wan_egress_handoff_mandatory(tuples,

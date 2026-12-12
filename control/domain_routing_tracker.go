@@ -59,9 +59,10 @@ type domainRoutingIPState struct {
 }
 
 type domainRoutingTracker struct {
-	mu     sync.Mutex
-	owners map[string]domainRoutingOwnerSnapshot
-	ips    map[[4]uint32]*domainRoutingIPState
+	mu             sync.Mutex
+	owners         map[string]domainRoutingOwnerSnapshot
+	ips            map[[4]uint32]*domainRoutingIPState
+	pendingRepairs map[bpfRoutingEpochIp]struct{}
 }
 
 func newDomainRoutingTracker() *domainRoutingTracker {
@@ -250,6 +251,48 @@ func (t *domainRoutingTracker) applyOwnerSnapshotLocked(ownerKey string, snapsho
 	}
 }
 
+// A failed batch may have modified a prefix of its input. Restore the
+// committed view before retrying, freeing newly inserted keys first so a
+// full map has room for previously deleted entries. Remember only failed
+// repairs. A later identical owner snapshot must not skip those keys.
+func (t *domainRoutingTracker) repairLocked(m *ebpf.Map, slot uint32, touched ...[]bpfRoutingEpochIp) error {
+	for _, keys := range touched {
+		for _, key := range keys {
+			if t.pendingRepairs == nil {
+				t.pendingRepairs = make(map[bpfRoutingEpochIp]struct{})
+			}
+			t.pendingRepairs[key] = struct{}{}
+		}
+	}
+	var firstErr error
+	for _, restore := range []bool{false, true} {
+		for key := range t.pendingRepairs {
+			old := t.ips[key.Addr]
+			if key.Slot != slot || (old != nil) != restore {
+				continue
+			}
+			var err error
+			if old != nil {
+				err = m.Update(key, old.merged, ebpf.UpdateAny)
+			} else {
+				err = m.Delete(key)
+				if stderrors.Is(err, ebpf.ErrKeyNotExist) {
+					err = nil
+				}
+			}
+			if err == nil {
+				delete(t.pendingRepairs, key)
+			} else if firstErr == nil {
+				firstErr = fmt.Errorf("restore domain_routing_map: %w", err)
+			}
+		}
+	}
+	if len(t.pendingRepairs) == 0 {
+		t.pendingRepairs = nil
+	}
+	return firstErr
+}
+
 func (t *domainRoutingTracker) syncOwnerForSlot(
 	m *ebpf.Map,
 	slot uint32,
@@ -294,25 +337,31 @@ func (t *domainRoutingTracker) syncOwnerForSlot(
 	}
 
 	if m != nil {
+		if len(t.pendingRepairs) > 0 {
+			if err := t.repairLocked(m, slot); err != nil {
+				return err
+			}
+		}
 		// Delete before update: retiring stale entries frees room in a map that
 		// is close to full, so the update below is more likely to fit.
 		if len(keysToDelete) > 0 {
 			if _, err := BpfMapBatchDelete(m, keysToDelete); err != nil {
-				return fmt.Errorf("delete domain_routing_map: %w", err)
+				return stderrors.Join(fmt.Errorf("delete domain_routing_map: %w", err), t.repairLocked(m, slot, keysToDelete))
 			}
 		}
 		if len(keysToUpdate) > 0 {
 			if _, err := BpfMapBatchUpdate(m, keysToUpdate, valuesToUpdate, &ebpf.BatchOptions{
 				ElemFlags: uint64(ebpf.UpdateAny),
 			}); err != nil {
+				repairErr := t.repairLocked(m, slot, keysToDelete, keysToUpdate)
 				if isBpfMapFullError(err) {
 					// Leave the tracker untouched so the desired state is
 					// recomputed and retried once DNS cache expiry frees
 					// entries. Reporting a distinguishable error lets the
 					// caller keep serving the answer instead of failing it.
-					return fmt.Errorf("update domain_routing_map: %w: %w", ErrBpfMapFull, err)
+					return stderrors.Join(fmt.Errorf("update domain_routing_map: %w: %w", ErrBpfMapFull, err), repairErr)
 				}
-				return fmt.Errorf("update domain_routing_map: %w", err)
+				return stderrors.Join(fmt.Errorf("update domain_routing_map: %w", err), repairErr)
 			}
 		}
 	}
