@@ -115,3 +115,34 @@ func TestFakeIPRecoveryStartsRetirementGrace(t *testing.T) {
 		})
 	}
 }
+
+func TestFakeIPAdminCountsCapacityOwners(t *testing.T) {
+	s := NewFakeIPStore(t.TempDir(), 1)
+	if err := s.Open(netip.MustParsePrefix("198.18.0.0/24"), netip.Prefix{}); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, name := range []string{"old.example.", "active.example."} {
+		if _, _, _, err := s.Assign(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s.AdminStats(); got.LiveCount != 1 || got.MaxLive != 1 {
+		t.Fatalf("DNS owners: %+v", got)
+	}
+	s.ApplyRanges(netip.MustParsePrefix("198.19.0.0/24"), netip.Prefix{})
+	if got := s.AdminStats().LiveCount; got != 0 {
+		t.Fatalf("empty active generation: %d", got)
+	}
+	dir := t.TempDir()
+	peer := openCrossFamilyTestStore(t, dir)
+	if _, err := peer.store.peerMapping(netip.MustParseAddr("192.0.2.1"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := openCrossFamilyTestStore(t, dir).store.AdminStats().LiveCount; got != 1 {
+		t.Fatalf("recovered IPv6 alias: %d", got)
+	}
+}

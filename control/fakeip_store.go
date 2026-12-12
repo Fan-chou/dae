@@ -2264,6 +2264,12 @@ func (s *FakeIPStore) AdminStats() AdminFakeIPStats {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	// DNS retains reverse-only owners after eviction. Stable UDP aliases
+	// instead consume capacity even when their original pool is retired.
+	live := len(s.names)
+	if !s.stableAliases && s.active != nil {
+		live = len(s.active.forward)
+	}
 	retained := 0
 	for id := range s.leases {
 		if int(id) < len(s.records) && s.records[id].retired {
@@ -2280,7 +2286,7 @@ func (s *FakeIPStore) AdminStats() AdminFakeIPStats {
 	return AdminFakeIPStats{
 		Ready:              s.ready,
 		DiskOK:             s.diskOK,
-		LiveCount:          len(s.names),
+		LiveCount:          live,
 		MaxLive:            s.maxLive,
 		Leases:             s.leaseCount,
 		RetainedTombstones: retained,
