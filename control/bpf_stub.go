@@ -443,10 +443,9 @@ type _bpfLpmKey struct {
 }
 
 type bpfIfParams struct {
-	RxCksmOffload                  bool
-	TxL4CksmIp4Offload             bool
-	TxL4CksmIp6Offload             bool
-	UseNonstandardOffloadAlgorithm bool
+	RxCksmOffload      bool
+	TxL4CksmIp4Offload bool
+	TxL4CksmIp6Offload bool
 }
 
 type loadBpfOptions struct {

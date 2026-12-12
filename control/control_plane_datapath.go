@@ -160,16 +160,7 @@ func (c *ControlPlane) commitInterfaceBindings() (err error) {
 			c.log.WithError(err).Warnln("cgroup2 is not enabled; pname routing cannot be used")
 		}
 		for _, ifname := range c.wanInterface {
-			if len(c.lanInterface) > 0 && c.autoConfigKernelParameter {
-				acceptRa := sysctl.Keyf("net.ipv6.conf.%v.accept_ra", ifname)
-				val, err := acceptRa.Get()
-				if err == nil && val == "1" {
-					if err := acceptRa.Set("2", false); err != nil {
-						c.log.WithError(err).Warnf("Failed to set accept_ra=2 for %v; IPv6 autoconfig may not work as expected", ifname)
-					}
-				}
-			}
-			if err := c.core.bindWan(ifname); err != nil {
+			if err := c.core.bindWan(ifname, len(c.lanInterface) > 0 && c.autoConfigKernelParameter); err != nil {
 				return fmt.Errorf("bind WAN interface %s: %w", ifname, err)
 			}
 		}

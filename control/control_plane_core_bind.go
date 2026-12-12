@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"regexp"
 
 	"github.com/cilium/ebpf"
 	ciliumLink "github.com/cilium/ebpf/link"
@@ -50,19 +49,10 @@ func getIfParamsFromLink(link netlink.Link) (ifParams bpfIfParams, err error) {
 	if features["rx-checksum"] {
 		ifParams.RxCksmOffload = true
 	}
-	switch {
-	case regexp.MustCompile(`^docker\d+$`).MatchString(link.Attrs().Name):
-		ifParams.UseNonstandardOffloadAlgorithm = true
-	default:
-	}
 	return ifParams, nil
 }
 
-func (c *controlPlaneCore) linkHdrLen(ifname string) (uint32, error) {
-	link, err := netlink.LinkByName(ifname)
-	if err != nil {
-		return 0, err
-	}
+func (c *controlPlaneCore) linkHdrLen(link netlink.Link) uint32 {
 	var linkHdrLen uint32
 	switch link.Attrs().EncapType {
 	case "none", "ipip", "ppp", "tun":
@@ -73,7 +63,7 @@ func (c *controlPlaneCore) linkHdrLen(ifname string) (uint32, error) {
 		c.log.Warnf("Maybe unsupported link type %v, using default link header length", link.Attrs().EncapType)
 		linkHdrLen = consts.LinkHdrLen_Ethernet
 	}
-	return linkHdrLen, nil
+	return linkHdrLen
 }
 
 func buildClsactQdisc(link netlink.Link) *netlink.GenericQdisc {
@@ -182,7 +172,7 @@ func (c *controlPlaneCore) bindLan(ifname string, autoConfigKernelParameter bool
 			SetSendRedirects(link.Attrs().Name, "0")
 			SetForwarding(link.Attrs().Name, "1")
 		}
-		return c._bindLan(link.Attrs().Name)
+		return c._bindLan(link)
 	}
 	newlinkCallback := func(link netlink.Link) {
 		if link.Attrs().Name == HostVethName {
@@ -194,6 +184,10 @@ func (c *controlPlaneCore) bindLan(ifname string, autoConfigKernelParameter bool
 		}
 	}
 	dellinkCallback := func(link netlink.Link) {
+		if !c.beginBpfHookAttach() {
+			return
+		}
+		defer c.endBpfHookAttach()
 		if link.Attrs().Name == HostVethName {
 			return
 		}
@@ -211,7 +205,8 @@ func (c *controlPlaneCore) bindLan(ifname string, autoConfigKernelParameter bool
 	return c.attachMatchingInterfaces(ifname, attach)
 }
 
-func (c *controlPlaneCore) _bindLan(ifname string) error {
+func (c *controlPlaneCore) _bindLan(link netlink.Link) error {
+	ifname := link.Attrs().Name
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	bpf := c.bpf.Load()
@@ -225,22 +220,15 @@ func (c *controlPlaneCore) _bindLan(ifname string) error {
 	}
 	c.log.Infof("Bind to LAN: %v", ifname)
 
-	link, err := netlink.LinkByName(ifname)
-	if err != nil {
+	if err := CheckIpforward(ifname); err != nil {
 		return err
 	}
-	if err = CheckIpforward(ifname); err != nil {
-		return err
-	}
-	if err = CheckSendRedirects(ifname); err != nil {
+	if err := CheckSendRedirects(ifname); err != nil {
 		return err
 	}
 	// Best effort to add qdisc; it may already exist.
 	_ = c.addQdisc(link)
-	linkHdrLen, err := c.linkHdrLen(ifname)
-	if err != nil {
-		return err
-	}
+	linkHdrLen := c.linkHdrLen(link)
 	/// Insert an elem into IfindexParamsMap.
 	ifParams, err := getIfParamsFromLink(link)
 	if err != nil {
@@ -284,20 +272,49 @@ func (c *controlPlaneCore) setupSkPidMonitor() error {
 		return nil
 	default:
 	}
-	/// Set-up SrcPidMapper.
-	/// Attach programs to support pname routing.
+	if !c.beginBpfHookAttach() {
+		return nil
+	}
+	defer c.endBpfHookAttach()
+	bpf := c.bpf.Load()
+	if bpf == nil {
+		return nil
+	}
+	if err := skPidMonitors.acquire(bpf, func() (io.Closer, error) { return attachSkPidMonitor(bpf) }); err != nil {
+		return err
+	}
+	c.addManagedBpfHookCleanup(func() error { return skPidMonitors.release(bpf) })
+	return nil
+}
+
+type cgroupHooks []cgroupAttachment
+
+func (links cgroupHooks) Close() error {
+	var errs []error
+	for i := len(links) - 1; i >= 0; i-- {
+		if links[i] == nil {
+			continue
+		}
+		if err := links[i].Close(); err != nil {
+			errs = append(errs, err)
+		} else {
+			links[i] = nil
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func attachSkPidMonitor(bpf *bpfObjects) (cgroupHooks, error) {
 	// Get the first-mounted cgroupv2 path.
 	cgroupPath, err := detectCgroupPathFunc()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Bind cg programs
 	type cgProg struct {
-		Name   string
 		Prog   *ebpf.Program
 		Attach ebpf.AttachType
 	}
-	bpf := c.bpf.Load()
 	cgProgs := []cgProg{
 		{Prog: bpf.TproxyWanCgSockCreate, Attach: ebpf.AttachCGroupInetSockCreate},
 		{Prog: bpf.TproxyWanCgSockRelease, Attach: ebpf.AttachCgroupInetSockRelease},
@@ -306,8 +323,7 @@ func (c *controlPlaneCore) setupSkPidMonitor() error {
 		{Prog: bpf.TproxyWanCgSendmsg4, Attach: ebpf.AttachCGroupUDP4Sendmsg},
 		{Prog: bpf.TproxyWanCgSendmsg6, Attach: ebpf.AttachCGroupUDP6Sendmsg},
 	}
-	attachedLinks := make([]cgroupAttachment, 0, len(cgProgs))
-	detachFuncs := make([]func() error, 0, len(cgProgs))
+	attachedLinks := make(cgroupHooks, 0, len(cgProgs))
 	for _, prog := range cgProgs {
 		attached, err := attachCgroupFunc(ciliumLink.CgroupOptions{
 			Path:    cgroupPath,
@@ -315,25 +331,11 @@ func (c *controlPlaneCore) setupSkPidMonitor() error {
 			Program: prog.Prog,
 		})
 		if err != nil {
-			for i := len(attachedLinks) - 1; i >= 0; i-- {
-				_ = attachedLinks[i].Close()
-			}
-			return fmt.Errorf("AttachCgroup: %v: %w", prog.Prog.String(), err)
+			return nil, errors.Join(fmt.Errorf("attach cgroup %v: %w", prog.Attach, err), attachedLinks.Close())
 		}
 		attachedLinks = append(attachedLinks, attached)
-		attachedLink := attached
-		detachFunc := func() error {
-			if err := attachedLink.Close(); err != nil {
-				return fmt.Errorf("inet6Bind.Close(): %w", err)
-			}
-			return nil
-		}
-		detachFuncs = append(detachFuncs, detachFunc)
 	}
-	for _, detachFunc := range detachFuncs {
-		c.addManagedBpfHookCleanup(detachFunc)
-	}
-	return nil
+	return attachedLinks, nil
 }
 
 func (c *controlPlaneCore) setupTCPRelayOffload() error {
@@ -441,7 +443,7 @@ func tcpOffloadKprobeFallbackSupported(goarch string) bool {
 
 // bindWan supports lazy-bind if interface `ifname` is not found.
 // bindWan supports rebinding when the interface `ifname` is detected in the future.
-func (c *controlPlaneCore) bindWan(ifname string) error {
+func (c *controlPlaneCore) bindWan(ifname string, adjustRA bool) error {
 	attach := func(link netlink.Link) error {
 		if link.Attrs().Name == HostVethName {
 			return nil
@@ -450,7 +452,17 @@ func (c *controlPlaneCore) bindWan(ifname string) error {
 			return nil
 		}
 		defer c.endBpfHookAttach()
-		return c._bindWan(link.Attrs().Name)
+		if adjustRA {
+			name := link.Attrs().Name
+			acceptRa := sysctl.Keyf("net.ipv6.conf.%v.accept_ra", name)
+			val, err := acceptRa.Get()
+			if err == nil && val == "1" {
+				if err := acceptRa.Set("2", false); err != nil {
+					c.log.WithError(err).Warnf("Failed to set accept_ra=2 for %v; IPv6 autoconfig may not work as expected", name)
+				}
+			}
+		}
+		return c._bindWan(link)
 	}
 	newlinkCallback := func(link netlink.Link) {
 		if link.Attrs().Name == HostVethName {
@@ -462,6 +474,10 @@ func (c *controlPlaneCore) bindWan(ifname string) error {
 		}
 	}
 	dellinkCallback := func(link netlink.Link) {
+		if !c.beginBpfHookAttach() {
+			return
+		}
+		defer c.endBpfHookAttach()
 		if link.Attrs().Name == HostVethName {
 			return
 		}
@@ -531,7 +547,8 @@ func (c *controlPlaneCore) attachMatchingInterfaces(pattern string, attach func(
 	return nil
 }
 
-func (c *controlPlaneCore) _bindWan(ifname string) error {
+func (c *controlPlaneCore) _bindWan(link netlink.Link) error {
+	ifname := link.Attrs().Name
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	bpf := c.bpf.Load()
@@ -544,19 +561,12 @@ func (c *controlPlaneCore) _bindWan(ifname string) error {
 	default:
 	}
 	c.log.Infof("Bind to WAN: %v", ifname)
-	link, err := netlink.LinkByName(ifname)
-	if err != nil {
-		return err
-	}
 	if link.Attrs().Index == consts.LoopbackIfIndex {
 		return fmt.Errorf("cannot bind to loopback interface")
 	}
 	// Best effort to add qdisc; it may already exist.
 	_ = c.addQdisc(link)
-	linkHdrLen, err := c.linkHdrLen(ifname)
-	if err != nil {
-		return err
-	}
+	linkHdrLen := c.linkHdrLen(link)
 
 	/// Insert an elem into IfindexParamsMap.
 	ifParams, err := getIfParamsFromLink(link)

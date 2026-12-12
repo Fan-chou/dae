@@ -271,10 +271,9 @@ func detectCgroupPath() (string, error) {
 }
 
 type bpfIfParams struct {
-	RxCksmOffload                  bool
-	TxL4CksmIp4Offload             bool
-	TxL4CksmIp6Offload             bool
-	UseNonstandardOffloadAlgorithm bool
+	RxCksmOffload      bool
+	TxL4CksmIp4Offload bool
+	TxL4CksmIp6Offload bool
 }
 
 func (p bpfIfParams) CheckVersionRequirement(version *internal.Version) (err error) {

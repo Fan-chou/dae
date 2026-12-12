@@ -8,7 +8,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"strings"
 
@@ -48,7 +47,6 @@ type reloadWorker struct {
 	c             *control.ControlPlane
 	currCancel    context.CancelFunc
 	listener      *control.Listener
-	pprofServer   *http.Server
 }
 
 // applyReloadLogLevel reconfigures the process logger in place so Run-scoped
@@ -223,11 +221,11 @@ func (w *reloadWorker) run() {
 			w.log.Warnln("[Reload] Prepare staged same-port handoff")
 			ctx, cancel := context.WithTimeout(context.Background(), reloadPrepareTimeout)
 			newC, prepareErr := newPreparedControlPlane(ctx, w.log, reloadBpf, dnsCache, newConf, w.externGeoDataDirs, dnsConfigUnchanged, true)
+			cancel() // The control plane owns a separate lifetime context.
 			prepareErr = attachPreparedSessionManager(newC, w.processSessions, prepareErr)
 			if prepareErr != nil {
 				reloadErr := wrapReloadTimeoutError("prepare staged reload", prepareErr, reloadPrepareTimeout)
 				w.reloadManager.setReloadError(reloadErr)
-				cancel()
 				w.log.WithError(reloadErr).Errorln("[Reload] Failed to prepare staged reload; keeping current generation active")
 				w.reloadManager.failReloadAttempt(reloadErr)
 				releaseReloadTransition()
@@ -238,7 +236,7 @@ func (w *reloadWorker) run() {
 			if listenErr != nil {
 				reloadErr := fmt.Errorf("clone listener: %w", listenErr)
 				w.reloadManager.setReloadError(reloadErr)
-				if closeErr := (&runtimeGeneration{controlPlane: newC, cancel: cancel}).cleanup(); closeErr != nil {
+				if closeErr := (&runtimeGeneration{controlPlane: newC}).cleanup(); closeErr != nil {
 					w.log.WithError(closeErr).Warnln("[Reload] Failed to close prepared staged generation")
 				}
 				w.log.WithError(reloadErr).Errorln("[Reload] Failed to stage listener; keeping current generation active")
@@ -257,7 +255,7 @@ func (w *reloadWorker) run() {
 				if closeErr := stagedListener.Close(); closeErr != nil {
 					w.log.WithError(closeErr).Warnln("[Reload] Failed to close staged listener after epoch link failure")
 				}
-				if closeErr := (&runtimeGeneration{controlPlane: newC, cancel: cancel}).cleanup(); closeErr != nil {
+				if closeErr := (&runtimeGeneration{controlPlane: newC}).cleanup(); closeErr != nil {
 					w.log.WithError(closeErr).Warnln("[Reload] Failed to close staged generation after epoch link failure")
 				}
 				w.log.WithError(reloadErr).Errorln("[Reload] Failed to prepare staged reload; keeping current generation active")
@@ -285,7 +283,6 @@ func (w *reloadWorker) run() {
 			candidateGeneration := &runtimeGeneration{
 				controlPlane:  newC,
 				listener:      stagedListener,
-				cancel:        cancel,
 				conf:          newConf,
 				adminSnapshot: loadedSnapshot,
 			}
@@ -316,11 +313,11 @@ func (w *reloadWorker) run() {
 			if prepareErr == nil {
 				newC, prepareErr = newPreparedControlPlane(ctx, w.log, freshState, dnsCache, newConf, w.externGeoDataDirs, false, true)
 			}
+			cancel() // The control plane owns a separate lifetime context.
 			prepareErr = attachPreparedSessionManager(newC, w.processSessions, prepareErr)
 			if prepareErr != nil {
 				reloadErr := wrapReloadTimeoutError("prepare fresh datapath reload", prepareErr, reloadPrepareTimeout)
 				w.reloadManager.setReloadError(reloadErr)
-				cancel()
 				w.log.WithError(reloadErr).Errorln("[Reload] Failed to prepare fresh datapath reload; keeping current generation active")
 				w.reloadManager.failReloadAttempt(reloadErr)
 				releaseReloadTransition()
@@ -331,7 +328,7 @@ func (w *reloadWorker) run() {
 			if err != nil {
 				reloadErr := fmt.Errorf("prepare fresh datapath listener: %w", err)
 				w.reloadManager.setReloadError(reloadErr)
-				if closeErr := (&runtimeGeneration{controlPlane: newC, listener: stagedListener, cancel: cancel}).cleanup(); closeErr != nil {
+				if closeErr := (&runtimeGeneration{controlPlane: newC, listener: stagedListener}).cleanup(); closeErr != nil {
 					w.log.WithError(closeErr).Warnln("[Reload] Failed to close prepared fresh datapath generation")
 				}
 				w.log.WithError(reloadErr).Errorln("[Reload] Failed to prepare fresh datapath listener; keeping current generation active")
@@ -357,7 +354,6 @@ func (w *reloadWorker) run() {
 			candidateGeneration := &runtimeGeneration{
 				controlPlane:  newC,
 				listener:      stagedListener,
-				cancel:        cancel,
 				conf:          newConf,
 				adminSnapshot: loadedSnapshot,
 			}
@@ -387,15 +383,14 @@ func (w *reloadWorker) run() {
 		w.log.Warnln("[Reload] Load new control plane")
 		ctx, cancel := context.WithTimeout(context.Background(), reloadPrepareTimeout)
 		newC, err := newControlPlane(ctx, w.log, reloadBpf, dnsCache, newConf, w.externGeoDataDirs, dnsConfigUnchanged, true)
+		cancel()
 		err = attachPreparedSessionManager(newC, w.processSessions, err)
 
-		var newCancel context.CancelFunc
 		if err != nil {
 			w.reloadManager.setReloadError(wrapReloadTimeoutError("build new control plane", err, reloadPrepareTimeout))
 			w.log.WithFields(logrus.Fields{
 				"err": err,
 			}).Errorln("[Reload] Failed to reload; try to roll back configuration")
-			cancel()
 
 			// Load last config back.
 			if freshDatapathReload {
@@ -405,6 +400,7 @@ func (w *reloadWorker) run() {
 			}
 			ctx, cancel = context.WithTimeout(context.Background(), reloadPrepareTimeout)
 			newC, err = newControlPlane(ctx, w.log, reloadBpf, rollbackDNSCache, w.conf, w.externGeoDataDirs, false, true)
+			cancel()
 			err = attachPreparedSessionManager(newC, w.processSessions, err)
 			err = wrapReloadTimeoutError("rollback control plane", err, reloadPrepareTimeout)
 			if err != nil {
@@ -413,16 +409,13 @@ func (w *reloadWorker) run() {
 					_ = obj.Close()
 				}
 				_ = w.c.Close()
-				cancel()
 				w.log.WithFields(logrus.Fields{
 					"err": err,
 				}).Fatalln("[Reload] Failed to roll back configuration")
 			}
 			newConf = w.conf
-			newCancel = cancel
 			w.log.Errorln("[Reload] Last reload failed; rolled back configuration")
 		} else {
-			newCancel = cancel
 			w.log.Warnln("[Reload] Prepared new control plane")
 		}
 
@@ -431,7 +424,7 @@ func (w *reloadWorker) run() {
 			if err != nil {
 				reloadErr := fmt.Errorf("prepare new listener: %w", err)
 				w.reloadManager.setReloadError(reloadErr)
-				if closeErr := (&runtimeGeneration{controlPlane: newC, listener: stagedListener, cancel: newCancel}).cleanup(); closeErr != nil {
+				if closeErr := (&runtimeGeneration{controlPlane: newC, listener: stagedListener}).cleanup(); closeErr != nil {
 					w.log.WithError(closeErr).Warnln("[Reload] Failed to clean up after listener preparation error")
 				}
 				if obj != nil && !stagedHotHandoff {
@@ -481,7 +474,6 @@ func (w *reloadWorker) run() {
 		candidateGeneration := &runtimeGeneration{
 			controlPlane:  newC,
 			listener:      stagedListener,
-			cancel:        newCancel,
 			conf:          newConf,
 			adminSnapshot: loadedSnapshot,
 		}
@@ -517,8 +509,6 @@ func (w *reloadWorker) run() {
 		w.reloadManager.setPendingReloadMetadata(reloadStartedAt, reloadStartedAtMono)
 		w.reloadManager.beginHandoff()
 		releaseReloadTransition()
-
-		w.reloadManager.refreshPprofServer(w.log, &w.pprofServer, newConf.Global.PprofPort)
 
 		notifyRunStateChange(w.runStateChanges)
 

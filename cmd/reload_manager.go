@@ -8,6 +8,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"reflect"
@@ -483,21 +484,33 @@ func (m *reloadManager) startControlPlaneRetirement(
 	}(task)
 }
 
-func (m *reloadManager) refreshPprofServer(log *logrus.Logger, server **http.Server, port uint16) {
-	if server == nil {
-		return
-	}
-	if *server != nil {
-		pprofCtx, pprofCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = (*server).Shutdown(pprofCtx)
-		pprofCancel()
-		*server = nil
-	}
+func refreshPprofServer(log *logrus.Logger, server **http.Server, port uint16) {
+	var next *http.Server
 	if port != 0 {
-		pprofAddr := "localhost:" + strconv.Itoa(int(port))
-		*server = &http.Server{Addr: pprofAddr, Handler: nil}
-		go func() { _ = (*server).ListenAndServe() }()
+		addr := "localhost:" + strconv.Itoa(int(port))
+		if *server != nil && (*server).Addr == addr {
+			return
+		}
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			if log != nil {
+				log.WithError(err).Warn("Cannot bind new pprof port, retaining previous listener")
+			}
+			return
+		}
+		next = &http.Server{Addr: addr}
+		go func(s *http.Server) {
+			if err := s.Serve(listener); err != nil && err != http.ErrServerClosed && log != nil {
+				log.WithError(err).Warn("pprof listener failed")
+			}
+		}(next)
 	}
+	if old := *server; old != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = old.Shutdown(ctx)
+		cancel()
+	}
+	*server = next
 }
 
 func dnsConfigEqual(oldConf *config.Config, newConf *config.Config) bool {

@@ -9,22 +9,24 @@ import (
 	"github.com/cilium/ebpf/link"
 )
 
-// Normal reloads share bpfObjects. Keep one namespace hook until the last
-// control plane using those objects retires, just like the TCP offload hooks.
-var tcpListenerLookups = struct {
+// A shared BPF generation owns one attachment per hook set. Distinct BPF
+// objects must never share an attachment across fresh datapath reloads.
+type sharedBPFHooks struct {
 	sync.Mutex
-	entries map[*bpfObjects]*tcpListenerLookupEntry
-}{entries: make(map[*bpfObjects]*tcpListenerLookupEntry)}
+	entries map[*bpfObjects]*sharedBPFHook
+}
 
-type tcpListenerLookupEntry struct {
+var tcpListenerLookups, skPidMonitors sharedBPFHooks
+
+type sharedBPFHook struct {
 	refs int
 	link io.Closer
 }
 
-func acquireTCPListenerLookup(bpf *bpfObjects, attach func() (io.Closer, error)) error {
-	tcpListenerLookups.Lock()
-	defer tcpListenerLookups.Unlock()
-	if entry := tcpListenerLookups.entries[bpf]; entry != nil {
+func (hooks *sharedBPFHooks) acquire(bpf *bpfObjects, attach func() (io.Closer, error)) error {
+	hooks.Lock()
+	defer hooks.Unlock()
+	if entry := hooks.entries[bpf]; entry != nil {
 		entry.refs++
 		return nil
 	}
@@ -32,14 +34,17 @@ func acquireTCPListenerLookup(bpf *bpfObjects, attach func() (io.Closer, error))
 	if err != nil {
 		return err
 	}
-	tcpListenerLookups.entries[bpf] = &tcpListenerLookupEntry{refs: 1, link: l}
+	if hooks.entries == nil {
+		hooks.entries = make(map[*bpfObjects]*sharedBPFHook)
+	}
+	hooks.entries[bpf] = &sharedBPFHook{refs: 1, link: l}
 	return nil
 }
 
-func releaseTCPListenerLookup(bpf *bpfObjects) error {
-	tcpListenerLookups.Lock()
-	defer tcpListenerLookups.Unlock()
-	entry := tcpListenerLookups.entries[bpf]
+func (hooks *sharedBPFHooks) release(bpf *bpfObjects) error {
+	hooks.Lock()
+	defer hooks.Unlock()
+	entry := hooks.entries[bpf]
 	if entry == nil {
 		return nil
 	}
@@ -50,12 +55,12 @@ func releaseTCPListenerLookup(bpf *bpfObjects) error {
 	if err := entry.link.Close(); err != nil {
 		return err
 	}
-	delete(tcpListenerLookups.entries, bpf)
+	delete(hooks.entries, bpf)
 	return nil
 }
 
 func (c *controlPlaneCore) bindTCPListenerLookup(ns *DaeNetns, bpf *bpfObjects) error {
-	err := acquireTCPListenerLookup(bpf, func() (io.Closer, error) {
+	err := tcpListenerLookups.acquire(bpf, func() (io.Closer, error) {
 		var attached link.Link
 		err := ns.WithRequired("attach TCP listener lookup", func() error {
 			// WithRequired locks this goroutine to the thread inside daens.
@@ -76,6 +81,6 @@ func (c *controlPlaneCore) bindTCPListenerLookup(ns *DaeNetns, bpf *bpfObjects) 
 	if err != nil {
 		return fmt.Errorf("install TCP listener lookup: %w", err)
 	}
-	c.addManagedBpfHookCleanup(func() error { return releaseTCPListenerLookup(bpf) })
+	c.addManagedBpfHookCleanup(func() error { return tcpListenerLookups.release(bpf) })
 	return nil
 }

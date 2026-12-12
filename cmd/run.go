@@ -432,11 +432,10 @@ func (r *Runner) Run() (err error) {
 		currCancel:                 currCancel,
 		listener:                   listener,
 	}
-	if conf.Global.PprofPort != 0 {
-		pprofAddr := fmt.Sprintf("localhost:%d", conf.Global.PprofPort)
-		w.pprofServer = &http.Server{Addr: pprofAddr, Handler: nil}
-		go func() { _ = w.pprofServer.ListenAndServe() }()
-	}
+	// Only the publication loop owns the listener; a failed preparation
+	// must leave the active profiling port unchanged.
+	var pprofServer *http.Server
+	refreshPprofServer(log, &pprofServer, conf.Global.PprofPort)
 	adminHTTP := newAdminServer(log, logFile, filepath.Dir(cfgFile), func() adminPlane {
 		active := runtimeSupervisor.snapshot().active
 		if active == nil {
@@ -474,14 +473,10 @@ func (r *Runner) Run() (err error) {
 			default:
 			}
 		}()
-		if runErr := withDaeNetnsRequiredFunc("serve in dae netns", func() error {
-			if serveErr := serveControlPlaneFunc(w.c, readyChan, w.listener); serveErr != nil {
-				w.log.Errorln("Serve:", serveErr)
-				return serveErr
-			}
-			return nil
-		}); runErr != nil {
-			w.log.Errorln("GetDaeNetns.With:", runErr)
+		// Listen already created the sockets inside daens. Serve can run on
+		// the host, as it does for a published reload generation.
+		if serveErr := serveControlPlaneFunc(c, readyChan, listener); serveErr != nil {
+			w.log.Errorln("Serve:", serveErr)
 		}
 		notifyRunStateChange(runStateChanges)
 	}()
@@ -618,6 +613,10 @@ loop:
 			if reloadManager.reloading.Load() {
 				if w.listener == nil {
 					w.log.Warnln("[Reload] Re-listening after reload")
+					plane, port := w.c, w.conf.Global.TproxyPort
+					var relistened *control.Listener
+					var stopClose func() bool
+					listenCtx, stopListen := context.WithCancel(context.Background())
 					readyChan := make(chan bool, 1)
 					go func() {
 						defer func() {
@@ -629,18 +628,25 @@ loop:
 						// Keep all errors local: this goroutine can outlive the
 						// readiness wait below and must never write Run's named
 						// return, which the main loop reads on every exit path.
-						listener, listenErr := listenControlPlaneInDaeNetns(w.c, w.conf.Global.TproxyPort)
+						listener, listenErr := listenControlPlaneInDaeNetns(plane, port)
 						if listenErr != nil {
 							w.log.Errorln("Listen:", listenErr)
 						} else {
-							w.listener = listener
-							if serveErr := serveControlPlaneFunc(w.c, readyChan, listener); serveErr != nil {
+							relistened = listener
+							stopClose = context.AfterFunc(listenCtx, func() { _ = listener.Close() })
+							if serveErr := serveControlPlaneFunc(plane, readyChan, listener); serveErr != nil {
 								w.log.Errorln("Serve:", serveErr)
 							}
 						}
 						notifyRunStateChange(runStateChanges)
 					}()
 					waitResult, termSig := waitReloadReadyOrSignal(w.log, sigs, readyChan, reloadReadyTimeout)
+					if waitResult == reloadReadyWaitReady {
+						// The ready notification publishes the goroutine's listener.
+						stopClose()
+						w.listener = relistened
+					}
+					stopListen()
 					if waitResult == reloadReadyWaitSignal && termSig != nil {
 						w.log.Infof("Received termination signal while waiting for reload readiness: %v", termSig.String())
 						fastExit = true
@@ -923,6 +929,7 @@ loop:
 					}
 					w.c = handoff.preparedGeneration.controlPlane
 					w.currCancel = handoff.preparedGeneration.cancel
+					refreshPprofServer(w.log, &pprofServer, handoff.preparedGeneration.conf.Global.PprofPort)
 					w.conf = handoff.preparedGeneration.conf
 					w.adminSnapshot = handoff.preparedGeneration.adminSnapshot
 					isSuspend = handoff.isSuspend
@@ -967,10 +974,10 @@ loop:
 
 	defer func() {
 		_ = sdnotify.Stopping()
-		if w.pprofServer != nil {
+		if pprofServer != nil {
 			w.log.Infoln("Shutting down pprof server")
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = w.pprofServer.Shutdown(ctx)
+			_ = pprofServer.Shutdown(ctx)
 			cancel()
 		}
 		adminHTTP.shutdown()
