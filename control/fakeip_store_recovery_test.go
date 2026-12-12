@@ -67,3 +67,51 @@ func TestFakeIPRecoveryAfterCapacityReduction(t *testing.T) {
 		})
 	}
 }
+
+func TestFakeIPRecoveryStartsRetirementGrace(t *testing.T) {
+	for _, mode := range []string{"wal", "snapshot"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			open := func(prefix string) *FakeIPStore {
+				s := NewFakeIPStore(dir, 8)
+				if err := s.Open(netip.MustParsePrefix(prefix), netip.Prefix{}); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = s.Close() })
+				return s
+			}
+			s := open("198.18.0.0/24")
+			ip, _, _, err := s.Assign("old.example.")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "wal" {
+				crashCloseWAL(t, s)
+			} else if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now().Unix()
+			const next = "198.19.0.0/24"
+			s = open(next)
+			at := s.records[0].retiredUnix
+			if name, ok := s.LookBack(ip); !ok || name != "old.example." || at < start {
+				t.Fatalf("recovered %q at %d", name, at)
+			}
+			// Make the timestamp distinct to catch a restart extending the grace period.
+			s.records[0].retiredUnix = at - 120
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s = open(next)
+			if got := s.records[0].retiredUnix; got != at-120 {
+				t.Fatalf("retirement time changed to %d", got)
+			}
+			s.mu.Lock()
+			s.expireTombstonesLocked(time.Unix(at, 0).Add(fakeIPTombstoneGrace))
+			s.mu.Unlock()
+			if _, ok := s.LookBack(ip); ok || s.Contains(ip) {
+				t.Fatal("recovered pool survived its grace period")
+			}
+		})
+	}
+}

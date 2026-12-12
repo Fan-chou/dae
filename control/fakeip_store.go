@@ -1693,6 +1693,12 @@ func (s *FakeIPStore) placeRecordLocked(rec fakeIPRecord) {
 		}
 	}
 	s.records[id].retired = true
+	// A WAL allocation or a snapshot taken before a pool switch has no
+	// retirement time. Start its grace period at recovery, since even an
+	// old allocation could have been served just before the switch.
+	if !s.stableAliases && rec.retiredUnix == 0 {
+		s.records[id].retiredUnix = time.Now().Unix()
+	}
 	s.markUsedLocked(gen, id, rec)
 }
 
