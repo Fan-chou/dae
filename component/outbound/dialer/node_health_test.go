@@ -657,3 +657,56 @@ func TestAdmissionReasonAndString(t *testing.T) {
 		t.Fatalf("reason when dead = %q, want not_alive", got)
 	}
 }
+
+func TestNodeHealthWindowRolloverAndRestore(t *testing.T) {
+	var h nodeHealth
+	now := time.Unix(1_700_000_000, 0)
+	slot := &h.slots[0]
+	var results []bool
+	for i := 1; i <= 3*nodeHealthMaxTestResults; i++ {
+		ok := i%3 != 0 && i%7 != 0
+		slot.pushTestResult(ok)
+		slot.rememberSuccessDelay(time.Duration(i) * time.Millisecond)
+		results = append(results, ok)
+		results = results[max(0, len(results)-nodeHealthMaxTestResults):]
+		failures := 0
+		for _, success := range results {
+			if !success {
+				failures++
+			}
+		}
+		d := h.slotDetail(0, 0, false, now)
+		rate := float64(failures) / float64(len(results))
+		if d.TestSampleCount != len(results) || d.LossRate == nil || *d.LossRate != rate {
+			t.Fatalf("sample %d: got %+v, want loss %f", i, d, rate)
+		}
+		if i >= 5 && slot.lossPenaltyLocked() != time.Duration(rate*float64(nodeHealthLossPenaltyScale)) {
+			t.Fatalf("sample %d: wrong loss penalty %v", i, slot.lossPenaltyLocked())
+		}
+		n := min(i, nodeHealthRecentDelaysN)
+		if len(d.RecentLatenciesMs) != n {
+			t.Fatalf("sample %d: %v", i, d.RecentLatenciesMs)
+		}
+		for j, got := range d.RecentLatenciesMs {
+			if int(got) != i-n+1+j {
+				t.Fatalf("sample %d: %v", i, d.RecentLatenciesMs)
+			}
+		}
+	}
+	snap := h.snapshot()
+	h.restore(snap)
+	slot.rememberSuccessDelay(time.Second)
+	d := h.slotDetail(0, 0, false, now)
+	if d.TestSampleCount != 0 || d.LossRate != nil || slot.lossPenaltyLocked() != 0 || d.RecentLatenciesMs[0] != 52 || snap[0].RecentSuccessDelays[0] != 51*time.Millisecond {
+		t.Fatalf("restored window or snapshot changed: %+v, %v", d, snap[0].RecentSuccessDelays)
+	}
+}
+
+func BenchmarkNodeHealthProbeWindow(b *testing.B) {
+	var h nodeHealth
+	now := time.Now()
+	b.ReportAllocs()
+	for b.Loop() {
+		h.observeProbe(IdxTcp4, true, 20*time.Millisecond, now)
+	}
+}

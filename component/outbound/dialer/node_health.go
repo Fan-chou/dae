@@ -7,6 +7,7 @@ package dialer
 
 import (
 	"math"
+	"math/bits"
 	"strings"
 	"sync"
 	"time"
@@ -90,7 +91,8 @@ type nodeHealthSlot struct {
 	decisionBaseline    time.Duration
 	rttRunBaseline      time.Duration
 	recoverStreak       int
-	testResults         []bool
+	failureBits         uint32
+	testCount           int
 	penaltyLevel        int
 	lastPenaltyAt       time.Time
 	penaltyGoodStreak   int
@@ -589,23 +591,21 @@ func (h *nodeHealth) slotLocked(idx int) *nodeHealthSlot {
 }
 
 func (s *nodeHealthSlot) pushTestResult(success bool) {
-	s.testResults = append(s.testResults, success)
-	if len(s.testResults) > nodeHealthMaxTestResults {
-		s.testResults = s.testResults[len(s.testResults)-nodeHealthMaxTestResults:]
+	// The newest result occupies the low bit. Both the admin API and the
+	// selector need only the number of failures in the last 20 probes.
+	s.failureBits = (s.failureBits << 1) & ((1 << nodeHealthMaxTestResults) - 1)
+	if !success {
+		s.failureBits |= 1
 	}
+	s.testCount = min(s.testCount+1, nodeHealthMaxTestResults)
 }
 
 func (s *nodeHealthSlot) lossPenaltyLocked() time.Duration {
-	n := len(s.testResults)
+	n := s.testCount
 	if n < nodeHealthBaselineMinN {
 		return 0
 	}
-	fails := 0
-	for _, ok := range s.testResults {
-		if !ok {
-			fails++
-		}
-	}
+	fails := bits.OnesCount32(s.failureBits)
 	rate := float64(fails) / float64(n)
 	if n < 5 {
 		rate *= float64(n-2) / 3
@@ -676,7 +676,7 @@ func (s *nodeHealthSlot) updateBaseline(latency time.Duration) {
 		s.rememberReseedDelay(latency)
 		if s.highLatencyStreak >= nodeHealthReseedHighStreak {
 			s.reseedFromMedian(s.reseedDelays)
-			s.recentSuccessDelays = append([]time.Duration(nil), s.reseedDelays...)
+			s.recentSuccessDelays = append(s.recentSuccessDelays[:0], s.reseedDelays...)
 			s.reseedDelays = s.reseedDelays[:0]
 			s.highLatencyStreak = 0
 		}
@@ -693,18 +693,23 @@ func (s *nodeHealthSlot) updateBaseline(latency time.Duration) {
 	s.rememberSuccessDelay(latency)
 }
 
-func (s *nodeHealthSlot) rememberSuccessDelay(latency time.Duration) {
-	s.recentSuccessDelays = append(s.recentSuccessDelays, latency)
-	if len(s.recentSuccessDelays) > nodeHealthRecentDelaysN {
-		s.recentSuccessDelays = s.recentSuccessDelays[len(s.recentSuccessDelays)-nodeHealthRecentDelaysN:]
+// Keep the small windows in chronological order for snapshots and diagnostics.
+// Reuse the same backing array once full, without allocating for idle slots.
+func appendHealthDelay(window []time.Duration, latency time.Duration) []time.Duration {
+	if len(window) < nodeHealthRecentDelaysN {
+		return append(window, latency)
 	}
+	copy(window, window[1:])
+	window[len(window)-1] = latency
+	return window
+}
+
+func (s *nodeHealthSlot) rememberSuccessDelay(latency time.Duration) {
+	s.recentSuccessDelays = appendHealthDelay(s.recentSuccessDelays, latency)
 }
 
 func (s *nodeHealthSlot) rememberReseedDelay(latency time.Duration) {
-	s.reseedDelays = append(s.reseedDelays, latency)
-	if len(s.reseedDelays) > nodeHealthRecentDelaysN {
-		s.reseedDelays = s.reseedDelays[len(s.reseedDelays)-nodeHealthRecentDelaysN:]
-	}
+	s.reseedDelays = appendHealthDelay(s.reseedDelays, latency)
 }
 
 func (s *nodeHealthSlot) reseedFromMedian(samples []time.Duration) {
@@ -883,13 +888,8 @@ func (h *nodeHealth) slotDetail(idx int, base time.Duration, hasBase bool, now t
 		ms := int32(slot.baseline.Milliseconds())
 		detail.BaselineMs = &ms
 	}
-	if n := len(slot.testResults); n > 0 {
-		fails := 0
-		for _, ok := range slot.testResults {
-			if !ok {
-				fails++
-			}
-		}
+	if n := slot.testCount; n > 0 {
+		fails := bits.OnesCount32(slot.failureBits)
 		detail.TestSampleCount = n
 		rate := float64(fails) / float64(n)
 		detail.LossRate = &rate
@@ -930,7 +930,9 @@ func (h *nodeHealth) restore(slots [8]NodeHealthSlotSnapshot) {
 		src := slots[i]
 		slot.baseline = src.Baseline
 		slot.baselineSamples = src.BaselineSamples
-		slot.recentSuccessDelays = append([]time.Duration(nil), src.RecentSuccessDelays...)
+		delays := src.RecentSuccessDelays
+		delays = delays[max(0, len(delays)-nodeHealthRecentDelaysN):]
+		slot.recentSuccessDelays = append(slot.recentSuccessDelays[:0], delays...)
 		slot.lastSampleRTT = src.LastSampleRTT
 		slot.degraded = src.Degraded
 		slot.failDegraded = false
@@ -944,7 +946,8 @@ func (h *nodeHealth) restore(slots [8]NodeHealthSlotSnapshot) {
 		slot.failStreak = 0
 		slot.highLatencyStreak = 0
 		slot.reseedDelays = nil
-		slot.testResults = nil
+		slot.failureBits = 0
+		slot.testCount = 0
 		slot.congested = false
 		slot.congestedSince = time.Time{}
 		slot.peakSpeed = 0
