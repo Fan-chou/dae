@@ -55,6 +55,7 @@ type Router struct {
 	log                   *logrus.Logger
 	upstreams             map[string]*componentdns.UpstreamResolver
 	upstreamByIndex       []*componentdns.UpstreamResolver
+	upstreamIDs           map[string]uint8
 	requestMatcher        *componentdns.RequestMatcher
 	subMatcher            *compiledMatcher[subscriptionMeta]
 	nodeMatcher           *compiledMatcher[NodeMeta]
@@ -167,15 +168,7 @@ func NewWithOption(log *logrus.Logger, global *config.Global, dnsCfg *config.Dns
 	if err = router.initUpstreams(dnsCfg.Upstream); err != nil {
 		return nil, err
 	}
-	upstreamName2Id := make(map[string]uint8, len(router.upstreamByIndex))
-	for i, upstreamRaw := range dnsCfg.Upstream {
-		tag, _ := common.GetTagFromLinkLikePlaintext(string(upstreamRaw))
-		if tag == "" {
-			continue
-		}
-		upstreamName2Id[tag] = uint8(i)
-	}
-	requestMatcherBuilder, err := componentdns.NewRequestMatcherBuilderFromProgram(log, requestProgram, upstreamName2Id)
+	requestMatcherBuilder, err := componentdns.NewRequestMatcherBuilderFromProgram(log, requestProgram, router.upstreamIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -320,6 +313,7 @@ func (r *Router) initUpstreams(rawUpstreams []config.KeyableString) error {
 		len(rawUpstreams) > int(consts.DnsResponseOutboundIndex_UserDefinedMax) {
 		return fmt.Errorf("too many upstreams")
 	}
+	r.upstreamIDs = make(map[string]uint8, len(rawUpstreams))
 	resolveIp46 := r.resolveBootstrap
 	if len(r.bootstrapDns) == 0 {
 		resolveIp46 = nil
@@ -338,6 +332,7 @@ func (r *Router) initUpstreams(rawUpstreams []config.KeyableString) error {
 			Network:     common.MagicNetwork("udp", r.soMark, r.mptcp),
 			ResolveIp46: resolveIp46,
 		}
+		r.upstreamIDs[tag] = uint8(len(r.upstreamByIndex))
 		r.upstreamByIndex = append(r.upstreamByIndex, r.upstreams[tag])
 	}
 	return nil

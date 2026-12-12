@@ -135,6 +135,12 @@ func (s *responseSlot) get(ctx context.Context) (*dnsmessage.Msg, error) {
 
 const dnsPipelineMaxIDs = 4096
 
+// A fully written query may outlive its caller. Reserve its ID until
+// the one matching reply arrives or this transport is retired.
+var retiredDNSQuery = &responseSlot{}
+
+const maxRetiredDNSQueries = dnsPipelineMaxIDs / 4
+
 // idBitmap implements O(1) ID allocation using a bitmap
 type idBitmap struct {
 	bitmap [64]atomic.Uint64 // 4096 bits
@@ -780,8 +786,7 @@ func (d *DoTLS) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 		}
 
 		// Do not retry or tear down a clean shared connection when the caller's
-		// context has already ended (RoundTrip itself closes pc if a request was
-		// already written on the wire before timeout/cancel).
+		// context has already ended. RoundTrip quarantines late response IDs.
 		if ctx.Err() != nil {
 			return nil, err
 		}
@@ -849,8 +854,7 @@ func (d *DoTCP) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 		}
 
 		// Do not retry or tear down a clean shared connection when the caller's
-		// context has already ended (RoundTrip itself closes pc if a request was
-		// already written on the wire before timeout/cancel).
+		// context has already ended. RoundTrip quarantines late response IDs.
 		if ctx.Err() != nil {
 			return nil, err
 		}
@@ -1355,6 +1359,7 @@ type pipelinedConn struct {
 
 	// pendingCount tracks in-flight requests for adaptive pool scaling.
 	pendingCount atomic.Int32
+	retiredCount atomic.Int32
 
 	// lifecycle
 	errMu     sync.Mutex
@@ -1388,7 +1393,10 @@ func (pc *pipelinedConn) closeWithErr(err error) {
 		close(pc.closed)
 
 		for i := range pc.pending {
-			if slot := pc.pending[i].Swap(nil); slot != nil {
+			if slot := pc.pending[i].Swap(nil); slot == retiredDNSQuery {
+				pc.retiredCount.Add(-1)
+				pc.idAlloc.Release(uint16(i))
+			} else if slot != nil {
 				slot.set(nil)
 			}
 		}
@@ -1430,6 +1438,11 @@ func (pc *pipelinedConn) readLoop() {
 
 		if respMsg.Id < dnsPipelineMaxIDs {
 			slot := pc.pending[respMsg.Id].Swap(nil)
+			if slot == retiredDNSQuery {
+				pc.retiredCount.Add(-1)
+				pc.idAlloc.Release(respMsg.Id)
+				continue
+			}
 			if slot == nil {
 				continue
 			}
@@ -1471,8 +1484,22 @@ func (pc *pipelinedConn) RoundTrip(ctx context.Context, data []byte) (*dnsmessag
 	}
 	pc.pendingCount.Add(1)
 
-	var responseDelivered bool
+	var responseDelivered, retired bool
 	defer func() {
+		remaining := pc.pendingCount.Add(-1)
+		if remaining == 0 && pc.retiredCount.Load() >= maxRetiredDNSQueries {
+			// Serialize retirement with the next writer. A request that already
+			// reached the wire must be allowed to finish.
+			pc.writeMu.Lock()
+			if pc.pendingCount.Load() == 0 {
+				pc.Close()
+			}
+			pc.writeMu.Unlock()
+		}
+		if retired {
+			// The sentinel owns the ID, while the outer defer recycles the slot.
+			return
+		}
 		switch {
 		case pc.pending[id].CompareAndSwap(slot, nil):
 			// Nobody claimed the slot; the outer defer recycles it.
@@ -1487,7 +1514,6 @@ func (pc *pipelinedConn) RoundTrip(ctx context.Context, data []byte) (*dnsmessag
 			setterRecycles = true
 		}
 		pc.idAlloc.Release(id)
-		pc.pendingCount.Add(-1)
 	}()
 
 	// Write request with pooled contiguous buffer to keep a single write path and avoid mutating caller input.
@@ -1516,7 +1542,10 @@ func (pc *pipelinedConn) RoundTrip(ctx context.Context, data []byte) (*dnsmessag
 		return nil, err
 	}
 	_ = pc.conn.SetWriteDeadline(deadline)
-	_, err = pc.conn.Write(buf)
+	n, err := pc.conn.Write(buf)
+	if err == nil && n != len(buf) {
+		err = io.ErrShortWrite
+	}
 	_ = pc.conn.SetWriteDeadline(time.Time{})
 	pc.writeMu.Unlock()
 
@@ -1532,10 +1561,11 @@ func (pc *pipelinedConn) RoundTrip(ctx context.Context, data []byte) (*dnsmessag
 	responseDelivered = err == nil
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			// Avoid stale-response cross-delivery after ID reuse.
-			// Once a request times out/cancels, late responses are no longer trustworthy
-			// for this transport-level pipeline, so we fail fast by recycling the connection.
-			pc.Close()
+			pc.retiredCount.Add(1)
+			retired = pc.pending[id].CompareAndSwap(slot, retiredDNSQuery)
+			if !retired {
+				pc.retiredCount.Add(-1)
+			}
 		}
 		return nil, err
 	}
