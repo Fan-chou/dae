@@ -78,7 +78,9 @@ func sendUDPv4RawDirect(data []byte, from, realTo netip.AddrPort, soMark uint32)
 }
 
 func sendUDPv4RawInDaeNetns(data []byte, from, realTo netip.AddrPort, soMark uint32) error {
-	return sendUDPv4RawDirect(data, from, realTo, soMark)
+	return withRawUDPNetns(func() error {
+		return sendUDPv4RawDirect(data, from, realTo, soMark)
+	})
 }
 
 func sendUDPv6RawDirect(data []byte, from, realTo netip.AddrPort, soMark uint32) error {
@@ -131,11 +133,19 @@ func sendUDPv6RawDirect(data []byte, from, realTo netip.AddrPort, soMark uint32)
 }
 
 func sendUDPv6RawInDaeNetns(data []byte, from, realTo netip.AddrPort, soMark uint32) error {
-	// This path is called from the dataplane hot path where caller is already
-	// in dae netns (see run loop in cmd/run.go). Avoid nested netns switching:
-	// re-entering WithRequired here can temporarily flip thread netns and break
-	// packet handling continuity under concurrent traffic.
-	return sendUDPv6RawDirect(data, from, realTo, soMark)
+	return withRawUDPNetns(func() error {
+		return sendUDPv6RawDirect(data, from, realTo, soMark)
+	})
+}
+
+// Reply senders run in their own goroutines. Create the raw socket in the
+// same namespace as the Anyfrom socket it replaces.
+func withRawUDPNetns(send func() error) error {
+	ns := GetDaeNetns()
+	if ns == nil {
+		return fmt.Errorf("raw UDP fallback: dae netns not initialized")
+	}
+	return ns.WithRequired("send raw UDP fallback", send)
 }
 
 func udp4Checksum(src, dst netip.Addr, udp []byte) uint16 {
@@ -147,7 +157,7 @@ func udp4Checksum(src, dst netip.Addr, udp []byte) uint16 {
 	pseudo[9] = unix.IPPROTO_UDP
 	binary.BigEndian.PutUint16(pseudo[10:12], uint16(len(udp)))
 	copy(pseudo[12:], udp)
-	return internetChecksum(pseudo)
+	return udpWireChecksum(pseudo)
 }
 
 func udp6Checksum(src, dst netip.Addr, udp []byte) uint16 {
@@ -159,7 +169,15 @@ func udp6Checksum(src, dst netip.Addr, udp []byte) uint16 {
 	binary.BigEndian.PutUint32(pseudo[32:36], uint32(len(udp)))
 	pseudo[39] = unix.IPPROTO_UDP
 	copy(pseudo[40:], udp)
-	return internetChecksum(pseudo)
+	return udpWireChecksum(pseudo)
+}
+
+// UDP reserves a zero wire checksum for absence of a checksum.
+func udpWireChecksum(data []byte) uint16 {
+	if sum := internetChecksum(data); sum != 0 {
+		return sum
+	}
+	return 0xffff
 }
 
 func internetChecksum(data []byte) uint16 {

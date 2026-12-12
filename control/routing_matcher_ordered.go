@@ -170,6 +170,9 @@ func (m *RoutingMatcher) matchOrderedFakeIPWithRule(facts routingMatcherFacts, r
 	}
 	must := false
 	for _, r := range m.orderedRules {
+		if r.action.outbound == consts.OutboundControlPlaneRouting {
+			continue
+		}
 		hit, err := eval(r.expr)
 		if err != nil {
 			return 0, 0, false, real, UnknownRuleMatchIndex, err

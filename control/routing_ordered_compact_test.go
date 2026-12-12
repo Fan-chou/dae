@@ -76,9 +76,10 @@ func TestNoResolveNativeProviderRepeatedPredicate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := rules[0].String(false, true, false) + "\nfallback: direct"
+	// Native providers store CompiledExpr in memory. String drops it.
+	m := testMatcherFromRules(t, rules, "direct", []string{"A"})
 	for _, proto := range []consts.L4ProtoType{consts.L4ProtoType_TCP, consts.L4ProtoType_UDP} {
-		out, calls := orderedTestRoute(t, body, "203.0.113.9", proto)
+		out, calls := orderedRouteWithMatcher(t, m, "203.0.113.9", proto)
 		if out != consts.OutboundUserDefinedMin || calls != 1 {
 			t.Fatalf("later no-resolve lost: out=%d lookups=%d", out, calls)
 		}

@@ -81,6 +81,7 @@ type udpPassivePinState struct {
 
 type UdpEndpoint struct {
 	replyStage  atomic.Int32
+	prepared    atomic.Bool
 	crossFamily *UDPCrossFamilyStore
 	conn        netproxy.PacketConn
 	// writeBatch, when non-nil, aggregates outgoing datagrams and flushes
@@ -88,7 +89,6 @@ type UdpEndpoint struct {
 	// e.g. sendmmsg on direct UDP). See udp_write_batch.go.
 	writeBatch                      *udpWriteBatchAggregator
 	replyDrought                    *udpReplyDroughtFlow // belongs to the creating generation
-	prepared                        atomic.Bool
 	rebuildPeers                    atomic.Pointer[udpRebuildPeers]
 	rebuildLifecycleMu              sync.Mutex // retirement versus recovery publication only
 	rebuildLineage, rebuildRevision uint64     // immutable before adoption
@@ -157,8 +157,8 @@ type UdpEndpoint struct {
 	routingMu         sync.RWMutex
 	routingCacheDst   netip.AddrPort
 	routingCacheProto uint8
-	routingCache      bpfRoutingResult
 	hasRoutingCache   bool
+	routingCache      bpfRoutingResult
 
 	lAddr netip.AddrPort
 	// respConn is a cached Anyfrom socket used to send responses back to the client.
@@ -185,6 +185,7 @@ type UdpEndpoint struct {
 
 	softErrorCount      int
 	writeSoftErrorCount atomic.Int32
+	pmtudHintsSent      atomic.Int32
 
 	// Transport-owned packet receiver ("push mode"): when the conn supports
 	// netproxy.PacketReceiver it delivers packets through handleReceivedPacket
@@ -213,12 +214,10 @@ type UdpEndpoint struct {
 	lifecycleProfile    UdpLifecycleProfile
 	// transportDone stores a <-chan struct{} once the transport lifecycle is
 	// indexed. atomic.Value avoids carrying a mutex in every endpoint.
-	transportDone  atomic.Value
-	sessionRuntime *UDPFlowRuntime
-	// Keep the established field layout unchanged on the ordinary packet path.
+	transportDone     atomic.Value
+	sessionRuntime    *UDPFlowRuntime
 	pinnedTarget      *udpPinnedTargetIdentity
 	pmtudHintLastNano atomic.Int64
-	pmtudHintsSent    atomic.Int32
 }
 
 // UdpEndpointKey is the pool key. Dst=0 for Full-Cone NAT, non-zero for

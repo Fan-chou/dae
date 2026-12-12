@@ -6,6 +6,7 @@
 package control
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"net/netip"
@@ -107,12 +108,12 @@ func TestPacketReceiverFailedRegistrationReadFromHandlerError(t *testing.T) {
 	require.Equal(t, int32(1), handled.Load())
 	require.Equal(t, int32(1), conn.closes.Load())
 	require.Equal(t, int32(1), drainReleases.Load())
-	require.Len(t, conn.readBuffers, packets+1, "queued and read-loop buffers must have exclusive ownership")
+	require.Len(t, conn.readBuffers, 1, "small queued replies must not retain the full receive area")
 	releasesMu.Lock()
 	defer releasesMu.Unlock()
 	require.Len(t, releases, packets+1)
-	for buf := range conn.readBuffers {
-		require.Equal(t, 1, releases[buf], "each queued or still-held read buffer must be released exactly once")
+	for _, count := range releases {
+		require.Equal(t, 1, count, "each queued or still-held read buffer must be released exactly once")
 	}
 }
 
@@ -229,4 +230,31 @@ func TestPacketReceiverCloseConcurrentHandlerError(t *testing.T) {
 			require.Equal(t, 1, conn.unregisterCount())
 		})
 	}
+}
+
+type largeReplyConn struct {
+	receiverConn
+	replies [][]byte
+}
+
+func (c *largeReplyConn) ReadFrom(buf []byte) (int, netip.AddrPort, error) {
+	if len(c.replies) == 0 {
+		return 0, netip.AddrPort{}, net.ErrClosed
+	}
+	next := c.replies[0]
+	c.replies = c.replies[1:]
+	return copy(buf, next), receiverTestFrom(), nil
+}
+
+func TestPullReaderPreservesDatagrams(t *testing.T) {
+	input := [][]byte{bytes.Repeat([]byte{1}, 4096), bytes.Repeat([]byte{2}, 65507), {}, bytes.Repeat([]byte{3}, 1500)}
+	conn := &largeReplyConn{replies: input}
+	var replies [][]byte
+	ue := &UdpEndpoint{conn: conn, poolKey: UdpEndpointKey{Dst: receiverTestFrom()},
+		handler: func(_ *UdpEndpoint, data []byte, _ netip.AddrPort) error {
+			replies = append(replies, append([]byte{}, data...))
+			return nil
+		}}
+	ue.startReadLoop()
+	require.Equal(t, input, replies)
 }

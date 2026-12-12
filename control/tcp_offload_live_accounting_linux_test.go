@@ -138,7 +138,7 @@ func TestTCPOffloadFirstByteConfirmedByLiveReportNotAtClose(t *testing.T) {
 	defer g.Close()
 	nt := dialer.NetworkType{L4Proto: consts.L4ProtoStr_TCP, IpVersion: consts.IpVersionStr_4}
 	for range 3 {
-		other.ObserveHandshake(&nt, time.Millisecond)
+		other.ObserveHandshake(&nt, 20*time.Millisecond)
 	}
 	if !other.ObserveTTFB(&nt, 4*time.Second) {
 		t.Fatal("fixture: a lifetime-sized TTFB must classify as slow")

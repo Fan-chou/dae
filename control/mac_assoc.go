@@ -7,6 +7,7 @@ package control
 
 import (
 	"net/netip"
+	"strings"
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/pkg/trie"
@@ -55,6 +56,12 @@ func mac6FromRoutedMac(mac [16]uint8) [6]byte {
 	var out [6]byte
 	copy(out[:], mac[10:])
 	return out
+}
+
+// AdminKernelConnections needs both directions of the learned association,
+// even when the routing policy contains no MAC predicates.
+func needsMacAssoc(snapshot *routingKernspaceSnapshot, listen, secret string) bool {
+	return (strings.TrimSpace(listen) != "" && strings.TrimSpace(secret) != "") || rulesUseMacAssoc(snapshot)
 }
 
 func rulesUseMacAssoc(snapshot *routingKernspaceSnapshot) bool {

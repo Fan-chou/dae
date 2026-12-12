@@ -637,6 +637,10 @@ func (m *RoutingMatcher) matchFactsDeferringDestIPWithRule(facts routingMatcherF
 			subrule = fakeIPKleeneFalse
 		}
 		if outbound&consts.OutboundLogicalMask != consts.OutboundLogicalMask {
+			if outbound == consts.OutboundControlPlaneRouting {
+				rule = fakeIPKleeneTrue
+				continue
+			}
 			if outbound == consts.OutboundMustRules {
 				switch rule {
 				case fakeIPKleeneUnknown:

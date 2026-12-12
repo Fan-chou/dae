@@ -14,6 +14,11 @@ import (
 func orderedTestRoute(t *testing.T, body string, resolveIP string, network consts.L4ProtoType) (consts.OutboundIndex, int) {
 	t.Helper()
 	m := testFakeIPMatcher(t, body, []string{"A", "B", "C"})
+	return orderedRouteWithMatcher(t, m, resolveIP, network)
+}
+
+func orderedRouteWithMatcher(t *testing.T, m *RoutingMatcher, resolveIP string, network consts.L4ProtoType) (consts.OutboundIndex, int) {
+	t.Helper()
 	facts, err := m.newFacts(netip.MustParseAddr("192.0.2.10").As16(), netip.MustParseAddr("28.0.0.1").As16(), 40000, 443, consts.IpVersion_4, network, "test.example", [16]byte{}, 0, [16]byte{})
 	if err != nil {
 		t.Fatal(err)

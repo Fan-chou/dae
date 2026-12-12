@@ -17,7 +17,8 @@ func TestRouteDialKeepsSlowSuccessfulConnection(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()
-	d := newDelayedTestEndpointDialer(20*time.Millisecond, client)
+	const slowDial = 200 * time.Millisecond
+	d := newDelayedTestEndpointDialer(slowDial, client)
 	other := newTestEndpointDialer()
 	defer d.Close()
 	defer other.Close()
@@ -25,9 +26,9 @@ func TestRouteDialKeepsSlowSuccessfulConnection(t *testing.T) {
 	defer g.Close()
 	nt := &componentdialer.NetworkType{L4Proto: consts.L4ProtoStr_TCP, IpVersion: consts.IpVersionStr_4}
 	for range 3 {
-		d.ObserveHandshake(nt, time.Millisecond)
+		d.ObserveHandshake(nt, 20*time.Millisecond)
 	}
-	if !d.ObserveTTFB(nt, 20*time.Millisecond) {
+	if !d.ObserveTTFB(nt, slowDial) {
 		t.Fatal("fixture must classify handshake duration as slow")
 	}
 	g.PinSite("example.com", d, false)

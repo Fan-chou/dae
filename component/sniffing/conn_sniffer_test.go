@@ -35,21 +35,11 @@ func (r *splitReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// TestSnifferDataReadyReopenAfterNeedMore guards the dataReady/Once pairing
-// across multi-round stream sniffing. SniffTcp's loop reads fragment by
-// fragment: readStreamOnce closes the current dataReady as soon as a round's
-// data arrives, then ErrNeedMore (incomplete TLS record) installs a fresh
-// dataReady channel. The fresh channel's Once must be reset too, otherwise
-// closeDataReady never closes it and TakeRelayPrefix logs an
-// abnormal-sniff-state warning on every multi-round connection.
-func TestSnifferDataReadyReopenAfterNeedMore(t *testing.T) {
-	s := &Sniffer{}
-	s.reset(true, &splitReader{data: tlsStreamWindowsOdinGame}, nil, nil, 2*time.Second)
+func TestSnifferDataReadyAfterNeedMore(t *testing.T) {
+	s := NewStreamSniffer(&splitReader{data: tlsStreamWindowsOdinGame}, 2*time.Second)
 	defer func() { _ = s.Close() }()
 
-	// SniffTcp loops internally across both fragments and succeeds. After
-	// the loop the current dataReady (the one rebuilt on ErrNeedMore) must
-	// be closed; without the Once reset it stays open forever.
+	// SniffTcp loops internally across both fragments and succeeds. Relay can now read the prefix.
 	domain, err := s.SniffTcp()
 	if err != nil {
 		t.Fatalf("multi-round sniff: unexpected error: %v", err)
@@ -243,5 +233,103 @@ func TestConnSnifferAsyncLingeringReaderDoesNotRaceRelay(t *testing.T) {
 	var dst bytes.Buffer
 	if n, wErr := cs.WriteTo(&dst); n != 0 || !errors.Is(wErr, context.DeadlineExceeded) {
 		t.Fatalf("WriteTo = (%d, %v), want (0, DeadlineExceeded)", n, wErr)
+	}
+}
+
+func TestTCPInspectionBoundAndReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input []byte
+		ok    bool
+	}{
+		{"exact", inspectionHTTP(maxTCPInspectionBytes + 2), true},
+		{"over", inspectionHTTP(maxTCPInspectionBytes + 3), false},
+		{"tls", append([]byte{22, 3, 3, 0xff, 0xff}, make([]byte, 65535)...), false},
+	} {
+		for _, async := range []bool{false, true} {
+			t.Run(tc.name+map[bool]string{true: "Async", false: "Deadline"}[async], func(t *testing.T) {
+				c := &inspectionConn{chunk: 3011}
+				c.input.Reset(tc.input)
+				var r io.Reader = c
+				if async {
+					r = &c.input
+				}
+				s := NewStreamSniffer(r, time.Second)
+				defer s.Close()
+				s.buf.Grow(128 << 10) // oversized pooled buffers must not bypass the cap
+				host, err := s.SniffTcp()
+				if tc.ok && (err != nil || host != "example.com") || !tc.ok && !errors.Is(err, ErrNotApplicable) {
+					t.Fatalf("host=%q err=%v", host, err)
+				}
+				if s.buf.Len() != maxTCPInspectionBytes {
+					t.Fatalf("inspected %d", s.buf.Len())
+				}
+				got, err := io.ReadAll(s)
+				if err != nil || !bytes.Equal(tc.input, got) {
+					t.Fatalf("replayed %d/%d err=%v", len(got), len(tc.input), err)
+				}
+			})
+		}
+	}
+}
+
+type blockedPrefixWriter struct{ entered, release chan struct{} }
+
+func (w blockedPrefixWriter) Write(p []byte) (int, error) {
+	close(w.entered)
+	<-w.release
+	return len(p), io.ErrClosedPipe
+}
+
+func TestConnSnifferCloseWhileWritingPrefix(t *testing.T) {
+	c := &inspectionConn{}
+	c.input.Reset(inspectionHTTP(256))
+	s := NewConnSniffer(c, time.Second)
+	if _, err := s.SniffTcp(); err != nil {
+		t.Fatal(err)
+	}
+	w := blockedPrefixWriter{make(chan struct{}), make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { _, err := s.WriteTo(w); done <- err }()
+	<-w.entered
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(time.Second):
+		t.Error("Close blocked on destination write")
+	}
+	close(w.release)
+	if err := <-done; !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal(err)
+	}
+}
+
+type blockingSniffReader struct{ entered, release chan struct{} }
+
+func (r blockingSniffReader) Read([]byte) (int, error) {
+	close(r.entered)
+	<-r.release
+	return 0, io.EOF
+}
+
+func TestTCPInspectionCloseDuringAsyncRead(t *testing.T) {
+	r := blockingSniffReader{make(chan struct{}), make(chan struct{})}
+	defer close(r.release)
+	s := NewStreamSniffer(r, time.Minute)
+	done := make(chan error, 1)
+	go func() { _, err := s.SniffTcp(); done <- err }()
+	<-r.entered
+	go s.Close()
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("sniff error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not cancel the outstanding sniff")
 	}
 }

@@ -241,7 +241,10 @@ func compileFakeIPRules(matches []compiledRoutingMatch) []fakeIPRule {
 		if match.outbound&consts.OutboundLogicalMask == consts.OutboundLogicalMask {
 			continue
 		}
-		if hasDomain || match.outbound == consts.OutboundMustRules || match.matchType == consts.MatchType_Fallback {
+		// must_rules only changes the traffic matcher's DNS redirect flag.
+		// Neither it nor a kernel sniff punt selects a proxy destination.
+		if (hasDomain || match.matchType == consts.MatchType_Fallback) &&
+			match.outbound != consts.OutboundMustRules && match.outbound != consts.OutboundControlPlaneRouting {
 			rules = append(rules, fakeIPRule{start, i + 1})
 		}
 		start, hasDomain = i+1, false
@@ -499,10 +502,6 @@ func (f *fakeIPEligibilityFacts) walkOutcome(rules []fakeIPRule, dest netip.Addr
 	m := f.matcher
 	for _, rule := range rules {
 		action := m.compiledMatches[rule.end-1]
-		// These actions were unconditional in the original DNS-time evaluator.
-		if action.outbound == consts.OutboundMustRules {
-			return consts.OutboundDirect, false
-		}
 		if action.matchType == consts.MatchType_Fallback {
 			return action.outbound, false
 		}

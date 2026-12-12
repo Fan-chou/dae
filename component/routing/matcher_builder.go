@@ -65,6 +65,19 @@ func (b *RulesBuilder) Apply(rules []*config_parser.RoutingRule) (err error) {
 				return fmt.Errorf("unknown function: %v", f.Name)
 			}
 			paramValueGroups, keyOrder := groupParamValuesByKey(f.Params)
+			if len(keyOrder) == 0 {
+				// An attribute filter can expand to an empty set. Emit one
+				// empty matcher so negation, the final action and ordered
+				// evaluation IDs survive lowering, even at the end of an AND.
+				switch f.Name {
+				case consts.Function_Domain, consts.Function_QName:
+					keyOrder = []string{string(consts.RoutingDomainKey_Full)}
+				case consts.Function_Ip, consts.Function_SourceIp, "ip_no_resolve":
+					keyOrder = []string{""}
+				default:
+					return fmt.Errorf("empty parameter list for %s", f.Name)
+				}
+			}
 			for jMatchSet, key := range keyOrder {
 				paramValueGroup := paramValueGroups[key]
 				// Preprocess the outbound.

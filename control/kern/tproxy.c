@@ -785,6 +785,10 @@ struct conn_state {
 	// TCP state. UDP entries leave this as TCP_STATE_ACTIVE.
 	__u8 state;
 
+	// Use the existing alignment gap before last_seen_ns. Slots can be
+	// reused while an idle UDP decision is still cached.
+	__u32 udp_policy_epoch;
+
 	// Last seen timestamp in nanoseconds (bpf_ktime_get_ns()).
 	// Userspace janitor periodically cleans up expired entries by protocol.
 	__u64 last_seen_ns;
@@ -3020,6 +3024,45 @@ redirect_lan_packet_to_control_plane(struct __sk_buff *skb, __u32 link_h_len,
 	return redirect_to_control_plane_ingress();
 }
 
+static __always_inline __u64 udp_policy_epoch(__u8 encoded_slot)
+{
+	__u32 slot = (__u32)encoded_slot - 1;
+
+	if (slot >= ROUTING_EPOCH_SLOT_NUM)
+		return ~0ULL;
+
+	__u64 *epoch = bpf_map_lookup_elem(&routing_epoch_map, &slot);
+
+	return epoch ? *epoch : ~0ULL;
+}
+
+static __always_inline bool udp_cached_route_valid(const struct conn_state *state)
+{
+	__u8 out = state->meta.data.outbound;
+
+	// Proxied flows are pinned to a userspace owner across reloads.
+	if (out != OUTBOUND_DIRECT && out != OUTBOUND_BLOCK)
+		return true;
+
+	__u32 *active = bpf_map_lookup_elem(&active_routing_epoch_map, &zero_key);
+	__u8 slot = state->routing_epoch_slot;
+
+	// Compare at full width. Beyond the stored 32-bit range, recompute
+	// instead of allowing a wrapped epoch to match an older decision.
+	return active && slot && slot == routing_epoch_slot_encode(*active) &&
+	       state->datapath_generation == PARAM.datapath_generation &&
+	       state->udp_policy_epoch == udp_policy_epoch(slot);
+}
+
+static __always_inline void stamp_udp_route(struct conn_state *state,
+					     __u8 slot, __u8 outbound)
+{
+	state->routing_epoch_slot = slot;
+	state->udp_policy_epoch = (outbound == OUTBOUND_DIRECT ||
+				   outbound == OUTBOUND_BLOCK) ?
+				  (__u32)udp_policy_epoch(slot) : 0;
+}
+
 static __noinline int do_tproxy_lan_ingress(struct __sk_buff *skb, __u32 link_h_len)
 {
 	// Per-CPU scratch to stay under 512-byte stack limit.
@@ -3159,7 +3202,7 @@ lan_new_flow_route:;
 
 			// Fast path: Use cached routing if available
 			if (udp_state && udp_state->meta.data.has_routing &&
-			    !dest_is_fakeip) {
+			    !dest_is_fakeip && udp_cached_route_valid(udp_state)) {
 				// Load routing from conn state - skip expensive route() call!
 				__u8 outbound = udp_state->meta.data.outbound;
 				__u32 mark = udp_state->meta.data.mark;
@@ -3283,7 +3326,7 @@ lan_new_flow_route:;
 	} else if (pkt->l4proto == IPPROTO_UDP && udp_state) {
 		// Directly update the UDP conn state we already looked up
 		__builtin_memcpy(udp_state->mac, pkt->ethh.h_source, 6);
-		udp_state->routing_epoch_slot = routing_epoch_slot;
+		stamp_udp_route(udp_state, routing_epoch_slot, outbound);
 		udp_state->datapath_generation = PARAM.datapath_generation;
 		union routing_meta _m = build_routing_meta(outbound, mark, must,
 							    pkt->tuples.dscp);
@@ -3703,17 +3746,6 @@ do_tproxy_wan_egress_tcp(struct __sk_buff *skb, __u32 link_h_len,
 	return redirect_to_control_plane_egress();
 }
 
-static __always_inline __u8 active_routing_epoch_slot_encoded(void)
-{
-	__u32 active_slot = 0;
-	__u32 *active_slot_ptr =
-		bpf_map_lookup_elem(&active_routing_epoch_map, &zero_key);
-
-	if (active_slot_ptr)
-		active_slot = *active_slot_ptr;
-	return routing_epoch_slot_encode(active_slot);
-}
-
 static __noinline int
 do_tproxy_wan_egress_udp(struct __sk_buff *skb, __u32 link_h_len,
 			 struct tuples *tuples, struct ethhdr *ethh,
@@ -3755,40 +3787,21 @@ do_tproxy_wan_egress_udp(struct __sk_buff *skb, __u32 link_h_len,
 		if (udp_conn_state && udp_conn_state->is_wan_ingress_direction)
 			return DAE_TC_CONTINUE;
 
-		if (udp_conn_state && udp_conn_state->meta.data.has_routing) {
-			__u8 cached_outbound =
-				udp_conn_state->meta.data.outbound;
-			bool epoch_ok = true;
-
-			/* Direct/block flows have no userspace pin, so validate
-			 * against the active routing epoch slot to avoid using
-			 * stale direct decisions across hot reloads.
-			 */
-			if (cached_outbound == OUTBOUND_DIRECT ||
-			    cached_outbound == OUTBOUND_BLOCK) {
-				__u8 active_slot =
-					active_routing_epoch_slot_encoded();
-
-				epoch_ok = active_slot !=
-					   ROUTING_EPOCH_SLOT_UNKNOWN &&
-					   udp_conn_state->routing_epoch_slot ==
-					   active_slot;
-			}
-			if (epoch_ok) {
-				outbound = cached_outbound;
-				mark = udp_conn_state->meta.data.mark;
-				must = udp_conn_state->meta.data.must;
-				__builtin_memcpy(mac, udp_conn_state->mac, 6);
-				handoff_pname =
-					(const char *)udp_conn_state->pname;
-				handoff_pid = udp_conn_state->pid;
-				routing_epoch_slot = routing_epoch_slot_sanitize(
-					udp_conn_state->routing_epoch_slot);
-				datapath_generation =
-					udp_conn_state->datapath_generation;
-				cached_routing = true;
-				goto fast_path_skip_routing;
-			}
+		if (udp_conn_state && udp_conn_state->meta.data.has_routing &&
+		    udp_cached_route_valid(udp_conn_state)) {
+			outbound = udp_conn_state->meta.data.outbound;
+			mark = udp_conn_state->meta.data.mark;
+			must = udp_conn_state->meta.data.must;
+			__builtin_memcpy(mac, udp_conn_state->mac, 6);
+			handoff_pname =
+				(const char *)udp_conn_state->pname;
+			handoff_pid = udp_conn_state->pid;
+			routing_epoch_slot = routing_epoch_slot_sanitize(
+				udp_conn_state->routing_epoch_slot);
+			datapath_generation =
+				udp_conn_state->datapath_generation;
+			cached_routing = true;
+			goto fast_path_skip_routing;
 		}
 	}
 
@@ -3845,7 +3858,7 @@ fast_path_skip_routing:
 					 TASK_COMM_LEN);
 			udp_conn_state->pid = 0;
 		}
-		udp_conn_state->routing_epoch_slot = routing_epoch_slot;
+		stamp_udp_route(udp_conn_state, routing_epoch_slot, outbound);
 		udp_conn_state->datapath_generation = datapath_generation;
 		union routing_meta _m = build_routing_meta(outbound,
 						   mark,

@@ -18,7 +18,7 @@ import (
 
 const lanIngressHostUDPPort = 54321
 
-func loadMarkAHLanUDPObjects(t *testing.T) *bpftestObjects {
+func loadMarkAHLanUDPObjects(t testing.TB) *bpftestObjects {
 	t.Helper()
 
 	obj := &bpftestObjects{}

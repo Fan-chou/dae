@@ -1000,7 +1000,7 @@ func NewControlPlaneWithContextOptions(
 		autoConfigKernelParameter:     global.AutoConfigKernelParameter,
 		routingKernspaceSnapshot:      kernspaceSnapshot,
 		preparedDatapathCommit:        buildOpts.DelayDatapathCommit,
-		usesMacAssoc:                  rulesUseMacAssoc(kernspaceSnapshot),
+		usesMacAssoc:                  needsMacAssoc(kernspaceSnapshot, global.AdminListen, global.AdminSecret),
 		sharedBpfReload:               sharedBpfReload,
 		semanticRefactorFeatures:      refactorFeatures,
 		pendingDnsReloadCache:         dnsCache,

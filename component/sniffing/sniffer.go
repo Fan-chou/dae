@@ -19,15 +19,11 @@ import (
 	"github.com/daeuniverse/outbound/pool/bytes"
 )
 
-// readResult carries the outcome of a single async stream read. It is reused
-// across reads through s.readResultCh to avoid per-call channel allocation.
-type readResult struct {
-	n   int64
-	err error
-}
+// Limit inspection only. Relay drains the prefix and then reads the original stream.
+const maxTCPInspectionBytes = 32 << 10
 
 // Sniffer instances are not recycled through a sync.Pool: they embed sync.Once
-// and sync.RWMutex and callers (such as ConnSniffer and concurrent Read/Close
+// and sync.Mutex and callers (such as ConnSniffer and concurrent Read/Close
 // paths) may retain a *Sniffer across Close. The large payload buffers (s.buf
 // and quicPlaintexts) are still pooled individually.
 
@@ -38,19 +34,16 @@ type Sniffer struct {
 	conn      net.Conn
 	dataReady chan struct{}
 	// dataReadyOnce guarantees a single close of dataReady across all
-	// producers (async reader, AppendData, Sniff, Close).
+	// producers (SniffTcp, SniffUdp, Close).
 	dataReadyOnce sync.Once
 	dataError     error
 
 	// Common
 	sniffed      string
 	buf          *bytes.Buffer
-	readMu       sync.RWMutex
+	readMu       sync.Mutex
 	streamReadMu sync.Mutex
-	ctxOnce      sync.Once
 	closeMu      sync.Once
-	ctx          context.Context
-	cancel       func()
 	deadline     time.Time
 
 	// Packet
@@ -60,78 +53,31 @@ type Sniffer struct {
 	quicReasm      quicutils.CryptoReassembly
 	quicPlaintexts []pool.PB
 
-	// Async read reuse (stream path). readResultCh is allocated lazily on the
-	// first async read and reused across reads on the normal completion path
-	// (recreated on timeout). readerLingering is set only on the timeout path
-	// where the reader goroutine may outlive Close; such sniffers are dropped
-	// instead of recycled to avoid use-after-pool-put of the bytes.Buffer.
-	readResultCh    chan readResult
+	// Created only for readers without deadline support. After a timeout
+	// only the outstanding goroutine owns the buffer until its read ends.
+	asyncTimeout    <-chan time.Time
+	readResultCh    chan error
 	readerLingering bool
-}
-
-// reset initializes per-connection state and attaches a fresh pooled buffer.
-func (s *Sniffer) reset(stream bool, r io.Reader, conn net.Conn, data []byte, timeout time.Duration) {
-	s.stream = stream
-	s.r = r
-	s.conn = conn
-	s.dataReady = make(chan struct{})
-	s.dataReadyOnce = sync.Once{}
-	s.dataError = nil
-	s.sniffed = ""
-	s.buf = pool.GetBuffer()
-	s.ctxOnce = sync.Once{}
-	s.closeMu = sync.Once{}
-	s.ctx = nil
-	s.cancel = nil
-	s.deadline = time.Now().Add(timeout)
-	s.data = nil
-	s.needMore = false
-	s.quicReasm.Reset()
-	s.quicNextRead = 0
-	// quicPlaintexts is deliberately NOT released here: reset() runs on pool
-	// checkout, and every pooled sniffer reaches it only via Close (or
-	// CompactPacketState), which already Put each plaintext and cleared the
-	// slice under readMu. Releasing here as well would double-Put buffers, so
-	// reset() must never be used on a sniffer that was not closed first;
-	// the nil assignment is purely defensive.
-	s.quicPlaintexts = nil
-	// readResultCh is allocated lazily on the first async read so the common
-	// deadline-sync path (production TCP) pays no channel allocation here.
-	s.readResultCh = nil
-	s.readerLingering = false
-	if stream {
-		s.buf.Grow(AssumedTlsClientHelloMaxLength)
-		s.buf.Reset()
-	} else {
-		// Packet sniffer: always seed s.data with one entry (the buffer
-		// bytes), matching the original NewPacketSniffer. AppendData appends
-		// further entries; downstream replay/buffering relies on this initial
-		// sentinel even when the sniffer is created with no data yet.
-		if data != nil {
-			_, _ = s.buf.Write(data)
-		}
-		s.data = [][]byte{s.buf.Bytes()}
-	}
 }
 
 func NewStreamSniffer(r io.Reader, timeout time.Duration) *Sniffer {
 	conn, _ := r.(net.Conn)
-	s := &Sniffer{}
-	s.reset(true, r, conn, nil, timeout)
-	return s
+	buf := pool.GetBuffer()
+	buf.Grow(AssumedTlsClientHelloMaxLength)
+	return &Sniffer{
+		stream: true, r: r, conn: conn, buf: buf,
+		dataReady: make(chan struct{}), deadline: time.Now().Add(timeout),
+	}
 }
 
 func NewPacketSniffer(data []byte, timeout time.Duration) *Sniffer {
-	s := &Sniffer{}
-	s.reset(false, nil, nil, data, timeout)
-	return s
-}
-
-func (s *Sniffer) ensureAsyncContext() context.Context {
-	s.ctxOnce.Do(func() {
-		s.ctx, s.cancel = context.WithDeadline(context.Background(), s.deadline)
-	})
-	return s.ctx
+	buf := pool.GetBuffer()
+	_, _ = buf.Write(data)
+	// Packet replay expects an initial entry even for an empty datagram.
+	return &Sniffer{
+		buf: buf, data: [][]byte{buf.Bytes()},
+		dataReady: make(chan struct{}), deadline: time.Now().Add(timeout),
+	}
 }
 
 type sniff func() (d string, err error)
@@ -150,6 +96,15 @@ func sniffGroup(sniffs ...sniff) (d string, err error) {
 }
 
 var errReadDeadlineUnsupported = errors.New("read deadline unsupported")
+
+// ReadFromOnce can fill the entire pooled buffer, including a larger
+// allocation from a previous connection. Limit the reader before that read.
+func (s *Sniffer) inspectionReader() io.Reader {
+	if s.buf.Cap() <= maxTCPInspectionBytes && s.buf.Cap()-s.buf.Len() >= bytes.MinRead {
+		return s.r
+	}
+	return io.LimitReader(s.r, int64(maxTCPInspectionBytes-s.buf.Len()))
+}
 
 func (s *Sniffer) readStreamOnce() error {
 	s.dataError = nil
@@ -173,12 +128,10 @@ func (s *Sniffer) readStreamOnceWithReadDeadline() error {
 		_ = s.conn.SetReadDeadline(time.Time{})
 	}()
 
-	_, err := s.buf.ReadFromOnce(s.conn)
+	_, err := s.buf.ReadFromOnce(s.inspectionReader())
 	if err == nil {
-		s.closeDataReady()
 		return nil
 	}
-	s.closeDataReady()
 
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
@@ -194,76 +147,58 @@ func (s *Sniffer) readStreamOnceWithReadDeadline() error {
 }
 
 func (s *Sniffer) readStreamOnceAsync() error {
-	ctx := s.ensureAsyncContext()
-	// Allocate the result channel lazily on the first async read; reuse it on
-	// the normal completion path (the select below drains exactly one value)
-	// and replace it on timeout where the reader may still push a stale value.
 	if s.readResultCh == nil {
-		s.readResultCh = make(chan readResult, 1)
+		s.readResultCh = make(chan error, 1)
+		s.asyncTimeout = time.After(time.Until(s.deadline))
 	}
-	ch := s.readResultCh
-
-	buf := s.buf
-	r := s.r
-
-	// Single reader goroutine. Capture buf and r before spawning so Close
-	// setting s.buf = nil cannot race with the lingering goroutine's field read.
+	ch, buf, r := s.readResultCh, s.buf, s.inspectionReader()
 	go func() {
-		n, err := buf.ReadFromOnce(r)
-		ch <- readResult{n, err}
+		_, err := buf.ReadFromOnce(r)
+		ch <- err
 	}()
 
 	select {
-	case <-ctx.Done():
-		s.dataError = ctx.Err()
-		// The reader is still blocked on r and will outlive this call; mark it
-		// so Close drops the struct instead of recycling it (the reader holds
-		// a reference to the pooled bytes.Buffer).
-		s.readerLingering = true
-		// Replace the channel: the reader may still complete and push, or may
-		// never push when r ignores deadlines. A fresh channel is used for the
-		// next read so a stale/stuck push cannot corrupt it.
-		s.readResultCh = make(chan readResult, 1)
-		if s.conn != nil {
-			_ = s.conn.SetReadDeadline(time.Unix(1, 0))
-		}
-		s.closeDataReady()
-		if s.conn != nil {
-			_ = s.conn.SetReadDeadline(time.Time{})
-		}
-		return fmt.Errorf("%w: %w", ErrNotApplicable, context.DeadlineExceeded)
-	case rr := <-ch:
-		if rr.err != nil {
-			s.dataError = rr.err
-		}
-		s.closeDataReady()
-		if s.dataError != nil {
-			return s.dataError
-		}
+	case err := <-ch:
+		s.dataError = err
+		return err
+	case <-s.dataReady:
+		// Before SniffTcp returns, only Close can signal readiness.
+		s.dataError = net.ErrClosed
+	case <-s.asyncTimeout:
+		s.dataError = context.DeadlineExceeded
 	}
-	return nil
+	s.readerLingering = true
+	return fmt.Errorf("%w: %w", ErrNotApplicable, s.dataError)
 }
 
 func (s *Sniffer) SniffTcp() (d string, err error) {
-	if s.sniffed != "" {
-		return s.sniffed, nil
-	}
+	s.readMu.Lock()
+	var oerr error
+	// One readiness signal per stream. Readers must wait through all fragments.
 	defer func() {
 		if err == nil {
 			s.sniffed = d
-		}
-	}()
-	s.readMu.Lock()
-	defer s.readMu.Unlock()
-	var oerr error
-	defer func() {
-		if err != nil && oerr != nil {
+		} else if oerr != nil {
 			err = fmt.Errorf("%w: %w", oerr, err)
 		}
+		s.closeDataReady()
+		s.readMu.Unlock()
 	}()
+	if s.sniffed != "" {
+		return s.sniffed, nil
+	}
+	if s.buf == nil {
+		return "", net.ErrClosed
+	}
+	if s.readerLingering {
+		return "", s.dataError
+	}
 	for {
 		if s.stream {
 			bufLen := s.buf.Len()
+			if bufLen >= maxTCPInspectionBytes {
+				return "", ErrNotApplicable
+			}
 			if err := s.readStreamOnce(); err != nil {
 				return "", err
 			}
@@ -275,8 +210,6 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 				// routing fall back to the IP verdict.
 				return "", ErrNotFound
 			}
-		} else {
-			s.closeDataReady()
 		}
 
 		if s.buf.Len() == 0 {
@@ -288,16 +221,8 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 			s.SniffTls,
 			s.SniffHttp,
 		)
-		if errors.Is(err, ErrNeedMore) {
+		if s.stream && errors.Is(err, ErrNeedMore) {
 			oerr = err
-			// The previous dataReady was already closed by readStreamOnce
-			// when the round's data arrived. A fresh channel is needed for
-			// the next round, and its Once must be reset too: without it,
-			// the consumed Once would never close the fresh channel and
-			// TakeRelayPrefix would log an abnormal-sniff-state warning on
-			// every connection that needed more than one read round.
-			s.dataReady = make(chan struct{})
-			s.dataReadyOnce = sync.Once{}
 			continue
 		}
 		return d, err
@@ -308,6 +233,8 @@ func (s *Sniffer) SniffUdp() (d string, err error) {
 	if s == nil {
 		return "", ErrNotApplicable
 	}
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
 	if s.sniffed != "" {
 		return s.sniffed, nil
 	}
@@ -316,8 +243,6 @@ func (s *Sniffer) SniffUdp() (d string, err error) {
 			s.sniffed = d
 		}
 	}()
-	s.readMu.Lock()
-	defer s.readMu.Unlock()
 
 	if s.buf == nil {
 		// Closed by the packet-sniffer janitor while this UDP flow still
@@ -474,16 +399,13 @@ func (s *Sniffer) Read(p []byte) (n int, err error) {
 }
 
 // closeDataReady closes s.dataReady exactly once across all producers
-// (async reader, AppendData, Sniff, Close). It is safe to call concurrently.
+// (SniffTcp, SniffUdp, Close). It is safe to call concurrently.
 func (s *Sniffer) closeDataReady() {
 	s.dataReadyOnce.Do(func() { close(s.dataReady) })
 }
 
 func (s *Sniffer) Close() (err error) {
 	s.closeMu.Do(func() {
-		if s.cancel != nil {
-			s.cancel()
-		}
 		// Wake any reader blocked on dataReady (e.g. a packet sniffer whose
 		// connection closed before any data arrived) so relayCopyLoop can
 		// observe ErrClosed and exit instead of leaking the goroutine.

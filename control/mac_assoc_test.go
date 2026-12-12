@@ -43,3 +43,21 @@ func TestRulesUseMacAssoc(t *testing.T) {
 		t.Fatal("MatchType_SourceIpSetMatchMac must enable mac_assoc")
 	}
 }
+
+func TestAdminRequiresMacLearningWithoutRoutingPredicates(t *testing.T) {
+	for _, tc := range []struct {
+		listen, secret string
+		want           bool
+	}{
+		{"127.0.0.1:9999", "test", true},
+		{"127.0.0.1:9999", "  ", false},
+		{"", "test", false},
+	} {
+		if got := needsMacAssoc(nil, tc.listen, tc.secret); got != tc.want {
+			t.Errorf("listen=%q, want learning=%v", tc.listen, tc.want)
+		}
+	}
+	if !needsMacAssoc(&routingKernspaceSnapshot{rules: []bpfMatchSet{{Type: uint8(consts.MatchType_Mac)}}}, "", "") {
+		t.Fatal("disabled admin must not disable MAC routing")
+	}
+}

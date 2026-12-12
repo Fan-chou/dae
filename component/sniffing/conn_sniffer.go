@@ -6,6 +6,7 @@
 package sniffing
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -177,23 +178,40 @@ func (s *ConnSniffer) Close() (err error) {
 func (s *ConnSniffer) WriteTo(w io.Writer) (n int64, err error) {
 	// Flush buffered sniff data (e.g. TLS ClientHello already read).
 	if s.Sniffer != nil {
+		s.streamReadMu.Lock()
+		defer s.streamReadMu.Unlock()
 		s.readMu.Lock()
+		if s.buf == nil {
+			s.readMu.Unlock()
+			return 0, net.ErrClosed
+		}
 		if s.readerLingering {
 			dataErr := s.dataError
-			if dataErr == nil {
-				dataErr = context.DeadlineExceeded
-			}
 			s.readMu.Unlock()
 			return 0, dataErr
 		}
-		if s.buf != nil && s.buf.Len() > 0 {
-			n, err = s.buf.WriteTo(w)
-			s.readMu.Unlock()
-			if err != nil {
-				return n, err
+		// Close can return the pooled buffer while the destination is blocked.
+		// Keep a private prefix and advance only by the accepted byte count.
+		prefix := bytes.Clone(s.buf.Bytes())
+		dataErr := s.dataError
+		s.readMu.Unlock()
+		if len(prefix) != 0 {
+			written, writeErr := w.Write(prefix)
+			s.readMu.Lock()
+			if s.buf != nil {
+				s.buf.Next(written)
 			}
-		} else {
 			s.readMu.Unlock()
+			n = int64(written)
+			if writeErr != nil {
+				return n, writeErr
+			}
+			if written != len(prefix) {
+				return n, io.ErrShortWrite
+			}
+		}
+		if dataErr != nil {
+			return n, dataErr
 		}
 	}
 

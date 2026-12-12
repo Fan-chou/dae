@@ -160,7 +160,8 @@ type bpfConnState struct {
 	_                     structs.HostLayout
 	IsWanIngressDirection bool
 	State                 uint8
-	_                     [6]byte
+	_                     [2]byte
+	UdpPolicyEpoch        uint32
 	LastSeenNs            uint64
 	Meta                  struct {
 		_    structs.HostLayout

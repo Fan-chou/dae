@@ -265,11 +265,10 @@ func (ue *UdpEndpoint) startReadLoop() {
 	var senderStop chan struct{}
 	var senderDone chan struct{}
 
-	buf := pool.GetFullCap(consts.EthernetMtu)
+	// ReadFrom can silently truncate a datagram. Keep one full receive area
+	// per pull reader and queue only the bytes actually received.
+	buf := pool.Get(udpIngressMaxDatagramSize)
 	defer func() {
-		// The read loop owns exactly one buffer at a time: buf is replaced only
-		// after its ownership has been transferred to a reply consumer, so this
-		// is the single release point for whichever buffer is still held.
 		putUdpEndpointReplyData(buf)
 		if replyCh != nil {
 			close(replyCh)
@@ -325,22 +324,26 @@ func (ue *UdpEndpoint) startReadLoop() {
 		} else {
 			ue.markReplied(now.UnixNano())
 		}
-		// Dispatch reply asynchronously by transferring ownership of the current
-		// read buffer to the sender goroutine. This removes one per-packet copy
-		// from the hot reply path while keeping the same backpressure semantics.
-		reply := udpEndpointReply{data: buf[:n], from: from}
 		if replyCh == nil {
 			replyCh = make(chan *udpEndpointReply, udpEndpointReplyQueueSize)
 			senderStop = make(chan struct{})
 			senderDone = make(chan struct{})
 			go ue.replySender(replyCh, senderStop, senderDone, ue.retire)
 		}
-		queued := takeUdpEndpointReply(reply.data, reply.from)
+		// Transfer a large buffer directly. For a small reply a compact
+		// copy keeps the 256-entry queue from pinning 16 MiB per endpoint.
+		data := buf[:n]
+		if n <= 32<<10 {
+			data = pool.Get(max(n, 1))[:n]
+			copy(data, buf[:n])
+		} else {
+			buf = pool.Get(udpIngressMaxDatagramSize)
+		}
+		queued := takeUdpEndpointReply(data, from)
 		select {
 		case replyCh <- queued:
-			buf = pool.GetFullCap(consts.EthernetMtu)
 		case <-senderStop:
-			recycleUdpEndpointReply(queued, false)
+			recycleUdpEndpointReply(queued, true)
 			return
 		}
 	}

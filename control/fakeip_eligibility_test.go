@@ -27,7 +27,12 @@ func testFakeIPMatcher(t testing.TB, routingBody string, groups []string) *Routi
 	if err != nil {
 		t.Fatalf("config: %v", err)
 	}
-	program, err := routing.NewNormalizedProgram(conf.Routing.Rules, conf.Routing.Fallback, &routing.AliasOptimizer{})
+	return testMatcherFromRules(t, conf.Routing.Rules, conf.Routing.Fallback, groups)
+}
+
+func testMatcherFromRules(t testing.TB, rules []*config_parser.RoutingRule, fallback config.FunctionOrString, groups []string) *RoutingMatcher {
+	t.Helper()
+	program, err := routing.NewNormalizedProgram(rules, fallback, &routing.AliasOptimizer{})
 	if err != nil {
 		t.Fatalf("normalize: %v", err)
 	}
@@ -411,5 +416,74 @@ func BenchmarkFakeIPStoreLookBack(b *testing.B) {
 		if name, ok := store.LookBack(addr); !ok || name == "" {
 			b.Fatal("lookback miss")
 		}
+	}
+}
+
+func TestFakeIPEligibilityMustRulesContinues(t *testing.T) {
+	m := testFakeIPMatcher(t, `
+pname(mosdns) -> must_rules
+domain(suffix:example.com) -> must_rules
+domain(full:local.example.com) -> direct
+domain(suffix:example.com) -> Proxy
+fallback: direct
+`, []string{"Proxy"})
+	for domain, want := range map[string]FakeIPEligibility{
+		"www.example.com":   FakeIPEligibilityProxy,
+		"local.example.com": FakeIPEligibilityDirect,
+		"unlisted.test":     FakeIPEligibilityDirect,
+	} {
+		if got := m.FakeIPEligibility(domain, ipv4Ver()); got != want {
+			t.Errorf("%s: got %v want %v", domain, got, want)
+		}
+	}
+}
+
+func TestEmptyExpandedRoutingPredicate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		negate  bool
+		want443 consts.OutboundIndex
+	}{
+		{"domain", false, consts.OutboundBlock},
+		{"domain", true, consts.OutboundUserDefinedMin},
+		{"ip", false, consts.OutboundBlock},
+	} {
+		// Model a geosite attribute or IP set with no matching members.
+		program := &routing.NormalizedProgram{Rules: []*config_parser.RoutingRule{
+			{AndFunctions: []*config_parser.Function{
+				{Name: "port", Params: []*config_parser.Param{{Val: "443"}}},
+				{Name: tc.name, Not: tc.negate},
+			}, Outbound: config_parser.Function{Name: "Proxy"}},
+			{AndFunctions: []*config_parser.Function{{Name: "domain", Params: []*config_parser.Param{{Key: "full", Val: "example.com"}}}}, Outbound: config_parser.Function{Name: "block"}},
+		}, Fallback: "direct"}
+		builder, err := NewRoutingMatcherBuilderFromProgram(logrus.New(), program, map[string]uint8{"Proxy": 2, "block": 1, "direct": 0}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := builder.BuildUserspace()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for port, want := range map[uint16]consts.OutboundIndex{80: consts.OutboundBlock, 443: tc.want443} {
+			out, _, _, err := m.Match([16]byte{}, [16]byte{}, 12345, port, consts.IpVersion_4, consts.L4ProtoType_TCP, "example.com", [16]byte{}, 0, [16]byte{})
+			if err != nil || out != want {
+				t.Fatalf("%s negated=%t port=%d: got %v want %v err=%v", tc.name, tc.negate, port, out, want, err)
+			}
+		}
+	}
+}
+
+func TestFakeIPRoutingSkipsKernelPunt(t *testing.T) {
+	punt := compiledRoutingMatch{matchType: consts.MatchType_Port, portEnd: 65535, outbound: consts.OutboundControlPlaneRouting}
+	fallback := compiledRoutingMatch{matchType: consts.MatchType_Fallback, outbound: consts.OutboundBlock}
+	m := &RoutingMatcher{compiledMatches: []compiledRoutingMatch{punt, fallback}}
+	out, _, _, need, err := m.matchFactsDeferringDestIP(routingMatcherFacts{destPort: 443})
+	if err != nil || need || out != consts.OutboundBlock {
+		t.Fatalf("deferred: out=%v need=%v err=%v", out, need, err)
+	}
+	m.orderedRules = []orderedRoutingRule{{expr: &orderedRoutingExpr{op: "atom", indices: []int{0}}, action: punt}}
+	out, _, _, _, err = m.matchOrderedFakeIP(routingMatcherFacts{destPort: 443}, nil)
+	if err != nil || out != consts.OutboundBlock {
+		t.Fatalf("ordered: out=%v err=%v", out, err)
 	}
 }
