@@ -152,6 +152,11 @@ func (p *FakeIPPolicy) packedAnswer(qname string, qtype uint16) ([]byte, error) 
 
 	switch qtype {
 	case dnsmessage.TypeA, dnsmessage.TypeAAAA:
+		// NODATA publishes no address. Do not reserve an IPv4 owner or
+		// renew its lifetime for an AAAA query on an IPv4-only pool.
+		if qtype == dnsmessage.TypeAAAA && !p.inet6Enabled() {
+			break
+		}
 		v4, v6, err := p.assign(qname)
 		if err != nil {
 			return nil, err

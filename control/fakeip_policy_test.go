@@ -42,6 +42,23 @@ fallback: direct
 	if len(aaaa.Answer) != 0 {
 		t.Fatalf("AAAA answers = %v, want NODATA", aaaa.Answer)
 	}
+	if _, _, ok := store.Lookup("chatgpt.com."); ok || store.seq != 0 {
+		t.Fatal("AAAA NODATA allocated an IPv4 mapping")
+	}
+	for _, name := range []string{"one.chatgpt.com.", "two.chatgpt.com.", "three.chatgpt.com."} {
+		wire, err := dnsAAAAResponseMsg(name, "2001:db8::1").Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := p.PackedOrReal(name, dnsmessage.TypeAAAA, wire, netip.Addr{}, [6]byte{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg dnsmessage.Msg
+		if err := msg.Unpack(out); err != nil || len(msg.Answer) != 0 || store.seq != 0 {
+			t.Fatalf("AAAA %s: answers %v, WAL seq %d, err %v", name, msg.Answer, store.seq, err)
+		}
+	}
 
 	a := new(dnsmessage.Msg)
 	a.SetQuestion("chatgpt.com.", dnsmessage.TypeA)
