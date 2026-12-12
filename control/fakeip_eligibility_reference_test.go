@@ -155,10 +155,11 @@ func (m *RoutingMatcher) fakeIPEligibilityWalkReference(domain string, ipVersion
 	matches := m.compiledMatches
 	ruleVal := fakeIPKleeneTrue
 	subruleVal := fakeIPKleeneFalse
-	hasDomain := false
+	hasDomain, hasAddress := false, false
 	subruleHasDomain := false
 
 	for i, match := range matches {
+		hasAddress = hasAddress || fakeIPAddressPredicate(match.matchType)
 		raw, _ := m.fakeIPEvalKnownReference(match, i, domainBitmap, ipVersion, src, dest, mac)
 		subruleVal = fakeIPKleeneOr(subruleVal, raw)
 		if fakeIPMatchIsDomain(match.matchType) {
@@ -179,8 +180,9 @@ func (m *RoutingMatcher) fakeIPEligibilityWalkReference(domain string, ipVersion
 			subruleHasDomain = false
 		}
 		if outbound&consts.OutboundLogicalMask != consts.OutboundLogicalMask {
-			if outbound == consts.OutboundMustRules {
-				return FakeIPEligibilityDirect
+			if outbound == consts.OutboundMustRules || outbound == consts.OutboundControlPlaneRouting {
+				ruleVal, hasDomain, hasAddress = fakeIPKleeneTrue, false, false
+				continue
 			}
 			if match.matchType == consts.MatchType_Fallback {
 				if m.fakeIPOutboundIsProxy(outbound) {
@@ -188,9 +190,9 @@ func (m *RoutingMatcher) fakeIPEligibilityWalkReference(domain string, ipVersion
 				}
 				return FakeIPEligibilityDirect
 			}
-			if !hasDomain {
+			if !hasDomain && (!hasAddress || ruleVal == fakeIPKleeneUnknown) {
 				ruleVal = fakeIPKleeneTrue
-				hasDomain = false
+				hasDomain, hasAddress = false, false
 				continue
 			}
 			switch ruleVal {
@@ -203,7 +205,7 @@ func (m *RoutingMatcher) fakeIPEligibilityWalkReference(domain string, ipVersion
 				return FakeIPEligibilityDirect
 			}
 			ruleVal = fakeIPKleeneTrue
-			hasDomain = false
+			hasDomain, hasAddress = false, false
 		}
 	}
 	return FakeIPEligibilityDirect

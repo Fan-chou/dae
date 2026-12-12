@@ -6,7 +6,6 @@
 package control
 
 import (
-	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -197,19 +196,6 @@ func (p *FakeIPPolicy) inet6Enabled() bool {
 	return p != nil && p.store != nil && p.store.HasActiveInet6()
 }
 
-func (p *FakeIPPolicy) inet6CacheID() string {
-	if p == nil || p.store == nil {
-		return "off"
-	}
-	active, _ := p.store.Prefixes()
-	for _, prefix := range active {
-		if prefix.IsValid() && prefix.Addr().Is6() && !prefix.Addr().Is4In6() {
-			return prefix.String()
-		}
-	}
-	return "off"
-}
-
 func (p *FakeIPPolicy) Store() *FakeIPStore {
 	if p == nil {
 		return nil
@@ -249,11 +235,4 @@ func fakeIPMsgAddrs(msg *dnsmessage.Msg) []netip.Addr {
 		out = append(out, ip)
 	}
 	return out
-}
-
-func fakeIPDialRejected(store *FakeIPStore, addr netip.Addr) error {
-	if store == nil || !store.Contains(addr) {
-		return nil
-	}
-	return fmt.Errorf("refusing to dial FakeIP %s", addr)
 }

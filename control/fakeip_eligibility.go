@@ -231,23 +231,35 @@ func (m *RoutingMatcher) fakeIPLpmHitMac(lpmIndex uint32, mac [6]byte) bool {
 
 // fakeIPRule contains only rules relevant to the existing DNS-time policy.
 // The indices remain those of compiledMatches (and the domain bitmap).
-type fakeIPRule struct{ start, end int }
+type fakeIPRule struct {
+	start, end int
+	hasDomain  bool
+}
+
+func fakeIPAddressPredicate(typ consts.MatchType) bool {
+	switch typ {
+	case consts.MatchType_IpSet, consts.MatchType_SourceIpSet, consts.MatchType_SourceIpSetMatchMac, consts.MatchType_Mac:
+		return true
+	}
+	return false
+}
 
 func compileFakeIPRules(matches []compiledRoutingMatch) []fakeIPRule {
 	rules := make([]fakeIPRule, 0)
-	start, hasDomain := 0, false
+	start, hasDomain, hasAddress := 0, false, false
 	for i, match := range matches {
 		hasDomain = hasDomain || fakeIPMatchIsDomain(match.matchType)
+		hasAddress = hasAddress || fakeIPAddressPredicate(match.matchType)
 		if match.outbound&consts.OutboundLogicalMask == consts.OutboundLogicalMask {
 			continue
 		}
 		// must_rules only changes the traffic matcher's DNS redirect flag.
 		// Neither it nor a kernel sniff punt selects a proxy destination.
-		if (hasDomain || match.matchType == consts.MatchType_Fallback) &&
+		if (hasDomain || hasAddress || match.matchType == consts.MatchType_Fallback) &&
 			match.outbound != consts.OutboundMustRules && match.outbound != consts.OutboundControlPlaneRouting {
-			rules = append(rules, fakeIPRule{start, i + 1})
+			rules = append(rules, fakeIPRule{start, i + 1, hasDomain})
 		}
-		start, hasDomain = i+1, false
+		start, hasDomain, hasAddress = i+1, false, false
 	}
 	return rules
 }
@@ -390,10 +402,12 @@ func (f *fakeIPEligibilityFacts) evalKnown(match compiledRoutingMatch, index int
 }
 
 // FakeIPEligibility walks traffic routing with Kleene three-value first-match.
-// Rules without domain() are skipped. l4proto and dport/sport are FALSE
+// Address-only rules require known facts. l4proto and dport/sport are FALSE
 // (continue), except a port range covering 0-65535, which is TRUE.
 // DNS sip/mac are evaluated from this query when present. dest ip() uses real
-// A/AAAA answers when provided; missing dest stays UNKNOWN. Multiple dests:
+// A/AAAA answers. With no address, standalone address rules cannot
+// shadow a later domain rule. Mixed domain/IP predicates stay UNKNOWN.
+// Multiple dests:
 // any PROXY wins, all DIRECT is DIRECT, Direct+Unknown stays UNKNOWN (ShouldFake
 // only fakes PROXY). A hit user group follows the live selection leaf: direct/block
 // is DIRECT, a node is PROXY. Do not call Select() here.
@@ -520,6 +534,10 @@ func (f *fakeIPEligibilityFacts) walkOutcome(rules []fakeIPRule, dest netip.Addr
 		}
 		switch ruleVal {
 		case fakeIPKleeneUnknown:
+			// An unknown standalone address must not shadow a domain rule.
+			if !rule.hasDomain {
+				continue
+			}
 			return 0, true
 		case fakeIPKleeneTrue:
 			return action.outbound, false

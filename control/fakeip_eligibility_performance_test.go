@@ -57,13 +57,13 @@ func TestFakeIPEligibilityOptimizedMatchesReference(t *testing.T) {
 	}
 }
 
-func TestFakeIPEligibilitySkipsUnrelatedSourceRules(t *testing.T) {
+func TestFakeIPEligibilityStandaloneSourceMAC(t *testing.T) {
 	m := testFakeIPMatcher(t, `sip(match_mac: 192.168.124.129) -> direct
  domain(suffix: example.com) -> proxy
  fallback: direct`, []string{"proxy"})
-	m.lookupMacAssoc = func([6]byte) []string { t.Fatal("source-only rule must not look up MAC associations"); return nil }
+	m.lookupMacAssoc = func([6]byte) []string { return []string{fakeIPAddrBin(netip.MustParseAddr("192.168.124.129"))} }
 	got := m.FakeIPEligibilityFor("www.example.com", ipv4Ver(), netip.MustParseAddr("192.168.124.220"), [6]byte{1}, []netip.Addr{netip.MustParseAddr("203.0.113.1")})
-	if got != FakeIPEligibilityProxy {
+	if got != FakeIPEligibilityDirect {
 		t.Fatal(got)
 	}
 }
