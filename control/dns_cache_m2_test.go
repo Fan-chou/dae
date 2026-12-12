@@ -162,7 +162,7 @@ func TestRefreshExistingDnsCacheTTLRestoresNonZeroDecreasingTTL(t *testing.T) {
 	ctrl.storeDnsCache(key, old)
 
 	// Refresh TTL to 60s without changing IP.
-	ctrl.refreshExistingDnsCacheTTL(qname, dnsmessage.TypeA, 60)
+	ctrl.refreshExistingDnsCacheTTL(key, old, qname, dnsmessage.TypeA, 60)
 
 	q := new(dnsmessage.Msg)
 	q.SetQuestion(qname, dnsmessage.TypeA)

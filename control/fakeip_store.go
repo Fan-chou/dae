@@ -86,6 +86,12 @@ type fakeIPGeneration struct {
 	usedV6  map[uint32]struct{}
 }
 
+// Empty retired generations (including those from older snapshots) must not
+// claim addresses that the kernel prefix map no longer intercepts.
+func (g *fakeIPGeneration) hasMappings() bool {
+	return g != nil && (len(g.forward) != 0 || len(g.usedV4) != 0 || len(g.usedV6) != 0)
+}
+
 func newFakeIPGeneration(inet4, inet6 netip.Prefix) *fakeIPGeneration {
 	return &fakeIPGeneration{
 		inet4:   inet4,
@@ -325,7 +331,7 @@ func (s *FakeIPStore) Prefixes() (active []netip.Prefix, retired []netip.Prefix)
 		active = []netip.Prefix{s.active.inet4, s.active.inet6}
 	}
 	for _, gen := range s.retired {
-		if len(gen.usedV4)+len(gen.usedV6) == 0 && len(gen.forward) == 0 {
+		if !gen.hasMappings() {
 			continue
 		}
 		retired = append(retired, gen.inet4, gen.inet6)
@@ -354,7 +360,7 @@ func (s *FakeIPStore) prefixContainsLocked(addr netip.Addr) bool {
 		return true
 	}
 	for _, gen := range s.retired {
-		if gen.inet4.Contains(addr) || gen.inet6.Contains(addr) {
+		if (gen.inet4.Contains(addr) || gen.inet6.Contains(addr)) && gen.hasMappings() {
 			return true
 		}
 	}
@@ -662,7 +668,7 @@ func (s *FakeIPStore) applyRangesLocked(inet4, inet6 netip.Prefix, force bool) {
 }
 
 func (s *FakeIPStore) retireActiveGenerationLocked() {
-	if s.active == nil {
+	if !s.active.hasMappings() {
 		return
 	}
 	now := time.Now().Unix()
@@ -690,7 +696,7 @@ func (s *FakeIPStore) replaceActiveInet6Locked(inet6 netip.Prefix) {
 }
 
 func (s *FakeIPStore) parkInet6Locked(old6 netip.Prefix) {
-	if s.active == nil || !old6.IsValid() {
+	if s.active == nil || !old6.IsValid() || len(s.active.usedV6) == 0 {
 		return
 	}
 	parked := newFakeIPGeneration(netip.Prefix{}, old6)
@@ -707,7 +713,7 @@ func (s *FakeIPStore) adoptParkedInet6Locked(inet6 netip.Prefix) {
 	}
 	for i := len(s.retired) - 1; i >= 0; i-- {
 		gen := s.retired[i]
-		if gen == nil || gen.inet6 != inet6 || gen.inet4.IsValid() {
+		if !gen.hasMappings() || gen.inet6 != inet6 || gen.inet4.IsValid() {
 			continue
 		}
 		s.active.usedV6 = gen.usedV6
@@ -793,7 +799,7 @@ func (s *FakeIPStore) ensureActiveV6Locked(id fakeIPInternID) error {
 func (s *FakeIPStore) restoreMatchingRetiredLocked(inet4, inet6 netip.Prefix) {
 	for i := len(s.retired) - 1; i >= 0; i-- {
 		gen := s.retired[i]
-		if gen == nil || gen.inet4 != inet4 || gen.inet6 != inet6 {
+		if !gen.hasMappings() || gen.inet4 != inet4 || gen.inet6 != inet6 {
 			continue
 		}
 		s.active = gen
@@ -1876,10 +1882,10 @@ type fakeIPSnapshotData struct {
 }
 
 func (s *FakeIPStore) captureSnapshotLocked() fakeIPSnapshotData {
-	retired := make([]fakeIPPrefixPair, len(s.retired))
-	for i, gen := range s.retired {
-		if gen != nil {
-			retired[i] = fakeIPPrefixPair{inet4: gen.inet4, inet6: gen.inet6}
+	retired := make([]fakeIPPrefixPair, 0, len(s.retired))
+	for _, gen := range s.retired {
+		if gen.hasMappings() {
+			retired = append(retired, fakeIPPrefixPair{inet4: gen.inet4, inet6: gen.inet6})
 		}
 	}
 	live := make([]fakeIPRecord, 0, len(s.records))

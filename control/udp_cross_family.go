@@ -191,8 +191,14 @@ func (c *ControlPlane) validateUDPCrossFamilyPools() error {
 	a, r := c.udpCrossFamily.store.Prefixes()
 	peers := append(a, r...)
 	a, r = c.fakeIPStore().Prefixes()
+	dnsPools := append(a, r...)
+	// A prepared reload still sees the serving generation in the shared store.
+	// Check the pending ranges before commit, including against read-only aliases.
+	if c.pendingFakeIPRangeApply != nil {
+		dnsPools = append(dnsPools, c.fakeIPConfiguredInet4, c.fakeIPConfiguredInet6)
+	}
 	for _, peer := range peers {
-		for _, dns := range append(a, r...) {
+		for _, dns := range dnsPools {
 			if peer.Overlaps(dns) {
 				return fmt.Errorf("UDP peer mapping pool %s overlaps DNS FakeIP pool %s", peer, dns)
 			}

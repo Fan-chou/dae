@@ -169,6 +169,9 @@ func TestPreparedSharedBpfReloadRollbackPreservesKernelFakeIPLpmMap(t *testing.T
 	if err := m.Lookup(cidrToBpfLpmKey(netip.MustParsePrefix("198.19.0.7/32")), &val); !errors.Is(err, ebpf.ErrKeyNotExist) {
 		t.Fatalf("after post-commit rollback candidate prefix still in FakeipLpmMap: err=%v", err)
 	}
+	if store.Contains(netip.MustParseAddr("198.19.0.7")) {
+		t.Error("after post-commit rollback candidate prefix still claimed by FakeIPStore")
+	}
 	if got := getFailedQuicDcidCache(); got != liveCache {
 		t.Fatalf("after post-commit rollback failedQuicDcidCache = %p, want %p", got, liveCache)
 	}
@@ -266,6 +269,9 @@ func TestPreparedSharedBpfReloadRollbackPreservesKernelFakeIPLpmMap(t *testing.T
 		t.Fatal("CommitPreparedDatapath succeeded despite DNS FakeIP LPM Update failure")
 	}
 	activeAfterFail, _ := store.Prefixes()
+	if store.Contains(netip.MustParseAddr("198.20.0.10")) {
+		t.Errorf("failed candidate range still treated as FakeIP")
+	}
 	if len(activeAfterFail) == 0 || activeAfterFail[0] != candidateV4 {
 		t.Fatalf("FakeIPStore was not rolled back after LPM Update failure: got %v, want %s", activeAfterFail, candidateV4)
 	}

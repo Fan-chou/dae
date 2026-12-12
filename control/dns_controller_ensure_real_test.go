@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,7 +23,7 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-func newEnsureRealTestController(t *testing.T, store *FakeIPStore) *DnsController {
+func newEnsureRealTestController(t testing.TB, store *FakeIPStore) *DnsController {
 	t.Helper()
 	ctrl := newCorpusDnsController(t, &config.Dns{
 		Upstream: []config.KeyableString{"homedns:udp://192.0.2.53:53"},
@@ -60,7 +61,7 @@ func installEnsureRealCacheAt(ctrl *DnsController, cacheKey string, answers []dn
 	ctrl.storeDnsCache(cacheKey, cache)
 }
 
-func withStubDnsForwarder(t *testing.T, forward func(context.Context, []byte) (*dnsmessage.Msg, error)) {
+func withStubDnsForwarder(t testing.TB, forward func(context.Context, []byte) (*dnsmessage.Msg, error)) {
 	t.Helper()
 	original := dnsForwarderFactory
 	dnsForwarderFactory = func(*componentdns.Upstream, dialArgument, *logrus.Logger) (DnsForwarder, error) {
@@ -485,11 +486,125 @@ func TestEnsureRealAnswersSameIPsRefreshTTLRace(t *testing.T) {
 					return
 				default:
 				}
-				ctrl.refreshExistingDnsCacheTTL(qname, dnsmessage.TypeA, 60)
+				if v, ok := ctrl.dnsCache.Load(key); ok {
+					ctrl.refreshExistingDnsCacheTTL(key, v.(*DnsCache), qname, dnsmessage.TypeA, 60)
+				}
 			}
 		}()
 	}
 	time.Sleep(50 * time.Millisecond)
 	close(stop)
 	wg.Wait()
+}
+
+func ensureRealResponse(qname, target string) *dnsmessage.Msg {
+	msg := dnsAResponseMsg(qname, "203.0.113.10")
+	msg.Response = true
+	if target != "" {
+		msg.Answer[0].Header().Name = target
+		msg.Answer = append([]dnsmessage.RR{&dnsmessage.CNAME{
+			Hdr:    dnsmessage.RR_Header{Name: qname, Rrtype: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, Ttl: 60},
+			Target: target,
+		}}, msg.Answer...)
+	}
+	return msg
+}
+
+func BenchmarkEnsureRealAnswersRefresh(b *testing.B) {
+	const qname = "refresh.example."
+	for _, tc := range []struct{ name, first, second string }{
+		{"A", "", ""},
+		{"CNAME", "alias.example.", "alias.example."},
+		{"ChangingCNAME", "alias.example.", ""},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctrl := newEnsureRealTestController(b, nil)
+			first, second := tc.first, tc.second
+			withStubDnsForwarder(b, func(context.Context, []byte) (*dnsmessage.Msg, error) {
+				first, second = second, first
+				return ensureRealResponse(qname, first), nil
+			})
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := ctrl.queryAndMaybeStoreRealAnswers(b.Context(), qname, dnsmessage.TypeA); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestEnsureRealAnswersReplacesChangedCNAMEWithSameIP(t *testing.T) {
+	const qname = "name.example."
+	for _, tc := range []struct{ name, target string }{
+		{"direct", ""},
+		{"retargeted", "new.example."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newEnsureRealTestController(t, nil)
+			key := c.cacheKey(qname, dnsmessage.TypeA)
+			installEnsureRealCache(c, qname, dnsmessage.TypeA, ensureRealResponse(qname, "old.example.").Answer, -time.Minute)
+			withStubDnsForwarder(t, func(context.Context, []byte) (*dnsmessage.Msg, error) {
+				return ensureRealResponse(qname, tc.target), nil
+			})
+			if err := c.EnsureRealAnswers(t.Context(), qname, dnsmessage.TypeA); err != nil {
+				t.Fatal(err)
+			}
+			req := new(dnsmessage.Msg)
+			req.SetQuestion(qname, dnsmessage.TypeA)
+			wire, _ := c.LookupDnsRespCache_(req, key, false)
+			var got dnsmessage.Msg
+			if err := got.Unpack(wire); err != nil {
+				t.Fatal(err)
+			}
+			want := ensureRealResponse(qname, tc.target).Answer
+			if !slices.EqualFunc(got.Answer, want, dnsmessage.IsDuplicate) {
+				t.Fatalf("cached answer = %v, want %v", got.Answer, want)
+			}
+		})
+	}
+}
+
+func TestEnsureRealAnswersRenewsOnlySelectedUpstream(t *testing.T) {
+	const qname = "scoped.example."
+	c := newEnsureRealTestController(t, nil)
+	idx, upstream, err := c.runtime().routing.RequestSelect(t.Context(), qname, dnsmessage.TypeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := c.cacheKey(qname, dnsmessage.TypeA)
+	selected := c.responseCacheKey(base, nil, idx, upstream)
+	other := base + "|upstream@other"
+	for _, key := range []string{base, selected, other} {
+		installEnsureRealCacheAt(c, key, ensureRealResponse(qname, "").Answer, -time.Minute)
+	}
+	withStubDnsForwarder(t, func(context.Context, []byte) (*dnsmessage.Msg, error) {
+		return ensureRealResponse(qname, ""), nil
+	})
+	if err := c.EnsureRealAnswers(t.Context(), qname, dnsmessage.TypeA); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{base, selected, other} {
+		value, ok := c.dnsCache.Load(key)
+		if !ok || dnsCacheFreshUpstream(value.(*DnsCache), time.Now()) != (key == selected) {
+			t.Errorf("unexpected TTL for %s, only %s should be fresh", key, selected)
+		}
+	}
+}
+
+func TestEnsureRealAnswersZeroTTLRemovesMatchingAnswer(t *testing.T) {
+	const qname = "zero.example."
+	c := newEnsureRealTestController(t, nil)
+	installEnsureRealCache(c, qname, dnsmessage.TypeA, ensureRealResponse(qname, "").Answer, -time.Second)
+	withStubDnsForwarder(t, func(context.Context, []byte) (*dnsmessage.Msg, error) {
+		msg := ensureRealResponse(qname, "")
+		msg.Answer[0].Header().Ttl = 0
+		return msg, nil
+	})
+	if err := c.EnsureRealAnswers(t.Context(), qname, dnsmessage.TypeA); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.dnsCache.Load(c.cacheKey(qname, dnsmessage.TypeA)); ok {
+		t.Fatal("zero-TTL response left an answer available for stale serving")
+	}
 }

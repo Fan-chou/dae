@@ -8,14 +8,15 @@ package control
 import (
 	"context"
 	"fmt"
-	"github.com/daeuniverse/dae/component/observation"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/component/dns"
+	"github.com/daeuniverse/dae/component/observation"
 	dnsmessage "github.com/miekg/dns"
 )
 
@@ -465,54 +466,6 @@ func (c *DnsController) storeEnsureRealMiss(cacheKey string, err error) {
 	}
 }
 
-func dnsAnswerIPSet(answers []dnsmessage.RR) map[netip.Addr]struct{} {
-	out := make(map[netip.Addr]struct{})
-	for _, rr := range answers {
-		ip, ok := dnsAnswerIP(rr)
-		if !ok || !ip.IsValid() {
-			continue
-		}
-		out[ip] = struct{}{}
-	}
-	return out
-}
-
-func dnsAnswerIPsEqual(a, b []dnsmessage.RR) bool {
-	left := dnsAnswerIPSet(a)
-	right := dnsAnswerIPSet(b)
-	if len(left) != len(right) {
-		return false
-	}
-	for ip := range left {
-		if _, ok := right[ip]; !ok {
-			return false
-		}
-	}
-	return true
-}
-
-func (c *DnsController) existingAnswerRRs(qname string, qtype uint16) []dnsmessage.RR {
-	var answers []dnsmessage.RR
-	for _, cache := range c.lookupDnsCacheEntries(qname, qtype) {
-		if cache == nil {
-			continue
-		}
-		answers = append(answers, cache.Answer...)
-	}
-	return answers
-}
-
-func (c *DnsController) ensureRealStoreKey(qname string, qtype uint16, responseCacheKey string) string {
-	base := c.cacheKey(qname, qtype)
-	if _, ok := c.dnsCache.Load(base); ok {
-		return base
-	}
-	if responseCacheKey != "" {
-		return responseCacheKey
-	}
-	return base
-}
-
 func (c *DnsController) queryAndMaybeStoreRealAnswers(ctx context.Context, qname string, qtype uint16) error {
 	rt := c.runtime()
 	if rt == nil || rt.routing == nil {
@@ -548,18 +501,25 @@ func (c *DnsController) queryAndMaybeStoreRealAnswers(ctx context.Context, qname
 	if resp.Rcode != dnsmessage.RcodeSuccess {
 		return dnsResponseRcodeError(resp.Rcode)
 	}
-	if len(c.lookupDnsCacheEntries(qname, qtype)) > 0 && dnsAnswerIPsEqual(c.existingAnswerRRs(qname, qtype), resp.Answer) {
-		ttl := dnsResponseEffectiveTTL(resp)
-		if ttl == 0 {
-			baseKey := c.cacheKey(qname, qtype)
-			storeKey := c.ensureRealStoreKey(qname, qtype, c.responseCacheKey(baseKey, req, upstreamIndex, upstream))
-			return c.NormalizeAndCacheDnsResp_(resp, storeKey)
-		}
-		c.refreshExistingDnsCacheTTL(qname, qtype, ttl)
-		return nil
-	}
 	baseKey := c.cacheKey(qname, qtype)
-	storeKey := c.ensureRealStoreKey(qname, qtype, c.responseCacheKey(baseKey, req, upstreamIndex, upstream))
+	storeKey := c.responseCacheKey(baseKey, req, upstreamIndex, upstream)
+	// Prefer this upstream's entry. Older unscoped entries are a fallback
+	// only when this upstream has no entry of its own.
+	value, found := c.dnsCache.Load(storeKey)
+	if !found && storeKey != baseKey {
+		if base, ok := c.dnsCache.Load(baseKey); ok {
+			storeKey, value = baseKey, base
+		}
+	}
+	// Reuse immutable records only when the complete ordered answer matches
+	// (IsDuplicate ignores TTL). A new CNAME chain can end at the same IP.
+	if cache, _ := value.(*DnsCache); cache != nil && cache.Rcode == dnsmessage.RcodeSuccess &&
+		len(resp.Answer) > 0 && slices.EqualFunc(cache.Answer, resp.Answer, dnsmessage.IsDuplicate) {
+		if ttl := dnsResponseEffectiveTTL(resp); ttl > 0 {
+			c.refreshExistingDnsCacheTTL(storeKey, cache, qname, qtype, ttl)
+			return nil
+		}
+	}
 	return c.NormalizeAndCacheDnsResp_(resp, storeKey)
 }
 
@@ -590,34 +550,18 @@ func dnsMessageAnswerTTL(msg *dnsmessage.Msg) uint32 {
 	return dnsResponseEffectiveTTL(msg)
 }
 
-func (c *DnsController) refreshExistingDnsCacheTTL(qname string, qtype uint16, ttl uint32) {
+func (c *DnsController) refreshExistingDnsCacheTTL(key string, cache *DnsCache, fqdn string, qtype uint16, ttl uint32) {
 	now := time.Now()
-	fqdn := dnsmessage.CanonicalName(qname)
-	host := strings.TrimSuffix(fqdn, ".")
-	originalDeadline := now.Add(time.Duration(ttl) * time.Second)
-	deadline := originalDeadline
-	if rt := c.runtime(); rt != nil {
-		if fixedTtl, ok := rt.fixedDomainTtl[host]; ok {
-			deadline = now.Add(time.Duration(fixedTtl) * time.Second)
-		}
+	deadline, originalDeadline := c.fixedTtlDeadlineFunc(int(ttl))(now, strings.TrimSuffix(fqdn, "."))
+	next := cache.cloneWithRefreshedTTL(fqdn, qtype, deadline, originalDeadline, now)
+	if next.RouteOwnerKey == "" {
+		next.RouteOwnerKey = key
 	}
-	c.forEachDnsCacheEntry(qname, qtype, func(key string, cache *DnsCache) {
-		if cache == nil {
-			return
-		}
-		next := cache.cloneWithRefreshedTTL(fqdn, qtype, deadline, originalDeadline, now)
-		if next == nil {
-			return
-		}
-		if next.RouteOwnerKey == "" {
-			next.RouteOwnerKey = key
-		}
-		// Swap the published object so Deadline/OriginalDeadline and packed wire
-		// TTLs are never mutated in place. CAS loses to a concurrent full replace,
-		// which already carries its own TTL.
-		_ = c.dnsCache.CompareAndSwap(key, cache, next)
-	})
-	c.rememberDnsKnowledge(c.cacheKey(qname, qtype), originalDeadline, false)
+	// Only renew the snapshot we compared. A concurrent replacement has
+	// its own answer and deadline.
+	if c.dnsCache.CompareAndSwap(key, cache, next) {
+		c.rememberDnsKnowledge(dnsKnowledgeBaseKey(key), originalDeadline, false)
+	}
 }
 
 func (c *DnsController) forEachDnsCacheEntry(qname string, qtype uint16, fn func(key string, cache *DnsCache)) {
