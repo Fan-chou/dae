@@ -47,13 +47,22 @@ func TestFakeIPRecoveryAfterCapacityReduction(t *testing.T) {
 			if info, err := os.Stat(path); err != nil || info.Size() <= 64+8192*512 {
 				t.Fatalf("fixture too small: %v, %v", info, err)
 			}
-			for range 2 {
-				s := NewFakeIPStore(dir, 8192)
+			for _, limit := range []int{8192, 1024, 1024} {
+				s := NewFakeIPStore(dir, limit)
 				if err := s.Open(pool, netip.Prefix{}); err != nil {
 					t.Fatal(err)
 				}
 				if err := s.LoadWarning(); err != nil {
 					t.Fatal(err)
+				}
+				if got := s.AdminStats().LiveCount; got != limit {
+					t.Fatalf("recovered %d active owners, want %d", got, limit)
+				}
+				if _, _, ok := s.Lookup(owners[0].qname); ok {
+					t.Fatal("oldest owner remained active")
+				}
+				if _, _, ok := s.Lookup(owners[len(owners)-1].qname); !ok {
+					t.Fatal("newest owner retired")
 				}
 				for _, rec := range owners {
 					if name, ok := s.LookBack(rec.ipv4); !ok || name != rec.qname {

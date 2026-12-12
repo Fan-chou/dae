@@ -7,6 +7,7 @@ package control
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -71,9 +72,11 @@ type fakeIPRecord struct {
 	origin4     netip.Prefix
 	origin6     netip.Prefix
 	updatedUnix int64
+	updatedNsec int32 // in-memory LRU precision, not part of the disk format
 	retiredUnix int64
 	seq         uint64
 	retired     bool
+	validUntil  int64 // earliest time a cached address may be reclaimed
 }
 
 type fakeIPGeneration struct {
@@ -399,13 +402,12 @@ func (s *FakeIPStore) Touch(qname string) {
 	if s == nil || qname == "" {
 		return
 	}
-	now := time.Now().Unix()
 	s.mu.Lock()
-	s.touchLocked(qname, now)
+	s.touchLocked(qname, time.Now())
 	s.mu.Unlock()
 }
 
-func (s *FakeIPStore) touchLocked(qname string, now int64) {
+func (s *FakeIPStore) touchLocked(qname string, now time.Time) {
 	if s.active == nil {
 		return
 	}
@@ -413,15 +415,10 @@ func (s *FakeIPStore) touchLocked(qname string, now int64) {
 	if !hit || int(id) >= len(s.records) {
 		return
 	}
-	rec := s.records[id]
-	if rec.retired || rec.qname != qname {
-		return
+	rec := &s.records[id]
+	if !rec.retired && rec.qname == qname {
+		rec.updatedUnix, rec.updatedNsec = now.Unix(), int32(now.Nanosecond())
 	}
-	if rec.updatedUnix >= now {
-		return
-	}
-	rec.updatedUnix = now
-	s.records[id] = rec
 }
 
 func (s *FakeIPStore) Lookup(qname string) (v4, v6 netip.Addr, ok bool) {
@@ -466,8 +463,8 @@ func (s *FakeIPStore) Assign(qname string) (v4, v6 netip.Addr, seq uint64, err e
 		s.mu.Unlock()
 		return netip.Addr{}, netip.Addr{}, 0, errFakeIPNotReady
 	}
-	s.expireTombstonesLocked(time.Now())
-	now := time.Now().Unix()
+	now := time.Now()
+	s.expireTombstonesLocked(now)
 	if id, hit := s.active.forward[qname]; hit && int(id) < len(s.records) && !s.records[id].retired {
 		if err := s.ensureActiveV6Locked(id); err != nil {
 			s.mu.Unlock()
@@ -499,7 +496,7 @@ func (s *FakeIPStore) Assign(qname string) (v4, v6 netip.Addr, seq uint64, err e
 		}
 	}
 	seq = s.seq + 1
-	rec := fakeIPRecord{qname: qname, ipv4: v4, ipv6: v6, origin4: s.active.inet4, origin6: s.active.inet6, updatedUnix: now, seq: seq}
+	rec := fakeIPRecord{qname: qname, ipv4: v4, ipv6: v6, origin4: s.active.inet4, origin6: s.active.inet6, updatedUnix: now.Unix(), updatedNsec: int32(now.Nanosecond()), seq: seq}
 	if err := s.appendWalLocked(rec); err != nil {
 		restoreEvict()
 		s.mu.Unlock()
@@ -547,7 +544,8 @@ func (s *FakeIPStore) reviveSamePoolLocked(qname string) (fakeIPRecord, fakeIPIn
 	}
 	rec.retired = false
 	rec.retiredUnix = 0
-	rec.updatedUnix = time.Now().Unix()
+	now := time.Now()
+	rec.updatedUnix, rec.updatedNsec = now.Unix(), int32(now.Nanosecond())
 	s.records[id] = rec
 	s.active.forward[qname] = id
 	s.markUsedLocked(s.active, id, rec)
@@ -912,6 +910,18 @@ func (s *FakeIPStore) allocateLocked(qname string, ipv4 bool) (netip.Addr, error
 	return netip.Addr{}, fmt.Errorf("fakeip pool exhausted")
 }
 
+// Break last-use ties by WAL sequence so rapid bursts evict oldest first.
+func (s *FakeIPStore) compareAge(i, j fakeIPInternID) int {
+	a, b := &s.records[i], &s.records[j]
+	if c := cmp.Compare(a.updatedUnix, b.updatedUnix); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.updatedNsec, b.updatedNsec); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.seq, b.seq)
+}
+
 func (s *FakeIPStore) evictIfNeededLocked() (restore func(), err error) {
 	restore = func() {}
 	if s.stableAliases {
@@ -925,7 +935,6 @@ func (s *FakeIPStore) evictIfNeededLocked() (restore func(), err error) {
 	}
 	live := 0
 	oldestIdx := -1
-	oldestUnix := int64(1<<63 - 1)
 	for i, rec := range s.records {
 		if rec.qname == "" || rec.retired {
 			continue
@@ -934,8 +943,7 @@ func (s *FakeIPStore) evictIfNeededLocked() (restore func(), err error) {
 			continue
 		}
 		live++
-		if rec.updatedUnix <= oldestUnix {
-			oldestUnix = rec.updatedUnix
+		if oldestIdx < 0 || s.compareAge(fakeIPInternID(i), fakeIPInternID(oldestIdx)) < 0 {
 			oldestIdx = i
 		}
 	}
@@ -972,7 +980,7 @@ func (s *FakeIPStore) expireTombstonesLocked(now time.Time) {
 	nowUnix := now.Unix()
 	var live []int
 	for i, rec := range s.records {
-		if rec.qname == "" || !rec.retired {
+		if rec.qname == "" || !rec.retired || rec.validUntil > nowUnix {
 			continue
 		}
 		if s.leasedLocked(i) {
@@ -1506,7 +1514,9 @@ func (s *FakeIPStore) loadLocked() error {
 		}
 	}
 	s.durable = s.seq
-	s.expireTombstonesLocked(time.Now())
+	now := time.Now()
+	s.restoreDNSCapacityLocked(now)
+	s.expireTombstonesLocked(now)
 	return nil
 }
 
