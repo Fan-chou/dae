@@ -6,9 +6,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/olicesx/quic-go"
 )
@@ -37,6 +39,20 @@ func (m *mockPacketConn) SetWriteDeadline(t time.Time) error { return nil }
 
 func newTestEndpoint(conn netproxy.PacketConn) *UdpEndpoint {
 	return &UdpEndpoint{conn: conn}
+}
+
+func TestUdpEndpointRefusedWithoutProxyMetadata(t *testing.T) {
+	for _, d := range []*dialer.Dialer{nil, {}} {
+		ue := newTestEndpoint(&mockPacketConn{})
+		ue.Dialer = d
+		retired := false
+		if !ue.applyUpstreamReadErrorPolicy(syscall.ECONNREFUSED, func() { retired = true }) || !retired {
+			t.Fatal("read refusal did not retire endpoint")
+		}
+		if err := ue.handleWriteError(syscall.EHOSTUNREACH); !stderrors.Is(err, syscall.EHOSTUNREACH) || !ue.dead.Load() {
+			t.Fatalf("write failure did not retire endpoint: %v", err)
+		}
+	}
 }
 
 // The ss/vmess regression: protocol dialers that return the encapsulated

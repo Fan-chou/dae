@@ -226,15 +226,9 @@ func (ue *UdpEndpoint) logEndpointExit(err error, msg string) {
 		return
 	}
 	natTimeout := ue.natTimeout()
-	dialerName := ""
-	if ue.Dialer != nil {
-		if prop := ue.Dialer.Property(); prop != nil {
-			dialerName = prop.Name
-		}
-	}
 	fields := logrus.Fields{
 		"lAddr":       ue.lAddr.String(),
-		"dialer":      dialerName,
+		"dialer":      ue.dialerName(),
 		"proxy_addr":  ue.DialTarget,
 		"sniffed":     ue.SniffedDomain,
 		"nat_timeout": natTimeout.String(),
@@ -303,21 +297,20 @@ func (ue *UdpEndpoint) handleProxyServerFailure() {
 		return
 	}
 
-	// Get the proxy address from the dialer property
-	proxyAddr := ue.Dialer.Property().Address
-	if proxyAddr == "" {
+	property := ue.Dialer.Property()
+	if property == nil || property.Address == "" {
 		return
 	}
 
 	// Notify the dialer about the proxy server failure.
 	// This invalidates the failed UDP family cache so retries can pivot immediately.
 	networkType := udpEndpointNetworkType(ue)
-	ue.Dialer.NotifyProxyFailure(proxyAddr, &networkType)
+	ue.Dialer.NotifyProxyFailure(property.Address, &networkType)
 
 	if ue.log != nil && ue.log.IsLevelEnabled(logrus.DebugLevel) {
 		ue.log.WithFields(logrus.Fields{
-			"proxy_addr": proxyAddr,
-			"dialer":     ue.Dialer.Property().Name,
+			"proxy_addr": property.Address,
+			"dialer":     property.Name,
 		}).Debug("[UdpEndpoint] Proxy server UDP connection refused - invalidated cached IP")
 	}
 }
