@@ -114,6 +114,9 @@ func unsqueezeEntries(patternEntries []string) (unsqueezed []string, err error) 
 		if err != nil {
 			return nil, err
 		}
+		if len(files) == 0 && !strings.ContainsAny(pattern, "*?[\\") {
+			return nil, fmt.Errorf("include %q: %w", pattern, os.ErrNotExist)
+		}
 		for _, file := range files {
 			// We only support .dae
 			if !strings.HasSuffix(file, ".dae") {

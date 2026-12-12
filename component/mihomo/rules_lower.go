@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 )
@@ -612,7 +613,7 @@ func (l *lowerer) action(a action) (*config_parser.Function, error) {
 		return nil, unsupported("action target does not identify an outbound")
 	}
 	switch strings.ToUpper(target) {
-	case "DIRECT":
+	case "DIRECT", "COMPATIBLE":
 		return &config_parser.Function{Name: "direct"}, nil
 	case "REJECT", "REJECT-DROP":
 		// Compatibility policy: silently dropping is lowered to block.
@@ -666,10 +667,21 @@ func (l *lowerer) lowerAtom(a atom, negated bool) (*config_parser.Function, erro
 		name = "ip"
 	case "SRC-IP-CIDR":
 		name = "sip"
-	case "DST-PORT":
+	case "DST-PORT", "SRC-PORT":
 		name = "dport"
-	case "SRC-PORT":
-		name = "sport"
+		if typ == "SRC-PORT" {
+			name = "sport"
+		}
+		if strings.Contains(value, "/") {
+			params = params[:0]
+			for part := range strings.SplitSeq(value, "/") {
+				part = strings.TrimSpace(part)
+				if _, err := common.ParsePortRange(part); err != nil {
+					return nil, unsupported("invalid %s range %q", typ, part)
+				}
+				params = append(params, &config_parser.Param{Val: part})
+			}
+		}
 	case "NETWORK":
 		name = "l4proto"
 		v := strings.ToLower(param.Val)

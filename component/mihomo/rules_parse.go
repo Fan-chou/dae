@@ -264,6 +264,13 @@ func parseRule(r Rule) (*parsedRule, error) {
 }
 
 func parseExpression(raw string, r Rule) (*expr, error) {
+	// A nested regex has no outbound at the end. Its whole remaining
+	// payload belongs to the pattern, including unquoted quantifiers.
+	if head, value, ok := strings.Cut(raw, ","); ok {
+		if typ := strings.ToUpper(strings.TrimSpace(head)); isRegexRule(typ) {
+			return &expr{kind: kindAtom, atom: &atom{typ: typ, args: []string{unquote(value)}}}, nil
+		}
+	}
 	fields, err := splitFields(raw)
 	if err != nil {
 		return nil, err

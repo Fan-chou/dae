@@ -49,7 +49,7 @@ type Global struct {
 	// EgressGuardProofMark is the fwmark bit set on LAN packets whose final
 	// routing decision is direct, for egress-guard's prerouting hook. 0 = off.
 	EgressGuardProofMark uint32 `mapstructure:"egress_guard_proof_mark" default:"0"`
-	LogLevel          string `mapstructure:"log_level" default:"info"`
+	LogLevel             string `mapstructure:"log_level" default:"info"`
 	// We use DirectTcpCheckUrl to check (tcp)*(ipv4/ipv6) connectivity for direct.
 	// DirectTcpCheckUrl string `mapstructure:"direct_tcp_check_url" default:"http://www.qualcomm.cn/generate_204"`
 	TcpCheckUrl        []string      `mapstructure:"tcp_check_url" default:"http://cp.cloudflare.com,1.1.1.1,2606:4700:4700::1111"`
@@ -297,6 +297,10 @@ func New(sections []*config_parser.Section) (conf *Config, err error) {
 	}
 
 	conf = &Config{}
+	if _, present := nameToSection["dns"]; !present {
+		// Apply the same defaults as dns {}, preserving explicit zeroes.
+		nameToSection["dns"] = &Section{Val: &config_parser.Section{Name: "dns"}}
+	}
 	for _, spec := range configSectionSpecs {
 		if spec.required {
 			if _, ok := nameToSection[spec.name]; !ok {

@@ -319,6 +319,11 @@ func TestRuleLoweringMatchesArchivedSidecar(t *testing.T) {
 			require.NoError(t, err)
 
 			wantRules, wantFallback := parseOracleRoutes(t, want.RoutesDae)
+			if name == "dst_port_list" {
+				// The archived converter emitted a single invalid slash-delimited port.
+				require.Equal(t, "80/443/8000-9000", wantRules[0].AndFunctions[0].Params[0].Val)
+				wantRules[0].AndFunctions[0].Params = []*config_parser.Param{{Val: "80"}, {Val: "443"}, {Val: "8000-9000"}}
+			}
 			if deviation == devRegexEscape {
 				changed := false
 				for _, r := range wantRules {

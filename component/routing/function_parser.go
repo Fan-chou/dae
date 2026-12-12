@@ -107,6 +107,8 @@ func IpVersionParserFactory(callback func(f *config_parser.Function, ipVersion c
 				ipVersion |= consts.IpVersion_4
 			case "6":
 				ipVersion |= consts.IpVersion_6
+			default:
+				return fmt.Errorf("invalid IP version %q, expected 4 or 6", v)
 			}
 		}
 		return callback(f, ipVersion, overrideOutbound)

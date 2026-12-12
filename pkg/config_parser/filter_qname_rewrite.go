@@ -16,43 +16,41 @@ import (
 func rewriteBareQnameInFilterBlocks(src string) string {
 	const needle = "filter"
 	var out strings.Builder
-	i := 0
-	for i < len(src) {
-		j := strings.Index(src[i:], needle)
-		if j < 0 {
-			out.WriteString(src[i:])
-			break
+	start := 0
+	for j := 0; j < len(src); j++ {
+		if end := filterLiteralEnd(src, j); end != j {
+			j = end
+			continue
 		}
-		j += i
+		if !strings.HasPrefix(src[j:], needle) {
+			continue
+		}
 		if j > 0 && isFilterIdentChar(rune(src[j-1])) {
-			out.WriteString(src[i : j+len(needle)])
-			i = j + len(needle)
 			continue
 		}
 		k := j + len(needle)
 		if k < len(src) && isFilterIdentChar(rune(src[k])) {
-			out.WriteString(src[i : j+len(needle)])
-			i = j + len(needle)
 			continue
 		}
 		for k < len(src) && unicode.IsSpace(rune(src[k])) {
 			k++
 		}
 		if k >= len(src) || src[k] != '{' {
-			out.WriteString(src[i : j+len(needle)])
-			i = j + len(needle)
 			continue
 		}
 		end, ok := matchBrace(src, k)
 		if !ok {
-			out.WriteString(src[i:])
 			break
 		}
-		out.WriteString(src[i : k+1])
+		out.WriteString(src[start : k+1])
 		out.WriteString(rewriteBareQnameLines(src[k+1 : end]))
 		out.WriteByte('}')
-		i = end + 1
+		start, j = end+1, end
 	}
+	if start == 0 {
+		return src
+	}
+	out.WriteString(src[start:])
 	return out.String()
 }
 
@@ -60,9 +58,36 @@ func isFilterIdentChar(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
 }
 
+// Return the last byte of a quoted value or a line comment.
+func filterLiteralEnd(src string, i int) int {
+	switch src[i] {
+	case '#':
+		if off := strings.IndexByte(src[i:], '\n'); off >= 0 {
+			return i + off
+		}
+		return len(src) - 1
+	case '\'', '"':
+		for j := i + 1; j < len(src); j++ {
+			if src[j] == '\\' {
+				j++
+				continue
+			}
+			if src[j] == src[i] {
+				return j
+			}
+		}
+		return len(src) - 1
+	}
+	return i
+}
+
 func matchBrace(src string, open int) (int, bool) {
 	depth := 0
 	for i := open; i < len(src); i++ {
+		if end := filterLiteralEnd(src, i); end != i {
+			i = end
+			continue
+		}
 		switch src[i] {
 		case '{':
 			depth++
@@ -79,11 +104,17 @@ func matchBrace(src string, open int) (int, bool) {
 func rewriteBareQnameLines(body string) string {
 	lines := strings.Split(body, "\n")
 	for i, line := range lines {
+		comment := ""
+		for j := 0; j < len(line); j++ {
+			if line[j] == '#' {
+				comment = " " + line[j:]
+				line = line[:j]
+				break
+			}
+			j = filterLiteralEnd(line, j)
+		}
 		trim := strings.TrimSpace(line)
 		if trim == "" || strings.HasPrefix(trim, "#") {
-			continue
-		}
-		if strings.Contains(trim, "->") {
 			continue
 		}
 		core := strings.TrimRight(trim, ";")
@@ -91,7 +122,7 @@ func rewriteBareQnameLines(body string) string {
 			continue
 		}
 		indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
-		lines[i] = indent + core + " -> skip"
+		lines[i] = indent + core + " -> skip" + comment
 	}
 	return strings.Join(lines, "\n")
 }
@@ -106,6 +137,10 @@ func isBareQnameCall(s string) bool {
 	}
 	depth := 0
 	for i := 0; i < len(s); i++ {
+		if end := filterLiteralEnd(s, i); end != i {
+			i = end
+			continue
+		}
 		switch s[i] {
 		case '(':
 			depth++
