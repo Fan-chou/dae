@@ -62,16 +62,16 @@ func (c *ControlPlane) initFakeIP(
 		}
 		c.deferFuncs = append(c.deferFuncs, store.Close)
 		c.fakeIPSharedStore = store
-	} else if !store.Ready() {
-		if err := store.Open(inet4, inet6); err != nil {
-			return fmt.Errorf("open fakeip store: %w", err)
-		}
-	} else if c.preparedDatapathCommit {
-		c.pendingFakeIPRangeApply = func() {
+	} else if opened, err := store.ensureDNSOpen(ctx, fake, inet4, inet6); err != nil {
+		return fmt.Errorf("open fakeip store: %w", err)
+	} else if !opened {
+		if c.preparedDatapathCommit {
+			c.pendingFakeIPRangeApply = func() {
+				store.ApplyRanges(inet4, inet6)
+			}
+		} else {
 			store.ApplyRanges(inet4, inet6)
 		}
-	} else {
-		store.ApplyRanges(inet4, inet6)
 	}
 	if warn := store.LoadWarning(); warn != nil && log != nil {
 		log.WithError(warn).Warn("fakeip store snapshot reset")

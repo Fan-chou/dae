@@ -98,6 +98,20 @@ func (c *ControlPlane) initUDPCrossFamily(ctx context.Context, global *config.Gl
 		return err
 	}
 	s, _ := ctx.Value(udpCrossFamilyContextKey{}).(*UDPCrossFamilyStore)
+	owned := s == nil
+	if owned && v4.IsValid() {
+		s = NewUDPCrossFamilyStore(".", global.UDPCrossFamilyPath)
+	}
+	// Validate the candidate DNS path before either store opens. Retained
+	// UDP aliases still own their files even when new mappings are disabled.
+	f := fakeIPStoreFromContext(ctx)
+	if f != nil && s != nil && (v4.IsValid() || s.store.Ready()) {
+		peerPath, _ := filepath.Abs(s.store.dir)
+		dnsPath, _ := filepath.Abs(f.dnsPath(ctx, dns.FakeIP))
+		if peerPath == dnsPath {
+			return fmt.Errorf("UDP peer mappings and DNS FakeIP require separate storage paths")
+		}
+	}
 	if !v4.IsValid() {
 		// Keep old aliases routable while retained sessions and clients still use them.
 		if s != nil && s.store.Ready() {
@@ -105,18 +119,7 @@ func (c *ControlPlane) initUDPCrossFamily(ctx context.Context, global *config.Gl
 		}
 		return nil
 	}
-	owned := s == nil
-	if owned {
-		s = NewUDPCrossFamilyStore(".", global.UDPCrossFamilyPath)
-	}
-	// Validate before opening: sharing the DNS store path would overwrite a
-	// different mapping namespace even when the configured prefixes are disjoint.
-	if f := fakeIPStoreFromContext(ctx); f != nil {
-		peerPath, _ := filepath.Abs(s.store.dir)
-		dnsPath, _ := filepath.Abs(f.dir)
-		if peerPath == dnsPath {
-			return fmt.Errorf("UDP peer mappings and DNS FakeIP require separate storage paths")
-		}
+	if f != nil {
 		a, r := f.Prefixes()
 		for _, p := range append(a, r...) {
 			if p.Overlaps(v4) || p.Overlaps(v6) {

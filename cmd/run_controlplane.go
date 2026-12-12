@@ -44,21 +44,21 @@ var (
 	processFakeIPValue         *control.FakeIPStore
 )
 
-func processFakeIPStore(conf *config.Config) *control.FakeIPStore {
+func withProcessFakeIPStore(ctx context.Context, conf *config.Config) context.Context {
 	if conf == nil {
-		return nil
+		return ctx
+	}
+	dir := "."
+	if cfgFile != "" {
+		dir = filepath.Dir(cfgFile)
 	}
 	processFakeIPOnce.Do(func() {
-		dir := "."
-		if cfgFile != "" {
-			dir = filepath.Dir(cfgFile)
-		}
 		processFakeIPValue = control.NewFakeIPStore(
 			control.FakeIPStorePath(dir, conf.Dns.FakeIP.Path),
 			conf.Dns.FakeIP.ResolvedMaxEntries(),
 		)
 	})
-	return processFakeIPValue
+	return control.WithProcessFakeIPStore(ctx, processFakeIPValue, dir)
 }
 
 func listenControlPlaneInDaeNetns(c *control.ControlPlane, port uint16) (*control.Listener, error) {
@@ -234,9 +234,7 @@ func newControlPlaneWithMode(ctx context.Context, log *logrus.Logger, bpf any, d
 		}
 		ctx = control.WithGroupSelectionStore(ctx, selectionStore)
 	}
-	if fakeStore := processFakeIPStore(conf); fakeStore != nil {
-		ctx = control.WithFakeIPStore(ctx, fakeStore)
-	}
+	ctx = withProcessFakeIPStore(ctx, conf)
 	processUDPCrossFamilyMu.Lock()
 	if conf.Global.UDPCrossFamilyInet4Range != "" && processUDPCrossFamilyValue == nil {
 		dir := "."

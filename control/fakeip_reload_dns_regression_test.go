@@ -151,3 +151,77 @@ func BenchmarkFakeIPContainsAfterReload(b *testing.B) {
 		}
 	}
 }
+
+func TestProcessFakeIPFirstEnableUsesCandidateSettings(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.FakeIP{Enable: true, Path: "persist.d/fakeip/custom", MaxEntries: 2, Inet4Range: "198.18.0.0/24"}
+	pool := netip.MustParsePrefix(cfg.Inet4Range)
+	seed := NewFakeIPStore(FakeIPStorePath(dir, cfg.Path), cfg.MaxEntries)
+	if err := seed.Open(pool, netip.Prefix{}); err != nil {
+		t.Fatal(err)
+	}
+	ip, _, _, err := seed.Assign("saved.example.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s := NewFakeIPStore(FakeIPStorePath(dir, ""), 0)
+	defer s.Close()
+	ctx := WithProcessFakeIPStore(t.Context(), s, dir)
+	live := new(ControlPlane)
+	if err := live.initFakeIP(ctx, nil, &config.Dns{}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if s.Ready() {
+		t.Fatal("disabled configuration opened storage")
+	}
+	prepare := func(f config.FakeIP) error {
+		next := &ControlPlane{preparedDatapathCommit: true}
+		return next.initFakeIP(ctx, nil, &config.Dns{FakeIP: f}, nil, nil)
+	}
+	if err := prepare(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if live.fakeIPSharedStore != s || s.AdminStats().MaxLive != 2 {
+		t.Fatal("wrong rollback handle or limit")
+	}
+	if err := prepare(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"path", "capacity"} {
+		other := cfg
+		if field == "path" {
+			other.Path += "2"
+		} else {
+			other.MaxEntries++
+		}
+		if err := prepare(other); err == nil || !strings.Contains(err.Error(), "restart") {
+			t.Fatalf("changed %s: %v", field, err)
+		}
+		if name, ok := s.LookBack(ip); !ok || name != "saved.example." || s.AdminStats().MaxLive != 2 {
+			t.Fatal("lost owner or changed limit")
+		}
+	}
+}
+
+func TestProcessFakeIPFirstEnableChecksRetainedPeerPath(t *testing.T) {
+	dir := t.TempDir()
+	const path = "persist.d/fakeip/custom"
+	peer := NewUDPCrossFamilyStore(dir, path)
+	if err := peer.store.Open(netip.MustParsePrefix("198.19.0.0/24"), netip.MustParsePrefix("fd00:cafe::/120")); err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	s := NewFakeIPStore(FakeIPStorePath(dir, ""), 0)
+	defer s.Close()
+	ctx := WithUDPCrossFamilyStore(WithProcessFakeIPStore(t.Context(), s, dir), peer)
+	dns := &config.Dns{FakeIP: config.FakeIP{Enable: true, Path: path, Inet4Range: "198.18.0.0/24"}}
+	if err := new(ControlPlane).initUDPCrossFamily(ctx, &config.Global{}, dns); err == nil || !strings.Contains(err.Error(), "separate storage") {
+		t.Fatalf("retained peer path allowed: %v", err)
+	}
+	if s.Ready() {
+		t.Fatal("opened conflicting store")
+	}
+}

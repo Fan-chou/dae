@@ -190,6 +190,10 @@ func (s *FakeIPStore) Open(inet4, inet6 netip.Prefix) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.openLocked(inet4, inet6)
+}
+
+func (s *FakeIPStore) openLocked(inet4, inet6 netip.Prefix) error {
 	if s.closed {
 		return errFakeIPStoreClosed
 	}
