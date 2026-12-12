@@ -157,6 +157,11 @@ func NewFakeIPStore(dir string, maxEntries int) *FakeIPStore {
 	if maxEntries > config.FakeIPHardMaxEntries {
 		maxEntries = config.FakeIPHardMaxEntries
 	}
+	// max_entries limits active names. Files can also contain retired
+	// owners from a larger configuration. Keep the same bounded format
+	// budget across restarts so that a shrink cannot quarantine valid
+	// mappings or prevent them from being compacted again.
+	const fileLimit = 64 + config.FakeIPHardMaxEntries*512
 	return &FakeIPStore{
 		dir:      dir,
 		names:    make(map[string]fakeIPInternID),
@@ -164,7 +169,7 @@ func NewFakeIPStore(dir string, maxEntries int) *FakeIPStore {
 		rev6:     make(map[[16]byte]fakeIPInternID),
 		waiters:  make(map[uint64][]chan struct{}),
 		maxLive:  maxEntries,
-		maxBytes: max(4<<20, 64+maxEntries*512),
+		maxBytes: fileLimit,
 	}
 }
 
