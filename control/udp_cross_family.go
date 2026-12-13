@@ -135,6 +135,7 @@ func (c *ControlPlane) initUDPCrossFamily(ctx context.Context, global *config.Gl
 		s.store.mu.Lock()
 		s.store.maxLive = limit
 		s.store.maxBytes = max(2<<20, 64+limit*256)
+		s.store.snapshotLimit = s.store.maxBytes
 		s.store.mu.Unlock()
 		err = s.store.Open(v4, v6)
 	} else {

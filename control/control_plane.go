@@ -120,6 +120,7 @@ type ControlPlane struct {
 	fakeIPConfiguredInet4          netip.Prefix
 	fakeIPConfiguredInet6          netip.Prefix
 	fakeIPSharedStore              *FakeIPStore
+	fakeIPOpenedUncommitted        bool
 	usesMacAssoc                   bool
 	autoConfigKernelParameter      bool
 	routingKernspaceSnapshot       *routingKernspaceSnapshot
@@ -1066,7 +1067,7 @@ func NewControlPlaneWithContextOptions(
 	}
 	if buildOpts.DelayDatapathCommit && sharedBpfReload {
 		plane.pendingFakeIPKernelSync = true
-	} else if buildOpts.DelayDatapathCommit && plane.pendingFakeIPRangeApply != nil {
+	} else if buildOpts.DelayDatapathCommit && (plane.pendingFakeIPRangeApply != nil || plane.fakeIPOpenedUncommitted) {
 		// Fresh-BPF reload sharing a FakeIPStore defers store.ApplyRanges until
 		// CommitPreparedDatapath. Defer FakeIP LPM prefix sync to the same cutover
 		// point so the candidate BPF map receives the new ranges instead of stale ones.

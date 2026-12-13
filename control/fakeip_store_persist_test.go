@@ -752,6 +752,173 @@ func TestFakeIPStoreInet6PoolSwitchAllocatesAAAA(t *testing.T) {
 	}
 }
 
+func TestFakeIPStoreExpiryPreservesSameNameInOtherPool(t *testing.T) {
+	s := NewFakeIPStore(t.TempDir(), 8)
+	a := netip.MustParsePrefix("198.18.0.0/24")
+	b := netip.MustParsePrefix("198.19.0.0/24")
+	if err := s.Open(a, netip.Prefix{}); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const name = "same.example."
+	old, _, _, err := s.Assign(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.ApplyRanges(b, netip.Prefix{})
+	current, _, _, err := s.Assign(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.ApplyRanges(a, netip.Prefix{})
+	s.ApplyRanges(b, netip.Prefix{})
+	s.mu.Lock()
+	s.expireTombstonesLocked(time.Now().Add(fakeIPTombstoneGrace + time.Second))
+	s.mu.Unlock()
+	if _, ok := s.LookBack(old); ok {
+		t.Fatal("old IPv4 survived expiry")
+	}
+	if got, _, ok := s.Lookup(name); !ok || got != current {
+		t.Fatalf("expiry removed the active owner: got %v, want %v", got, current)
+	}
+}
+
+func TestFakeIPStoreWALReassignedIPv6SupersedesHistory(t *testing.T) {
+	zeroFakeIPTombstoneGrace(t)
+	dir := t.TempDir()
+	v4 := netip.MustParsePrefix("198.18.0.0/24")
+	a := netip.MustParsePrefix("fd00:a::/127") // Exactly one usable address.
+	b := netip.MustParsePrefix("fd00:b::/120")
+	s := NewFakeIPStore(dir, 1)
+	if err := s.Open(v4, a); err != nil {
+		t.Fatal(err)
+	}
+	assign := func(name string) netip.Addr {
+		t.Helper()
+		_, addr, _, err := s.Assign(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return addr
+	}
+	old := assign("old.example")
+	s.ApplyRanges(v4, b)
+	assign("old.example")
+	assign("evict.example")
+	s.ApplyRanges(v4, a)
+	if got := assign("new.example"); got != old {
+		t.Fatalf("expected reuse of %v, got %v", old, got)
+	}
+	crashCloseWAL(t, s)
+	s = NewFakeIPStore(dir, 1)
+	if err := s.Open(v4, a); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// The WAL logs assignments, not expiry. The old name must not
+	// reacquire the new owner's address on its next DNS request.
+	if _, addr, _, err := s.Assign("old.example"); err == nil {
+		t.Fatalf("old owner reclaimed %v from a full pool", addr)
+	}
+	if name, ok := s.LookBack(old); !ok || name != "new.example." {
+		t.Fatalf("lost new owner: %q %v", name, ok)
+	}
+}
+
+func TestFakeIPStoreIPv6HistoryTracksOwner(t *testing.T) {
+	for _, mode := range []string{"overflow", "live", "snapshot", "wal"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			v4 := netip.MustParsePrefix("198.18.0.0/24")
+			a := netip.MustParsePrefix("fd00:a::/120")
+			b := netip.MustParsePrefix("fd00:b::/120")
+			open := func(pool netip.Prefix) *FakeIPStore {
+				t.Helper()
+				s := NewFakeIPStore(dir, 1)
+				if err := s.Open(v4, pool); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.LoadWarning(); err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			s := open(a)
+			defer func() { _ = s.Close() }()
+			assign := func(name string) netip.Addr {
+				t.Helper()
+				_, addr, _, err := s.Assign(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return addr
+			}
+			old := assign("first.example")
+			s.ApplyRanges(v4, b)
+			current := assign("first.example")
+			switch mode {
+			case "overflow":
+				// Exceed the tombstone budget and reuse the first slot
+				// without overriding the normal grace period.
+				assign("second.example")
+				assign("third.example")
+				assign("fourth.example")
+				if name, ok := s.LookBack(old); ok || s.Contains(old) {
+					t.Fatalf("released IPv6 survived slot reuse: %v -> %q", old, name)
+				}
+				return
+			case "snapshot":
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				s = open(b)
+			case "wal":
+				crashCloseWAL(t, s)
+				s = open(b)
+			}
+			check := func() {
+				t.Helper()
+				for _, addr := range []netip.Addr{old, current} {
+					if name, ok := s.LookBack(addr); !ok || name != "first.example." {
+						t.Fatalf("lost owner of %s: %q, %v", addr, name, ok)
+					}
+				}
+			}
+			check()
+			lease, err := s.AcquireLease(old, "first.example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release()
+			s.ApplyRanges(v4, a)
+			if got := assign("first.example"); got != old {
+				t.Fatalf("revisiting pool changed AAAA from %v to %v", old, got)
+			}
+			s.ApplyRanges(v4, b)
+			if got := assign("first.example"); got != current {
+				t.Fatalf("second switch changed AAAA from %v to %v", current, got)
+			}
+			assign("second.example")
+			assign("third.example")
+			assign("fourth.example")
+			check()
+			lease.Release()
+			// Force the unleased tombstone to expire before reusing its slot.
+			s.mu.Lock()
+			s.expireTombstonesLocked(time.Now().Add(fakeIPTombstoneGrace + time.Second))
+			s.mu.Unlock()
+			assign("fifth.example")
+			if name, ok := s.LookBack(old); ok || s.Contains(old) {
+				t.Fatalf("released IPv6 still claimed: %v -> %q", old, name)
+			}
+			s.ApplyRanges(v4, a)
+			if got := assign("first.example"); got != old {
+				t.Fatalf("leaked IPv6 reservation: got %v want %v", got, old)
+			}
+		})
+	}
+}
+
 func TestFakeIPStoreConcurrentAssignCoalescesWalFdatasync(t *testing.T) {
 	dir := t.TempDir()
 	v4 := netip.MustParsePrefix("198.18.0.0/15")
@@ -762,8 +929,8 @@ func TestFakeIPStoreConcurrentAssignCoalescesWalFdatasync(t *testing.T) {
 	defer s.Close()
 
 	var (
-		syncCalls    atomic.Int32
-		inFlight     atomic.Int32
+		syncCalls     atomic.Int32
+		inFlight      atomic.Int32
 		maxConcurrent atomic.Int32
 	)
 	firstEntered := make(chan struct{})

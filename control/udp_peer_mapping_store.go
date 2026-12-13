@@ -46,7 +46,7 @@ func (s *FakeIPStore) reservePeerMapping(peer netip.Addr, allocate bool) (netip.
 		s.mu.Unlock()
 		return netip.Addr{}, 0, fmt.Errorf("new UDP cross-family peer mappings are disabled")
 	}
-	if _, err := s.evictIfNeededLocked(); err != nil {
+	if err := s.checkPeerCapacityLocked(); err != nil {
 		s.mu.Unlock()
 		return netip.Addr{}, 0, err
 	}
@@ -73,4 +73,11 @@ func (s *FakeIPStore) reservePeerMapping(peer netip.Addr, allocate bool) (netip.
 	s.markUsedLocked(s.active, id, rec)
 	s.mu.Unlock()
 	return alias, rec.seq, nil
+}
+
+func (s *FakeIPStore) checkPeerCapacityLocked() error {
+	if len(s.names) >= s.maxLive {
+		return fmt.Errorf("UDP peer mapping table full (limit %d); increase udp_cross_family_max_entries and restart while retaining the mapping files", s.maxLive)
+	}
+	return nil
 }

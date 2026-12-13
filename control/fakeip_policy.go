@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/config"
@@ -18,7 +19,7 @@ import (
 type FakeIPPolicy struct {
 	enabled bool
 	ttl     uint32
-	store   *FakeIPStore
+	store   atomic.Pointer[FakeIPStore]
 	matcher *RoutingMatcher
 	filter  *fakeIPFilterMatcher
 
@@ -26,18 +27,19 @@ type FakeIPPolicy struct {
 }
 
 func NewFakeIPPolicy(cfg config.FakeIP, store *FakeIPStore, matcher *RoutingMatcher, filter *fakeIPFilterMatcher, epoch uint64) *FakeIPPolicy {
-	return &FakeIPPolicy{
+	p := &FakeIPPolicy{
 		enabled: cfg.Enable && store != nil,
 		ttl:     uint32(cfg.ResolvedTTL()),
-		store:   store,
 		matcher: matcher,
 		filter:  filter,
 		epoch:   epoch,
 	}
+	p.store.Store(store)
+	return p
 }
 
 func (p *FakeIPPolicy) Enabled() bool {
-	return p != nil && p.enabled && p.store != nil && p.store.Ready()
+	return p != nil && p.enabled && p.Store().Ready()
 }
 
 func (p *FakeIPPolicy) ShouldFake(qname string, qtype uint16, src netip.Addr, mac [6]byte, dests []netip.Addr) bool {
@@ -186,11 +188,7 @@ func (p *FakeIPPolicy) packedAnswer(qname string, qtype uint16) ([]byte, error) 
 }
 
 func (p *FakeIPPolicy) assign(qname string) (netip.Addr, netip.Addr, error) {
-	v4, v6, ok := p.store.Lookup(qname)
-	if ok && (!p.inet6Enabled() || v6.IsValid()) {
-		return v4, v6, nil
-	}
-	v4, v6, _, err := p.store.Assign(qname)
+	v4, v6, _, err := p.Store().assign(qname, p.ttl)
 	if err != nil {
 		return netip.Addr{}, netip.Addr{}, err
 	}
@@ -198,14 +196,14 @@ func (p *FakeIPPolicy) assign(qname string) (netip.Addr, netip.Addr, error) {
 }
 
 func (p *FakeIPPolicy) inet6Enabled() bool {
-	return p != nil && p.store != nil && p.store.HasActiveInet6()
+	return p.Store().HasActiveInet6()
 }
 
 func (p *FakeIPPolicy) Store() *FakeIPStore {
 	if p == nil {
 		return nil
 	}
-	return p.store
+	return p.store.Load()
 }
 
 func fakeIPMsgHasIP(msg *dnsmessage.Msg, ipv6 bool) bool {

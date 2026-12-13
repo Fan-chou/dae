@@ -225,6 +225,7 @@ func (c *ControlPlane) CommitPreparedDatapath() error {
 		c.pendingFakeIPKernelSync = false
 		c.releaseCommittedDNSReloadState()
 		c.startConnStateJanitor()
+		c.fakeIPOpenedUncommitted = false
 		c.preparedDatapathCommit = false
 		return nil
 	}
@@ -287,6 +288,8 @@ func (c *ControlPlane) CommitPreparedDatapath() error {
 		if err := c.syncFakeIPKernelPrefixes(); err != nil {
 			if hadPrevStore {
 				prevStore.ApplyRanges(prevActive4, prevActive6)
+			} else if c.fakeIPOpenedUncommitted {
+				_ = c.rollbackUncommittedFakeIPOpen()
 			}
 			if rollbackErr := c.rollbackRoutingEpoch(); rollbackErr != nil {
 				return stderrors.Join(err, rollbackErr)
@@ -302,6 +305,7 @@ func (c *ControlPlane) CommitPreparedDatapath() error {
 		c.pendingGlobalRuntimeApply = false
 	}
 	c.releaseCommittedDNSReloadState()
+	c.fakeIPOpenedUncommitted = false
 	c.preparedDatapathCommit = false
 	return nil
 }
@@ -359,7 +363,7 @@ func (c *ControlPlane) RestoreSharedRuntimeStateForReloadRollback() error {
 		if c.fakeIPConfiguredEnable {
 			store.ApplyRanges(c.fakeIPConfiguredInet4, c.fakeIPConfiguredInet6)
 		} else {
-			store.RetireActive(c.fakeIPConfiguredInet4, c.fakeIPConfiguredInet6)
+			c.fakeIPPolicy.retainMappings(store)
 		}
 	}
 	var syncErr error

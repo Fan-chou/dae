@@ -8,6 +8,7 @@ package control
 import (
 	"context"
 	"fmt"
+	"net/netip"
 
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/config"
@@ -35,26 +36,33 @@ func (c *ControlPlane) initFakeIP(
 		return err
 	}
 	c.fakeIPConfiguredEnable = fake.Enable
-	c.fakeIPConfiguredInet4 = inet4
-	c.fakeIPConfiguredInet6 = inet6
 	c.fakeIPSharedStore = store
 	if !fake.Enable {
-		if store == nil || !store.Ready() {
+		// Disabled policies have no active pool, including the implicit
+		// default range. They may still need to route retired addresses.
+		if store == nil {
 			return nil
 		}
-		if c.preparedDatapathCommit {
-			c.pendingFakeIPRangeApply = func() {
-				store.RetireActive(inet4, inet6)
-			}
-		} else {
-			store.RetireActive(inet4, inet6)
+		// DNS and the datapath share this policy. Opening the shared store
+		// during the first enable must not expose a prepared candidate.
+		if !store.Ready() {
+			c.fakeIPPolicy = NewFakeIPPolicy(fake, nil, c.routingMatcher, nil, uint64(c.policyIdentity.Epoch()))
+			return nil
 		}
 		c.fakeIPPolicy = NewFakeIPPolicy(fake, store, c.routingMatcher, nil, uint64(c.policyIdentity.Epoch()))
+		retire := func() { c.fakeIPPolicy.retainMappings(store) }
+		if c.preparedDatapathCommit {
+			c.pendingFakeIPRangeApply = retire
+		} else {
+			retire()
+		}
 		return nil
 	}
 	if err := fake.Validate(); err != nil {
 		return err
 	}
+	c.fakeIPConfiguredInet4 = inet4
+	c.fakeIPConfiguredInet6 = inet6
 	if store == nil {
 		store = NewFakeIPStore(FakeIPStorePath(".", fake.Path), fake.ResolvedMaxEntries())
 		if err := store.Open(inet4, inet6); err != nil {
@@ -64,7 +72,12 @@ func (c *ControlPlane) initFakeIP(
 		c.fakeIPSharedStore = store
 	} else if opened, err := store.ensureDNSOpen(ctx, fake, inet4, inet6); err != nil {
 		return fmt.Errorf("open fakeip store: %w", err)
-	} else if !opened {
+	} else if opened {
+		if c.preparedDatapathCommit {
+			c.fakeIPOpenedUncommitted = true
+			c.deferFuncs = append(c.deferFuncs, c.rollbackUncommittedFakeIPOpen)
+		}
+	} else {
 		if c.preparedDatapathCommit {
 			c.pendingFakeIPRangeApply = func() {
 				store.ApplyRanges(inet4, inet6)
@@ -93,8 +106,28 @@ func (c *ControlPlane) initFakeIP(
 }
 
 func (c *ControlPlane) fakeIPStore() *FakeIPStore {
-	if c == nil || c.fakeIPPolicy == nil {
+	if c == nil {
 		return nil
 	}
 	return c.fakeIPPolicy.Store()
+}
+
+func (c *ControlPlane) rollbackUncommittedFakeIPOpen() error {
+	if c == nil || !c.fakeIPOpenedUncommitted {
+		return nil
+	}
+	c.fakeIPOpenedUncommitted = false
+	if c.fakeIPSharedStore != nil {
+		c.fakeIPSharedStore.revertUncommittedOpen()
+	}
+	return nil
+}
+
+// Publish the read-only view only after retiring the candidate pool. The
+// serving DNS controller may still be reading the policy during rollback.
+func (p *FakeIPPolicy) retainMappings(store *FakeIPStore) {
+	store.RetireActive(netip.Prefix{}, netip.Prefix{})
+	if p != nil {
+		p.store.Store(store)
+	}
 }

@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,10 +31,13 @@ const (
 	fakeIPStoreVersionV1     = 1
 	fakeIPStoreVersionV2     = 2
 	fakeIPStoreVersionV3     = 3
-	fakeIPStoreVersion       = 4
+	fakeIPStoreVersionV4     = 4
+	fakeIPStoreVersion       = 5
+	fakeIPHistoryEntryBytes  = 17 // unmasked IPv6 address and prefix bits
 	fakeIPWalAlloc           = uint8(1)
 	fakeIPWalAllocV2         = uint8(2)
 	fakeIPWalAllocV3         = uint8(3)
+	fakeIPWalReplace         = uint8(4) // V3 + victim IPv4, release count and released IPv4s
 	fakeIPRecordRetired      = uint8(1)
 	fakeIPFileMode           = 0o600
 	fakeIPDirMode            = 0o700
@@ -72,11 +76,14 @@ type fakeIPRecord struct {
 	origin4     netip.Prefix
 	origin6     netip.Prefix
 	updatedUnix int64
-	updatedNsec int32 // in-memory LRU precision, not part of the disk format
+	updatedNsec int32 // subsecond LRU order, only needed until the eviction is journaled
 	retiredUnix int64
 	seq         uint64
 	retired     bool
-	validUntil  int64 // earliest time a cached address may be reclaimed
+	// Publication and DNS cache lifetimes protect ownership independently
+	// of membership in the active LRU and long-lived flow leases.
+	publishing int
+	validUntil int64
 }
 
 type fakeIPGeneration struct {
@@ -143,14 +150,27 @@ type FakeIPStore struct {
 	lastCompactFailWalBytes int64
 	waiters                 map[uint64][]chan struct{}
 	maxLive                 int
-	maxBytes                int
-	diskOK                  bool
-	loadWarn                error
+	initialDir              string
+	initialMaxLive          int
+	openSeq                 uint64
+	maxBytes                int // WAL segment limit
+	snapshotLimit           int
+	snapshotReserved        int
+	// Retired owners recycled since the last assignment. Persist these
+	// with the next WAL record before any recycled address is published.
+	released    [][4]byte
+	releasedGen uint64
+	diskOK      bool
+	loadWarn    error
 	// epoch changes whenever memory is reset; leases from an older table
 	// never protect or release records in the new one.
 	epoch      uint64
 	leases     map[fakeIPInternID]int
 	leaseCount int
+	// Older AAAAs for a still-owned A record share its lease and lifetime.
+	// Only owners that switched IPv6 pools need this extra state.
+	previous6 map[fakeIPInternID][]netip.Prefix
+	kernel    fakeIPKernelPrefixes
 }
 
 func NewFakeIPStore(dir string, maxEntries int) *FakeIPStore {
@@ -166,13 +186,16 @@ func NewFakeIPStore(dir string, maxEntries int) *FakeIPStore {
 	// mappings or prevent them from being compacted again.
 	const fileLimit = 64 + config.FakeIPHardMaxEntries*512
 	return &FakeIPStore{
-		dir:      dir,
-		names:    make(map[string]fakeIPInternID),
-		rev4:     make(map[uint32]fakeIPInternID),
-		rev6:     make(map[[16]byte]fakeIPInternID),
-		waiters:  make(map[uint64][]chan struct{}),
-		maxLive:  maxEntries,
-		maxBytes: fileLimit,
+		dir:            dir,
+		initialDir:     dir,
+		initialMaxLive: maxEntries,
+		names:          make(map[string]fakeIPInternID),
+		rev4:           make(map[uint32]fakeIPInternID),
+		rev6:           make(map[[16]byte]fakeIPInternID),
+		waiters:        make(map[uint64][]chan struct{}),
+		maxLive:        maxEntries,
+		maxBytes:       fileLimit,
+		snapshotLimit:  fileLimit,
 	}
 }
 
@@ -233,8 +256,57 @@ func (s *FakeIPStore) openLocked(inet4, inet6 netip.Prefix) error {
 		// steady-state rotations always start without a pre-existing prev file.
 		_ = s.flushSnapshotLocked()
 	}
+	s.openSeq = s.seq
 	s.ready = true
 	return nil
+}
+
+// revertUncommittedOpen undoes a shared store's initial Open when the prepared
+// reload candidate that opened it fails before commit and no new assignments
+// were written to the store.
+func (s *FakeIPStore) revertUncommittedOpen() {
+	if s == nil {
+		return
+	}
+	s.kernel.mu.Lock()
+	s.mu.Lock()
+	if s.closed || !s.ready || s.seq != s.openSeq {
+		s.mu.Unlock()
+		s.kernel.mu.Unlock()
+		return
+	}
+	s.kernel.close()
+	s.kernel.retired = nil
+	s.kernel.dirty = false
+	s.ready = false
+	s.failUndurableWaitersLocked()
+	for (s.walSyncRunning && s.walSyncDone != nil) || (s.compacting && s.compactDone != nil) {
+		done := s.walSyncDone
+		if done == nil {
+			done = s.compactDone
+		}
+		s.mu.Unlock()
+		s.kernel.mu.Unlock()
+		<-done
+		s.kernel.mu.Lock()
+		s.mu.Lock()
+	}
+	if s.closed || s.seq != s.openSeq {
+		s.mu.Unlock()
+		s.kernel.mu.Unlock()
+		return
+	}
+	if s.wal != nil {
+		_ = s.wal.Close()
+		s.wal = nil
+		s.walBytes = 0
+	}
+	s.resetMemoryLocked(netip.Prefix{}, netip.Prefix{})
+	s.active = nil
+	s.dir = s.initialDir
+	s.maxLive = s.initialMaxLive
+	s.mu.Unlock()
+	s.kernel.mu.Unlock()
 }
 
 func (s *FakeIPStore) resetMemoryLocked(inet4, inet6 netip.Prefix) {
@@ -246,6 +318,10 @@ func (s *FakeIPStore) resetMemoryLocked(inet4, inet6 netip.Prefix) {
 	s.names = make(map[string]fakeIPInternID)
 	s.rev4 = make(map[uint32]fakeIPInternID)
 	s.rev6 = make(map[[16]byte]fakeIPInternID)
+	s.previous6 = nil
+	s.snapshotReserved = 0
+	s.released = nil
+	s.releasedGen++
 	s.seq = 0
 	s.durable = 0
 	s.syncErr = nil
@@ -273,8 +349,11 @@ func (s *FakeIPStore) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.kernel.mu.Lock()
+	s.kernel.close()
 	s.mu.Lock()
 	s.closed = true
+	s.kernel.mu.Unlock()
 	s.ready = false
 	s.failUndurableWaitersLocked()
 	for (s.walSyncRunning && s.walSyncDone != nil) || (s.compacting && s.compactDone != nil) {
@@ -376,6 +455,12 @@ func (s *FakeIPStore) prefixContainsLocked(addr netip.Addr) bool {
 			return true
 		}
 	}
+	// A retired prefix remains synthetic until its kernel deletion succeeds.
+	for _, p := range s.kernel.retired {
+		if p.Contains(addr) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -390,6 +475,12 @@ func (s *FakeIPStore) LookBack(addr netip.Addr) (string, bool) {
 	}
 	id, ok := s.lookBackLocked(addr)
 	if !ok || int(id) >= len(s.intern) {
+		return "", false
+	}
+	// Reservations block collisions immediately. Stable UDP aliases become
+	// routable only after WAL sync, including when decoded by another endpoint.
+	// DNS records may already have published addresses from an earlier seq.
+	if s.stableAliases && s.records[id].seq > s.durable {
 		return "", false
 	}
 	return s.intern[id], true
@@ -450,7 +541,13 @@ func (s *FakeIPStore) Lookup(qname string) (v4, v6 netip.Addr, ok bool) {
 	return v4, v6, ok
 }
 
-func (s *FakeIPStore) Assign(qname string) (v4, v6 netip.Addr, seq uint64, err error) {
+func (s *FakeIPStore) Assign(qname string) (netip.Addr, netip.Addr, uint64, error) {
+	return s.assign(qname, 0)
+}
+
+// assign holds the owner across group commit. A concurrent eviction may
+// retire it, but cannot recycle either address before DNS publication.
+func (s *FakeIPStore) assign(qname string, ttl uint32) (netip.Addr, netip.Addr, uint64, error) {
 	qname = canonicalizeFakeIPQname(qname)
 	if s == nil {
 		return netip.Addr{}, netip.Addr{}, 0, errFakeIPStoreClosed
@@ -459,97 +556,151 @@ func (s *FakeIPStore) Assign(qname string) (v4, v6 netip.Addr, seq uint64, err e
 		return netip.Addr{}, netip.Addr{}, 0, fmt.Errorf("empty qname")
 	}
 	s.mu.Lock()
-	if !s.ready || s.closed || s.active == nil {
+	defer func() {
+		prune := s.kernel.dirty
 		s.mu.Unlock()
+		if prune {
+			s.pruneKernelPrefixes()
+		}
+	}()
+	if !s.ready || s.closed || s.active == nil || !s.active.inet4.IsValid() {
 		return netip.Addr{}, netip.Addr{}, 0, errFakeIPNotReady
 	}
-	now := time.Now()
-	s.expireTombstonesLocked(now)
-	if id, hit := s.active.forward[qname]; hit && int(id) < len(s.records) && !s.records[id].retired {
-		if err := s.ensureActiveV6Locked(id); err != nil {
-			s.mu.Unlock()
-			return netip.Addr{}, netip.Addr{}, 0, err
-		}
-		s.touchLocked(qname, now)
-		return s.waitPublishedLocked(s.records[id])
-	}
-	if rec, _, ok := s.reviveSamePoolLocked(qname); ok {
-		return s.waitPublishedLocked(rec)
-	}
-	restoreEvict, err := s.evictIfNeededLocked()
+	id, err := s.reserveDNSLocked(qname)
 	if err != nil {
-		s.mu.Unlock()
 		return netip.Addr{}, netip.Addr{}, 0, err
-	}
-	v4, err = s.allocateLocked(qname, true)
-	if err != nil {
-		restoreEvict()
-		s.mu.Unlock()
-		return netip.Addr{}, netip.Addr{}, 0, err
-	}
-	if s.active.inet6.IsValid() {
-		v6, err = s.allocateLocked(qname, false)
-		if err != nil {
-			restoreEvict()
-			s.mu.Unlock()
-			return netip.Addr{}, netip.Addr{}, 0, err
-		}
-	}
-	seq = s.seq + 1
-	rec := fakeIPRecord{qname: qname, ipv4: v4, ipv6: v6, origin4: s.active.inet4, origin6: s.active.inet6, updatedUnix: now.Unix(), updatedNsec: int32(now.Nanosecond()), seq: seq}
-	if err := s.appendWalLocked(rec); err != nil {
-		restoreEvict()
-		s.mu.Unlock()
-		return netip.Addr{}, netip.Addr{}, 0, err
-	}
-	s.seq = seq
-	id := s.internLocked(qname)
-	if int(id) < len(s.records) && s.records[id].qname == qname &&
-		(s.records[id].retired || s.records[id].ipv4 != v4 || s.records[id].ipv6 != v6) &&
-		(s.records[id].ipv4.IsValid() || s.records[id].ipv6.IsValid()) {
-		id = s.internNewLocked(qname)
-	}
-	if int(id) < len(s.records) {
-		s.records[id] = rec
-	} else {
-		s.records = append(s.records, rec)
-	}
-	s.active.forward[qname] = id
-	s.indexReverseLocked(id, rec)
-	if off, ok := fakeIPOffset(s.active.inet4, v4); ok {
-		s.active.v4[off] = id
-		s.active.usedV4[off] = struct{}{}
-	}
-	if off, ok := fakeIPOffset(s.active.inet6, v6); ok {
-		s.active.v6[off] = id
-		s.active.usedV6[off] = struct{}{}
-	}
-	ch := s.waiterLocked(seq)
-	s.mu.Unlock()
-	<-ch
-	return s.publishedAfterWait(v4, v6, seq)
-}
-
-func (s *FakeIPStore) reviveSamePoolLocked(qname string) (fakeIPRecord, fakeIPInternID, bool) {
-	id, ok := s.names[qname]
-	if !ok || int(id) >= len(s.records) || s.active == nil {
-		return fakeIPRecord{}, 0, false
 	}
 	rec := s.records[id]
-	if rec.qname != qname || !rec.ipv4.IsValid() {
-		return fakeIPRecord{}, 0, false
+	v4, v6 := s.liveAddrsLocked(rec)
+	var seq uint64
+	if rec.seq > s.durable {
+		seq = rec.seq
+		epoch := s.epoch
+		s.records[id].publishing++
+		ch := s.waiterLocked(seq)
+		s.mu.Unlock()
+		<-ch
+		s.mu.Lock()
+		if s.epoch != epoch {
+			return netip.Addr{}, netip.Addr{}, 0, errFakeIPLeaseMappingChanged
+		}
+		s.records[id].publishing--
+		if s.closed {
+			return netip.Addr{}, netip.Addr{}, 0, errFakeIPStoreClosed
+		}
+		if s.durable < seq {
+			err := s.syncErr
+			if err == nil {
+				err = errFakeIPNotDurable
+			}
+			return netip.Addr{}, netip.Addr{}, 0, fmt.Errorf("fakeip mapping not durable: %w", err)
+		}
+		for _, addr := range []netip.Addr{v4, v6} {
+			if !addr.IsValid() {
+				continue
+			}
+			if owner, ok := s.lookBackLocked(addr); !ok || owner != id || s.records[id].qname != qname {
+				return netip.Addr{}, netip.Addr{}, 0, errFakeIPLeaseMappingChanged
+			}
+		}
 	}
-	if rec.origin4 != s.active.inet4 || !s.active.inet4.Contains(rec.ipv4) {
-		return fakeIPRecord{}, 0, false
+	if ttl > 0 {
+		// Round up: a response issued late in a second gets its full TTL.
+		s.records[id].validUntil = max(s.records[id].validUntil, time.Now().Unix()+int64(ttl)+1)
 	}
-	rec.retired = false
-	rec.retiredUnix = 0
+	return v4, v6, seq, nil
+}
+
+// Both new and revived owners consume a live slot. Select the victim
+// without mutating the table, then commit both sides in one WAL record.
+func (s *FakeIPStore) reserveDNSLocked(qname string) (fakeIPInternID, error) {
 	now := time.Now()
-	rec.updatedUnix, rec.updatedNsec = now.Unix(), int32(now.Nanosecond())
-	s.records[id] = rec
+	id, active := s.active.forward[qname]
+	if active && (!s.active.inet6.IsValid() || s.active.inet6.Contains(s.records[id].ipv6)) {
+		s.touchLocked(qname, now)
+		return id, nil
+	}
+	s.expireTombstonesLocked(now)
+	found := active
+	victim := -1
+	if !active {
+		id, found = s.revivableOwnerLocked(qname)
+		if s.stableAliases {
+			// Legacy peer records allocated a pair through Assign. They
+			// obey the same non-recycling rule as single-family aliases.
+			if !found {
+				if err := s.checkPeerCapacityLocked(); err != nil {
+					return 0, err
+				}
+			}
+		} else {
+			victim = s.evictionCandidateLocked()
+		}
+		// Allow one admission beyond the live and tombstone budgets:
+		// expiry runs before this assignment retires its victim. Leases
+		// have a separate hard cap and cannot be reclaimed for space.
+		if !found && len(s.records)-len(s.freeIDs) >= 2*s.maxLive+len(s.leases)+1 {
+			return 0, fmt.Errorf("fakeip table full: outstanding publications or DNS TTLs")
+		}
+	}
+	var rec fakeIPRecord
+	if found {
+		rec = s.records[id]
+	} else {
+		v4, err := s.allocateLocked(qname, true)
+		if err != nil {
+			return 0, err
+		}
+		rec = fakeIPRecord{qname: qname, ipv4: v4, origin4: s.active.inet4}
+	}
+	if s.active.inet6.IsValid() && !s.active.inet6.Contains(rec.ipv6) {
+		v6, err := s.nextIPv6Locked(id, rec)
+		if err != nil {
+			return 0, err
+		}
+		rec.ipv6, rec.origin6 = v6, s.active.inet6
+	}
+	rec.retired, rec.retiredUnix = false, 0
+	rec.updatedUnix, rec.updatedNsec, rec.seq = now.Unix(), int32(now.Nanosecond()), s.seq+1
+	var evicted netip.Addr
+	if victim >= 0 {
+		evicted = s.records[victim].ipv4
+	}
+	if err := s.checkSnapshotBudgetLocked(id, found, rec); err != nil {
+		return 0, err
+	}
+	if err := s.appendAssignmentLocked(rec, evicted); err != nil {
+		return 0, err
+	}
+	s.seq = rec.seq
+	if victim >= 0 {
+		s.retireOwnerLocked(fakeIPInternID(victim), rec.updatedUnix)
+	}
+	if !found {
+		id = s.internNewLocked(qname)
+	} else if !active {
+		// A revived owner may still be linked from a previous generation
+		// with the same IPv4 pool. Restoring it must not reactivate a
+		// later eviction.
+		for _, gen := range s.retired {
+			if prior, ok := gen.forward[qname]; ok && prior == id {
+				delete(gen.forward, qname)
+			}
+		}
+	}
+	s.installRecordLocked(id, rec)
 	s.active.forward[qname] = id
 	s.markUsedLocked(s.active, id, rec)
-	return rec, id, true
+	return id, nil
+}
+
+func (s *FakeIPStore) revivableOwnerLocked(qname string) (fakeIPInternID, bool) {
+	id, ok := s.names[qname]
+	if !ok || int(id) >= len(s.records) || s.active == nil {
+		return 0, false
+	}
+	rec := s.records[id]
+	return id, rec.qname == qname && rec.origin4 == s.active.inet4 && s.active.inet4.Contains(rec.ipv4)
 }
 
 func (s *FakeIPStore) liveAddrsLocked(rec fakeIPRecord) (v4, v6 netip.Addr) {
@@ -560,31 +711,6 @@ func (s *FakeIPStore) liveAddrsLocked(rec fakeIPRecord) (v4, v6 netip.Addr) {
 		v6 = rec.ipv6
 	}
 	return v4, v6
-}
-
-func (s *FakeIPStore) waitPublishedLocked(rec fakeIPRecord) (netip.Addr, netip.Addr, uint64, error) {
-	v4, v6 := s.liveAddrsLocked(rec)
-	if rec.seq == 0 || rec.seq <= s.durable {
-		s.mu.Unlock()
-		return v4, v6, 0, nil
-	}
-	ch := s.waiterLocked(rec.seq)
-	s.mu.Unlock()
-	<-ch
-	return s.publishedAfterWait(v4, v6, rec.seq)
-}
-
-func (s *FakeIPStore) publishedAfterWait(v4, v6 netip.Addr, seq uint64) (netip.Addr, netip.Addr, uint64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.durable >= seq {
-		return v4, v6, seq, nil
-	}
-	err := s.syncErr
-	if err == nil {
-		err = errFakeIPNotDurable
-	}
-	return netip.Addr{}, netip.Addr{}, 0, fmt.Errorf("fakeip mapping not durable: %w", err)
 }
 
 func (s *FakeIPStore) WaitDurable(seq uint64) error {
@@ -631,6 +757,8 @@ func (s *FakeIPStore) ApplyRanges(inet4, inet6 netip.Prefix) {
 	if s == nil {
 		return
 	}
+	s.kernel.mu.Lock()
+	defer s.kernel.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.applyRangesLocked(inet4, inet6, false)
@@ -640,6 +768,8 @@ func (s *FakeIPStore) RetireActive(next4, next6 netip.Prefix) {
 	if s == nil {
 		return
 	}
+	s.kernel.mu.Lock()
+	defer s.kernel.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.applyRangesLocked(next4, next6, true)
@@ -680,11 +810,9 @@ func (s *FakeIPStore) retireActiveGenerationLocked() {
 	}
 	now := time.Now().Unix()
 	s.retired = append(s.retired, s.active)
-	for i := range s.records {
-		if _, ok := s.active.forward[s.records[i].qname]; ok {
-			s.records[i].retired = true
-			s.records[i].retiredUnix = now
-		}
+	for _, id := range s.active.forward {
+		s.records[id].retired = true
+		s.records[id].retiredUnix = now
 	}
 }
 
@@ -734,15 +862,10 @@ func (s *FakeIPStore) adoptParkedInet6Locked(inet6 netip.Prefix) {
 	if s.active.v6 == nil {
 		s.active.v6 = make(map[uint32]fakeIPInternID)
 	}
-	for id, rec := range s.records {
-		if rec.qname == "" || rec.retired {
-			continue
-		}
-		if _, ok := s.active.forward[rec.qname]; !ok {
-			continue
-		}
+	for _, id := range s.active.forward {
+		rec := s.records[id]
 		if off, ok := fakeIPOffset(s.active.inet6, rec.ipv6); ok {
-			s.active.v6[off] = fakeIPInternID(id)
+			s.active.v6[off] = id
 			s.active.usedV6[off] = struct{}{}
 		}
 	}
@@ -777,30 +900,15 @@ func (s *FakeIPStore) ensureParkedInet6Locked(origin6 netip.Prefix, id fakeIPInt
 	s.markUsedLocked(parked, id, rec)
 }
 
-func (s *FakeIPStore) ensureActiveV6Locked(id fakeIPInternID) error {
-	if s.active == nil || !s.active.inet6.IsValid() || int(id) >= len(s.records) {
-		return nil
+func (s *FakeIPStore) nextIPv6Locked(id fakeIPInternID, rec fakeIPRecord) (netip.Addr, error) {
+	if rec.ipv6.IsValid() {
+		for _, prior := range s.previous6[id] {
+			if s.active.inet6.Contains(prior.Addr()) {
+				return prior.Addr(), nil
+			}
+		}
 	}
-	rec := s.records[id]
-	if s.active.inet6.Contains(rec.ipv6) {
-		return nil
-	}
-	v6, err := s.allocateLocked(rec.qname, false)
-	if err != nil {
-		return err
-	}
-	next := rec
-	next.ipv6 = v6
-	next.origin6 = s.active.inet6
-	next.seq = s.seq + 1
-	if err := s.appendWalLocked(next); err != nil {
-		return err
-	}
-	s.seq = next.seq
-	s.records[id] = next
-	s.indexReverseLocked(id, next)
-	s.markUsedLocked(s.active, id, next)
-	return nil
+	return s.allocateLocked(rec.qname, false)
 }
 
 func (s *FakeIPStore) restoreMatchingRetiredLocked(inet4, inet6 netip.Prefix) {
@@ -811,16 +919,12 @@ func (s *FakeIPStore) restoreMatchingRetiredLocked(inet4, inet6 netip.Prefix) {
 		}
 		s.active = gen
 		s.retired = append(s.retired[:i], s.retired[i+1:]...)
-		for idx, rec := range s.records {
-			if rec.qname == "" {
-				continue
-			}
-			if _, ok := gen.forward[rec.qname]; !ok {
-				continue
-			}
-			s.records[idx].retired = false
-			s.records[idx].retiredUnix = 0
+		for name, id := range gen.forward {
+			s.records[id].retired = false
+			s.records[id].retiredUnix = 0
+			s.names[name] = id
 		}
+		s.trimActiveLocked(time.Now().Unix())
 		return
 	}
 }
@@ -922,140 +1026,139 @@ func (s *FakeIPStore) compareAge(i, j fakeIPInternID) int {
 	return cmp.Compare(a.seq, b.seq)
 }
 
-func (s *FakeIPStore) evictIfNeededLocked() (restore func(), err error) {
-	restore = func() {}
-	if s.stableAliases {
-		if len(s.names) >= s.maxLive {
-			return restore, fmt.Errorf("UDP peer mapping table full (limit %d); increase udp_cross_family_max_entries and restart while retaining the mapping files", s.maxLive)
-		}
-		return restore, nil
+func (s *FakeIPStore) evictionCandidateLocked() int {
+	if len(s.active.forward) < s.maxLive {
+		return -1
 	}
-	if s.active != nil && len(s.active.forward) < s.maxLive {
-		return restore, nil
-	}
-	live := 0
-	oldestIdx := -1
-	for i, rec := range s.records {
-		if rec.qname == "" || rec.retired {
-			continue
-		}
-		if _, ok := s.active.forward[rec.qname]; !ok {
-			continue
-		}
-		live++
-		if oldestIdx < 0 || s.compareAge(fakeIPInternID(i), fakeIPInternID(oldestIdx)) < 0 {
-			oldestIdx = i
+	victim := -1
+	for _, id := range s.active.forward {
+		if victim < 0 || s.compareAge(id, fakeIPInternID(victim)) < 0 {
+			victim = int(id)
 		}
 	}
-	if live < s.maxLive {
-		return restore, nil
+	return victim
+}
+
+func (s *FakeIPStore) retireOwnerLocked(id fakeIPInternID, at int64) {
+	rec := &s.records[id]
+	rec.retired, rec.retiredUnix = true, at
+	if current, ok := s.active.forward[rec.qname]; ok && current == id {
+		delete(s.active.forward, rec.qname)
 	}
-	if oldestIdx < 0 {
-		return restore, fmt.Errorf("fakeip table full")
+}
+
+// A pending publication, cached DNS answer or live flow still needs the
+// reverse mapping, even under memory or snapshot pressure.
+func (s *FakeIPStore) reclaimableLocked(i int, now int64) bool {
+	r := &s.records[i]
+	return r.retired && r.publishing == 0 && r.validUntil <= now && !s.leasedLocked(i)
+}
+
+func (s *FakeIPStore) compareRetirement(i, j int) int {
+	a, b := s.records[i], s.records[j]
+	at, bt := a.retiredUnix, b.retiredUnix
+	if at == 0 {
+		at = a.updatedUnix
 	}
-	// Evict the idle ACTIVE (smallest updatedUnix = last DNS assign/lookup),
-	// not the first-allocated name. Popular names stay if they keep resolving.
-	rec := s.records[oldestIdx]
-	id := fakeIPInternID(oldestIdx)
-	s.records[oldestIdx].retired = true
-	s.records[oldestIdx].retiredUnix = time.Now().Unix()
-	delete(s.active.forward, rec.qname)
-	restore = func() {
-		s.records[oldestIdx] = rec
-		if s.active != nil {
-			s.active.forward[rec.qname] = id
-		}
+	if bt == 0 {
+		bt = b.updatedUnix
 	}
-	return restore, nil
+	if c := cmp.Compare(at, bt); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.seq, b.seq)
 }
 
 func (s *FakeIPStore) expireTombstonesLocked(now time.Time) {
-	if s.stableAliases {
-		return
-	}
-	if s.active != nil && len(s.records)-len(s.freeIDs) <= len(s.active.forward) {
+	if s.stableAliases || (s.active != nil && len(s.records)-len(s.freeIDs) <= len(s.active.forward)) {
 		return
 	}
 	graceSec := int64(fakeIPTombstoneGrace / time.Second)
 	nowUnix := now.Unix()
 	var live []int
-	for i, rec := range s.records {
-		if rec.qname == "" || !rec.retired || rec.validUntil > nowUnix {
+	for i := range s.records {
+		if !s.reclaimableLocked(i, nowUnix) {
 			continue
 		}
-		if s.leasedLocked(i) {
-			// A rebuilt association still uses this address. It neither
-			// expires nor counts toward the tombstone overflow.
-			continue
-		}
-		at := rec.retiredUnix
+		at := s.records[i].retiredUnix
 		if at > 0 && (graceSec <= 0 || nowUnix-at >= graceSec) {
-			s.releaseTombstoneLocked(i)
+			s.releaseOwnerLocked(i)
 			continue
 		}
 		live = append(live, i)
 	}
 	extra := len(live) - s.maxLive
-	for n := 0; n < extra; n++ {
-		oldest := -1
-		oldestAt := int64(1<<63 - 1)
-		for _, i := range live {
-			rec := s.records[i]
-			if rec.qname == "" || !rec.retired {
-				continue
-			}
-			at := rec.retiredUnix
-			if at == 0 {
-				at = rec.updatedUnix
-			}
-			if at < oldestAt {
-				oldestAt = at
-				oldest = i
-			}
+	if extra == 1 {
+		s.releaseOwnerLocked(slices.MinFunc(live, s.compareRetirement))
+	} else if extra > 1 {
+		// Many TTLs can expire together. Avoid one full scan per release.
+		slices.SortFunc(live, s.compareRetirement)
+		for _, i := range live[:extra] {
+			s.releaseOwnerLocked(i)
 		}
-		if oldest < 0 {
-			return
-		}
-		s.releaseTombstoneLocked(oldest)
 	}
 }
 
-func (s *FakeIPStore) releaseTombstoneLocked(i int) {
-	if i < 0 || i >= len(s.records) {
+func (s *FakeIPStore) releaseOwnerLocked(i int) {
+	if i < 0 || i >= len(s.records) || s.records[i].qname == "" || s.records[i].publishing != 0 || s.leasedLocked(i) {
 		return
 	}
+	id := fakeIPInternID(i)
 	rec := s.records[i]
-	if rec.ipv4.IsValid() {
+	if rec.ipv4.IsValid() && s.rev4[fakeIPv4Key(rec.ipv4)] == id {
+		if s.ready && !s.stableAliases {
+			s.released = append(s.released, rec.ipv4.As4())
+		}
 		delete(s.rev4, fakeIPv4Key(rec.ipv4))
 	}
-	if rec.ipv6.IsValid() {
+	if rec.ipv6.IsValid() && s.rev6[rec.ipv6.As16()] == id {
 		delete(s.rev6, rec.ipv6.As16())
 	}
-	gens := make([]*fakeIPGeneration, 0, 1+len(s.retired))
-	if s.active != nil {
-		gens = append(gens, s.active)
+	history := s.previous6[id]
+	s.snapshotReserved -= snapshotOwnerBudget(rec, len(history))
+	for _, prior := range history {
+		if key := prior.Addr().As16(); s.rev6[key] == id {
+			delete(s.rev6, key)
+		}
 	}
-	gens = append(gens, s.retired...)
-	for _, gen := range gens {
-		if off, ok := fakeIPOffset(gen.inet4, rec.ipv4); ok {
+	// A name can have a different owner in another generation. Unlink
+	// only this slot's entries before making the ID available for reuse.
+	unlink := func(gen *fakeIPGeneration) {
+		if off, ok := fakeIPOffset(gen.inet4, rec.ipv4); ok && gen.v4[off] == id {
 			delete(gen.v4, off)
 			delete(gen.usedV4, off)
 		}
-		if off, ok := fakeIPOffset(gen.inet6, rec.ipv6); ok {
-			delete(gen.v6, off)
-			delete(gen.usedV6, off)
+		if gen.forward[rec.qname] == id {
+			delete(gen.forward, rec.qname)
 		}
-		delete(gen.forward, rec.qname)
+		gen.releaseIPv6(id, rec.ipv6)
+		for _, prior := range history {
+			gen.releaseIPv6(id, prior.Addr())
+		}
 	}
-	if id, ok := s.names[rec.qname]; ok && int(id) == i {
+	if s.active != nil {
+		unlink(s.active)
+	}
+	for _, gen := range s.retired {
+		hadMappings := gen.hasMappings()
+		unlink(gen)
+		if hadMappings && !gen.hasMappings() {
+			s.kernel.dirty = true
+		}
+	}
+	delete(s.previous6, id)
+	if s.names[rec.qname] == id {
 		delete(s.names, rec.qname)
 	}
 	s.records[i] = fakeIPRecord{}
-	if i < len(s.intern) {
-		s.intern[i] = ""
-	}
-	if !s.leasedLocked(i) {
-		s.freeIDs = append(s.freeIDs, fakeIPInternID(i))
+	s.intern[i] = ""
+	s.freeIDs = append(s.freeIDs, id)
+}
+
+func (g *fakeIPGeneration) releaseIPv6(id fakeIPInternID, addr netip.Addr) {
+	if off, ok := fakeIPOffset(g.inet6, addr); ok && g.v6[off] == id {
+		delete(g.v6, off)
+		delete(g.usedV6, off)
 	}
 }
 
@@ -1310,6 +1413,84 @@ func fakeIPAddrFrom16(raw [16]byte) netip.Addr {
 	return netip.AddrFrom16(raw)
 }
 
+// Budget for the largest encoded origin pair (6 + 18 bytes), including a
+// retired generation and a separately parked AAAA pool per owner. Reserve
+// room for later range changes even when today's generation is shared.
+func snapshotOwnerBudget(rec fakeIPRecord, history int) int {
+	if rec.qname == "" {
+		return 0
+	}
+	const prefixPair = 6 + 18
+	return fakeIPSnapshotRecordMaxLen(len(rec.qname)) + 4 + 2*prefixPair + history*(fakeIPHistoryEntryBytes+prefixPair)
+}
+
+func (s *FakeIPStore) checkSnapshotBudgetLocked(id fakeIPInternID, found bool, rec fakeIPRecord) error {
+	const header = 8 + 4 + 8 + 6 + 18 + 4 + 4
+	delta := snapshotOwnerBudget(rec, 0)
+	if found {
+		old := s.records[id]
+		delta -= snapshotOwnerBudget(old, 0)
+		if old.ipv6.IsValid() && old.ipv6 != rec.ipv6 {
+			if !slices.ContainsFunc(s.previous6[id], func(p netip.Prefix) bool { return p.Addr() == rec.ipv6 }) {
+				delta += snapshotOwnerBudget(rec, 1) - snapshotOwnerBudget(rec, 0)
+			}
+		}
+	}
+	need := header + s.snapshotReserved + delta - s.snapshotLimit
+	if delta <= 0 || need <= 0 {
+		return nil
+	}
+
+	// Long names and pool histories can exhaust bytes before the count
+	// limit. Reclaim eligible tombstones in the same order as count-based
+	// expiry, without losing the owner being revived or its old AAAAs.
+	var candidates []int
+	for i := range s.records {
+		if (!found || i != int(id)) && s.reclaimableLocked(i, rec.updatedUnix) {
+			candidates = append(candidates, i)
+		}
+	}
+	slices.SortFunc(candidates, s.compareRetirement)
+	for n, i := range candidates {
+		need -= snapshotOwnerBudget(s.records[i], len(s.previous6[fakeIPInternID(i)]))
+		if need <= 0 {
+			for _, idx := range candidates[:n+1] {
+				s.releaseOwnerLocked(idx)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("fakeip snapshot capacity exhausted (limit %d bytes)", s.snapshotLimit)
+}
+
+// installRecordLocked is shared by assignment and recovery. An IPv6 pool
+// change updates one owner, even when a WAL or snapshot contains both pairs.
+func (s *FakeIPStore) installRecordLocked(id fakeIPInternID, rec fakeIPRecord) {
+	old := s.records[id]
+	s.snapshotReserved -= snapshotOwnerBudget(old, len(s.previous6[id]))
+	if old.ipv6.IsValid() && old.ipv6 != rec.ipv6 {
+		// Keep host bits so each address carries its original pool length.
+		prior := netip.PrefixFrom(old.ipv6, old.origin6.Bits())
+		if !prior.IsValid() {
+			prior = netip.PrefixFrom(old.ipv6, 96)
+		}
+		if s.previous6 == nil {
+			s.previous6 = make(map[fakeIPInternID][]netip.Prefix)
+		}
+		history := s.previous6[id]
+		for i, p := range history {
+			if p.Addr() == rec.ipv6 {
+				history = append(history[:i], history[i+1:]...)
+				break
+			}
+		}
+		s.previous6[id] = append(history, prior)
+	}
+	s.snapshotReserved += snapshotOwnerBudget(rec, len(s.previous6[id]))
+	s.records[id] = rec
+	s.indexReverseLocked(id, rec)
+}
+
 func (s *FakeIPStore) indexReverseLocked(id fakeIPInternID, rec fakeIPRecord) {
 	if rec.ipv4.IsValid() {
 		s.rev4[fakeIPv4Key(rec.ipv4)] = id
@@ -1320,6 +1501,10 @@ func (s *FakeIPStore) indexReverseLocked(id fakeIPInternID, rec fakeIPRecord) {
 }
 
 func (s *FakeIPStore) appendWalLocked(rec fakeIPRecord) error {
+	return s.appendAssignmentLocked(rec, netip.Addr{})
+}
+
+func (s *FakeIPStore) appendAssignmentLocked(rec fakeIPRecord, evicted netip.Addr) error {
 	if s.wal == nil || s.walDirUnsynced {
 		if s.wal == nil {
 			if err := s.openWalLocked(); err != nil {
@@ -1343,13 +1528,26 @@ func (s *FakeIPStore) appendWalLocked(rec fakeIPRecord) error {
 	if err != nil {
 		return err
 	}
-	need := fakeIPWalRecordMaxLen(len(rec.qname))
+	need := fakeIPWalRecordMaxLen(len(rec.qname)) + 8 + 4*len(s.released)
 	var stackBuf [512]byte
 	buf := stackBuf[:]
 	if need > len(buf) {
 		buf = make([]byte, need)
 	}
 	n := encodeFakeIPWalRecordV3(buf, rec)
+	if evicted.IsValid() || len(s.released) > 0 {
+		buf[0] = fakeIPWalReplace
+		var raw [4]byte
+		if evicted.IsValid() {
+			raw = evicted.As4()
+		}
+		n += copy(buf[n:], raw[:])
+		binary.LittleEndian.PutUint32(buf[n:], uint32(len(s.released)))
+		n += 4
+		for _, addr := range s.released {
+			n += copy(buf[n:], addr[:])
+		}
+	}
 	if s.maxBytes > 0 && s.walBytes+int64(n) > int64(s.maxBytes) {
 		// Enforce the same WAL size cap as loadLocked so Assign never confirms a
 		// mapping into a WAL file that crash recovery would quarantine as too large.
@@ -1373,6 +1571,8 @@ func (s *FakeIPStore) appendWalLocked(rec fakeIPRecord) error {
 		}
 		return err
 	}
+	s.released = s.released[:0]
+	s.releasedGen++
 	s.walBytes += int64(nw)
 	return nil
 }
@@ -1468,7 +1668,7 @@ func (s *FakeIPStore) loadLocked() error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if len(body) > s.maxBytes {
+	if len(body) > s.snapshotLimit {
 		return fmt.Errorf("fakeip snapshot too large")
 	}
 	if len(body) > 0 {
@@ -1514,9 +1714,7 @@ func (s *FakeIPStore) loadLocked() error {
 		}
 	}
 	s.durable = s.seq
-	now := time.Now()
-	s.restoreDNSCapacityLocked(now)
-	s.expireTombstonesLocked(now)
+	s.restoreDNSCapacityLocked(time.Now())
 	return nil
 }
 
@@ -1530,12 +1728,12 @@ func (s *FakeIPStore) decodeSnapshotLocked(body []byte) error {
 	off := 8
 	ver := binary.LittleEndian.Uint32(body[off:])
 	off += 4
-	if ver != fakeIPStoreVersion && ver != fakeIPStoreVersionV3 && ver != fakeIPStoreVersionV2 && ver != fakeIPStoreVersionV1 {
+	if ver < fakeIPStoreVersionV1 || ver > fakeIPStoreVersion {
 		return fmt.Errorf("unsupported fakeip version %d", ver)
 	}
 	decodePref := decodePrefix
 	var snapSeq uint64
-	if ver >= fakeIPStoreVersion {
+	if ver >= fakeIPStoreVersionV4 {
 		decodePref = decodePrefixV2
 		if off+8 > len(body) {
 			return io.ErrUnexpectedEOF
@@ -1607,6 +1805,26 @@ func (s *FakeIPStore) decodeSnapshotLocked(body []byte) error {
 		if rec.ipv4.IsValid() && rec.origin4.IsValid() && !rec.origin4.Contains(rec.ipv4) {
 			rec.origin4, rec.origin6 = inferOrphanFakeIPPrefixes(rec)
 		}
+		if ver >= fakeIPStoreVersion {
+			if len(body)-off < 4 {
+				return io.ErrUnexpectedEOF
+			}
+			histCount := binary.LittleEndian.Uint32(body[off:])
+			off += 4
+			if uint64(histCount)*fakeIPHistoryEntryBytes > uint64(len(body)-off) {
+				return io.ErrUnexpectedEOF
+			}
+			for range histCount {
+				older := rec
+				older.ipv6 = netip.AddrFrom16([16]byte(body[off : off+16]))
+				older.origin6 = netip.PrefixFrom(older.ipv6, int(body[off+16])).Masked()
+				if !older.origin6.IsValid() || older.ipv6.Is4In6() {
+					return fmt.Errorf("invalid fakeip IPv6 history")
+				}
+				off += fakeIPHistoryEntryBytes
+				s.placeRecordLocked(older)
+			}
+		}
 		s.placeRecordLocked(rec)
 	}
 	if snapSeq > s.seq {
@@ -1663,6 +1881,31 @@ func (s *FakeIPStore) genMatchingOriginLocked(p4, p6 netip.Prefix) *fakeIPGenera
 	return nil
 }
 
+// DNS ownership is identified by the name and its A address. The WAL has
+// no expiry records in older formats, so a later assignment of either
+// address to another owner is evidence that the old lifetime ended.
+func (s *FakeIPStore) recoveredOwnerLocked(rec fakeIPRecord) fakeIPInternID {
+	if s.stableAliases || !rec.ipv4.IsValid() {
+		return s.internLocked(rec.qname)
+	}
+	for _, addr := range []netip.Addr{rec.ipv4, rec.ipv6} {
+		if !addr.IsValid() {
+			continue
+		}
+		if id, ok := s.lookBackLocked(addr); ok {
+			old := s.records[id]
+			if old.qname != rec.qname || old.ipv4 != rec.ipv4 {
+				s.releaseOwnerLocked(int(id))
+			}
+		}
+	}
+	if id, ok := s.lookBackLocked(rec.ipv4); ok {
+		s.names[rec.qname] = id
+		return id
+	}
+	return s.internNewLocked(rec.qname)
+}
+
 func (s *FakeIPStore) placeRecordLocked(rec fakeIPRecord) {
 	if rec.qname == "" {
 		return
@@ -1677,19 +1920,19 @@ func (s *FakeIPStore) placeRecordLocked(rec fakeIPRecord) {
 	if !rec.origin4.IsValid() && !rec.origin6.IsValid() {
 		rec.origin4, rec.origin6 = inferOrphanFakeIPPrefixes(rec)
 	}
-	id := s.internLocked(rec.qname)
-	if int(id) < len(s.records) {
-		old := s.records[id]
-		if old.qname == rec.qname && old.ipv4.IsValid() && (old.ipv4 != rec.ipv4 || old.ipv6 != rec.ipv6) {
-			id = s.internNewLocked(rec.qname)
-		}
-	}
+	id := s.recoveredOwnerLocked(rec)
 	if rec.seq > s.seq {
 		s.seq = rec.seq
 	}
-	s.records[id] = rec
-	s.indexReverseLocked(id, rec)
+	s.installRecordLocked(id, rec)
 	if s.active != nil && !rec.retired && rec.origin4 == s.active.inet4 && s.active.inet4.Contains(rec.ipv4) {
+		if prev, exists := s.active.forward[rec.qname]; exists && prev != id {
+			at := rec.updatedUnix
+			if at == 0 {
+				at = time.Now().Unix()
+			}
+			s.retireOwnerLocked(prev, at)
+		}
 		s.active.forward[rec.qname] = id
 		s.markUsedLocked(s.active, id, rec)
 		if rec.ipv6.IsValid() && (!s.active.inet6.IsValid() || !s.active.inet6.Contains(rec.ipv6)) {
@@ -1728,7 +1971,7 @@ func (s *FakeIPStore) replayWalLocked(body []byte, snapSeq uint64) (validOff int
 			return int64(recStart), nil
 		}
 		recType := body[off]
-		if recType != fakeIPWalAlloc && recType != fakeIPWalAllocV2 && recType != fakeIPWalAllocV3 {
+		if recType < fakeIPWalAlloc || recType > fakeIPWalReplace {
 			return 0, fmt.Errorf("unknown fakeip wal type %d", recType)
 		}
 		seq := binary.LittleEndian.Uint64(body[off+1 : off+9])
@@ -1737,7 +1980,7 @@ func (s *FakeIPStore) replayWalLocked(body []byte, snapSeq uint64) (validOff int
 		switch recType {
 		case fakeIPWalAllocV2:
 			need += 5 + 5
-		case fakeIPWalAllocV3:
+		case fakeIPWalAllocV3, fakeIPWalReplace:
 			need += 1 + 1
 		}
 		if off+need > len(body) {
@@ -1761,9 +2004,9 @@ func (s *FakeIPStore) replayWalLocked(body []byte, snapSeq uint64) (validOff int
 			updatedUnix: updated,
 			seq:         seq,
 		}
-		if recType == fakeIPWalAllocV2 || recType == fakeIPWalAllocV3 {
+		if recType >= fakeIPWalAllocV2 {
 			decodePref := decodePrefix
-			if recType == fakeIPWalAllocV3 {
+			if recType >= fakeIPWalAllocV3 {
 				decodePref = decodePrefixV2
 			}
 			origin4, n, prefErr := decodePref(body[off:])
@@ -1785,10 +2028,39 @@ func (s *FakeIPStore) replayWalLocked(body []byte, snapSeq uint64) (validOff int
 			rec.origin4 = origin4
 			rec.origin6 = origin6
 		}
+		var evicted netip.Addr
+		var releases []byte
+		if recType == fakeIPWalReplace {
+			if len(body)-off < 8 {
+				return int64(recStart), nil
+			}
+			evicted = netip.AddrFrom4([4]byte(body[off : off+4]))
+			count := binary.LittleEndian.Uint32(body[off+4:])
+			off += 8
+			if uint64(count)*4 > uint64(len(body)-off) {
+				return int64(recStart), nil
+			}
+			releases = body[off : off+int(count)*4]
+			off += len(releases)
+		}
 		// Records already covered by the snapshot (seq <= snapSeq) must not
 		// resurrect entries that were later evicted before the snapshot.
 		if rec.seq > 0 && rec.seq <= snapSeq {
 			continue
+		}
+		// Apply only complete records. A torn release list cannot partially
+		// discard the previous snapshot's owners.
+		for len(releases) > 0 {
+			addr := netip.AddrFrom4([4]byte(releases[:4]))
+			if id, ok := s.lookBackLocked(addr); ok {
+				s.releaseOwnerLocked(int(id))
+			}
+			releases = releases[4:]
+		}
+		if evicted.IsValid() && !evicted.IsUnspecified() {
+			if id, ok := s.lookBackLocked(evicted); ok {
+				s.retireOwnerLocked(id, rec.updatedUnix)
+			}
 		}
 		s.placeRecordLocked(rec)
 	}
@@ -1832,7 +2104,7 @@ func decodeFakeIPRecord(b []byte, ver uint32) (fakeIPRecord, int, error) {
 	}
 	qlen := int(binary.LittleEndian.Uint16(b[:2]))
 	need := 2 + qlen + 4 + 16 + 8
-	if ver >= fakeIPStoreVersion {
+	if ver >= fakeIPStoreVersionV4 {
 		need += 1 + 8 + 1 + 1 + 8
 	} else if ver >= fakeIPStoreVersionV3 {
 		need += 1 + 8 + 5 + 5 + 8
@@ -1865,7 +2137,7 @@ func decodeFakeIPRecord(b []byte, ver uint32) (fakeIPRecord, int, error) {
 		rec.seq = binary.LittleEndian.Uint64(b[off : off+8])
 		off += 8
 		decodePref := decodePrefix
-		if ver >= fakeIPStoreVersion {
+		if ver >= fakeIPStoreVersionV4 {
 			decodePref = decodePrefixV2
 		}
 		origin4, n, err := decodePref(b[off:])
@@ -1904,6 +2176,7 @@ type fakeIPSnapshotData struct {
 	active6 netip.Prefix
 	retired []fakeIPPrefixPair
 	live    []fakeIPRecord
+	history map[int][]netip.Prefix // indexed by position in live, not reusable intern ID
 }
 
 func (s *FakeIPStore) captureSnapshotLocked() fakeIPSnapshotData {
@@ -1914,9 +2187,15 @@ func (s *FakeIPStore) captureSnapshotLocked() fakeIPSnapshotData {
 		}
 	}
 	live := make([]fakeIPRecord, 0, len(s.records))
-	for _, rec := range s.records {
+	history := make(map[int][]netip.Prefix, len(s.previous6))
+	for i, rec := range s.records {
 		if rec.qname == "" {
 			continue
+		}
+		// The compactor writes after dropping s.mu. Pool switches may
+		// mutate the backing array of previous6 during that write.
+		if prior := s.previous6[fakeIPInternID(i)]; len(prior) > 0 {
+			history[len(live)] = slices.Clone(prior)
 		}
 		live = append(live, rec)
 	}
@@ -1926,6 +2205,7 @@ func (s *FakeIPStore) captureSnapshotLocked() fakeIPSnapshotData {
 		active6: s.active.inet6,
 		retired: retired,
 		live:    live,
+		history: history,
 	}
 }
 
@@ -1934,9 +2214,11 @@ func (s *FakeIPStore) flushSnapshotLocked() error {
 		return nil
 	}
 	snap := s.captureSnapshotLocked()
-	if err := writeFakeIPSnapshotFile(s.dir, snap, s.maxBytes); err != nil {
+	if err := writeFakeIPSnapshotFile(s.dir, snap, s.snapshotLimit); err != nil {
 		return err
 	}
+	s.released = s.released[:0]
+	s.releasedGen++
 	// Only drop the previous rotated WAL segment after the replacement snapshot
 	// is durably renamed on disk; if snapshot write fails, keep mapping.wal.prev
 	// intact so recovery on the next Open replays all durable mappings.
@@ -1956,7 +2238,8 @@ func (s *FakeIPStore) flushSnapshotLocked() error {
 }
 
 func (s *FakeIPStore) needsCompactLocked() bool {
-	return s.walBytes >= int64(fakeIPWalCompactMinBytes) || (s.maxBytes > 0 && s.walBytes*2 >= int64(s.maxBytes))
+	pending := s.walBytes + int64(len(s.released)*4)
+	return pending >= int64(fakeIPWalCompactMinBytes) || (s.maxBytes > 0 && pending*2 >= int64(s.maxBytes))
 }
 
 func (s *FakeIPStore) compactRetryDeltaLocked() int64 {
@@ -1989,11 +2272,13 @@ func (s *FakeIPStore) maybeCompactLocked() error {
 			return nil
 		}
 		snap := s.captureSnapshotLocked()
+		limit := s.snapshotLimit
+		relGen, relN := s.releasedGen, len(s.released)
 		done := make(chan struct{})
 		s.compacting = true
 		s.compactDone = done
 		hook := fakeIPCompactBeforeWriteHook
-		go s.finishCompaction(snap, prevPath, done, hook)
+		go s.finishCompaction(snap, limit, relGen, relN, prevPath, done, hook)
 		return nil
 	}
 	if !s.needsCompactLocked() {
@@ -2021,11 +2306,13 @@ func (s *FakeIPStore) maybeCompactLocked() error {
 	}
 
 	snap := s.captureSnapshotLocked()
+	limit := s.snapshotLimit
+	relGen, relN := s.releasedGen, len(s.released)
 	done := make(chan struct{})
 	s.compacting = true
 	s.compactDone = done
 	hook := fakeIPCompactBeforeWriteHook
-	go s.finishCompaction(snap, prevPath, done, hook)
+	go s.finishCompaction(snap, limit, relGen, relN, prevPath, done, hook)
 	return nil
 }
 
@@ -2063,7 +2350,7 @@ func (s *FakeIPStore) rollbackRotationLocked(walPath, prevPath string, renamedTo
 	s.walDirUnsynced = false
 }
 
-func (s *FakeIPStore) finishCompaction(snap fakeIPSnapshotData, prevPath string, done chan struct{}, beforeWrite func()) {
+func (s *FakeIPStore) finishCompaction(snap fakeIPSnapshotData, snapshotLimit int, relGen uint64, relN int, prevPath string, done chan struct{}, beforeWrite func()) {
 	var writeErr error
 	var prevRemoved bool
 	defer func() {
@@ -2078,6 +2365,10 @@ func (s *FakeIPStore) finishCompaction(snap fakeIPSnapshotData, prevPath string,
 		} else {
 			s.lastCompactFail = time.Time{}
 			s.lastCompactFailWalBytes = 0
+			if relN > 0 && s.releasedGen == relGen && relN <= len(s.released) {
+				s.released = append(s.released[:0], s.released[relN:]...)
+				s.releasedGen++
+			}
 		}
 		close(done)
 		// If a retry just cleared a lingering mapping.wal.prev while the active
@@ -2092,7 +2383,7 @@ func (s *FakeIPStore) finishCompaction(snap fakeIPSnapshotData, prevPath string,
 	if beforeWrite != nil {
 		beforeWrite()
 	}
-	if err := writeFakeIPSnapshotFile(s.dir, snap, s.maxBytes); err != nil {
+	if err := writeFakeIPSnapshotFile(s.dir, snap, snapshotLimit); err != nil {
 		// Leave prevPath intact so crash recovery still replays all rotated records.
 		writeErr = err
 		return
@@ -2163,7 +2454,11 @@ func writeFakeIPSnapshot(w io.Writer, s *FakeIPStore) error {
 func writeFakeIPSnapshotData(w io.Writer, snap fakeIPSnapshotData) error {
 	var hdr [8 + 4 + 8]byte
 	copy(hdr[:8], fakeIPSnapshotMagic)
-	binary.LittleEndian.PutUint32(hdr[8:12], fakeIPStoreVersion)
+	version := uint32(fakeIPStoreVersionV4)
+	if len(snap.history) > 0 {
+		version = fakeIPStoreVersion
+	}
+	binary.LittleEndian.PutUint32(hdr[8:12], version)
 	binary.LittleEndian.PutUint64(hdr[12:20], snap.seq)
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
@@ -2193,7 +2488,7 @@ func writeFakeIPSnapshotData(w io.Writer, snap fakeIPSnapshotData) error {
 		return err
 	}
 	var stackBuf [512]byte
-	for _, rec := range snap.live {
+	for i, rec := range snap.live {
 		need := fakeIPSnapshotRecordMaxLen(len(rec.qname))
 		buf := stackBuf[:]
 		if need > len(buf) {
@@ -2202,6 +2497,21 @@ func writeFakeIPSnapshotData(w io.Writer, snap fakeIPSnapshotData) error {
 		n := encodeFakeIPSnapshotRecordV4(buf, rec)
 		if _, err := w.Write(buf[:n]); err != nil {
 			return err
+		}
+		if version >= fakeIPStoreVersion {
+			prior := snap.history[i]
+			binary.LittleEndian.PutUint32(buf, uint32(len(prior)))
+			if _, err := w.Write(buf[:4]); err != nil {
+				return err
+			}
+			for _, p := range prior {
+				raw := p.Addr().As16()
+				copy(buf, raw[:])
+				buf[16] = byte(p.Bits())
+				if _, err := w.Write(buf[:fakeIPHistoryEntryBytes]); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

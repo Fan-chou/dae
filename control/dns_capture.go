@@ -45,7 +45,7 @@ func (c *DnsController) captureDNSSampled(trace *observation.Trace, kind, upstre
 			if len(ips) < 32 {
 				ips = append(ips, ip.Unmap().String())
 			}
-			if policy := c.fakeIPPolicy(); policy != nil && policy.store != nil && policy.store.Contains(ip) {
+			if c.fakeIPAnswerStore().Contains(ip) {
 				facts.FakeIPs++
 			}
 		}

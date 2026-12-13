@@ -192,9 +192,13 @@ func (c *ControlPlane) realIPForFakeIPRoute(ctx context.Context, domain string, 
 		}
 		var lastErr error
 		for _, qtype := range qtypes {
-			if err := dns.EnsureRealAnswers(ctx, domain, qtype); err != nil {
+			ips, err := dns.ensureRealAnswers(ctx, domain, qtype)
+			if err != nil {
 				lastErr = err
 				continue
+			}
+			if ip, err := pickResolvedDialIP(ips, preferV6, c.fakeIPStore()); err == nil {
+				return ip, nil
 			}
 			if ip := c.realIPFromDnsCache(domain, preferV6); ip.IsValid() {
 				return ip, nil

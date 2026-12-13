@@ -6,11 +6,70 @@
 package control
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
+	"sync"
 
 	"github.com/cilium/ebpf"
 )
+
+// Serialize map publication and pruning with range switches. Keep an
+// independent map handle only while retired DNS prefixes exist: the owning
+// control plane can be ejected and closed while the store is still serving.
+// mu precedes FakeIPStore.mu. No map syscall runs under the store lock.
+type fakeIPKernelPrefixes struct {
+	mu sync.Mutex
+	m  *ebpf.Map
+	// Protected by FakeIPStore.mu so packet classification sees the same
+	// prefixes until the kernel confirms their removal.
+	retired []netip.Prefix
+	dirty   bool
+}
+
+func (k *fakeIPKernelPrefixes) close() {
+	if k.m != nil {
+		_ = k.m.Close()
+		k.m = nil
+	}
+}
+
+func (s *FakeIPStore) pruneKernelPrefixes() {
+	k := &s.kernel
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	s.mu.Lock()
+	if !k.dirty {
+		s.mu.Unlock()
+		return
+	}
+	k.dirty = false
+	pending := slices.Clone(k.retired)
+	s.mu.Unlock()
+	if k.m == nil {
+		return
+	}
+	active, retired := s.Prefixes()
+	for _, p := range pending {
+		if slices.Contains(active, p) || slices.Contains(retired, p) {
+			continue
+		}
+		err := k.m.Delete(cidrToBpfLpmKey(p))
+		s.mu.Lock()
+		if err == nil || errors.Is(err, ebpf.ErrKeyNotExist) {
+			k.retired = slices.DeleteFunc(k.retired, func(q netip.Prefix) bool { return p == q })
+		} else {
+			// Retry on the next assignment. Until then, unknown synthetic
+			// destinations still follow the normal fail-closed path.
+			k.dirty = true
+		}
+		s.mu.Unlock()
+	}
+	if len(k.retired) == 0 {
+		k.close()
+	}
+}
 
 func (c *ControlPlane) syncFakeIPKernelPrefixes() error {
 	if c == nil || c.core == nil {
@@ -21,9 +80,35 @@ func (c *ControlPlane) syncFakeIPKernelPrefixes() error {
 	if bpf == nil || bpf.FakeipLpmMap == nil {
 		return nil
 	}
-	var active, retired []netip.Prefix
+	var active, retired, dnsRetired []netip.Prefix
+	var handle *ebpf.Map
 	if store != nil {
+		store.kernel.mu.Lock()
+		defer store.kernel.mu.Unlock()
+		store.mu.RLock()
+		closed := store.closed
+		store.mu.RUnlock()
+		if closed {
+			return errFakeIPStoreClosed
+		}
 		active, retired = store.Prefixes()
+		for _, p := range retired {
+			if p.IsValid() && !slices.Contains(active, p) && !slices.Contains(dnsRetired, p) {
+				dnsRetired = append(dnsRetired, p)
+			}
+		}
+		if len(dnsRetired) > 0 {
+			var err error
+			handle, err = bpf.FakeipLpmMap.Clone()
+			if err != nil {
+				return fmt.Errorf("retain FakeIP prefix map: %w", err)
+			}
+			defer func() {
+				if handle != nil {
+					_ = handle.Close()
+				}
+			}()
+		}
 	}
 	if c.udpCrossFamily != nil {
 		a, r := c.udpCrossFamily.store.Prefixes()
@@ -72,6 +157,13 @@ func (c *ControlPlane) syncFakeIPKernelPrefixes() error {
 		if err := bpf.FakeipLpmMap.Delete(key); err != nil {
 			return err
 		}
+	}
+	if store != nil {
+		store.kernel.close()
+		store.kernel.m, handle = handle, nil
+		store.mu.Lock()
+		store.kernel.retired = dnsRetired
+		store.mu.Unlock()
 	}
 	return nil
 }

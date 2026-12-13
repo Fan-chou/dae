@@ -29,6 +29,7 @@ func TestFakeIPStore100kScale(t *testing.T) {
 	store := NewFakeIPStore(dir, 1)
 	store.maxLive = fakeIPScaleN
 	store.maxBytes = max(2<<20, 64+fakeIPScaleN*256)
+	store.snapshotLimit = store.maxBytes
 	v4 := netip.MustParsePrefix("198.18.0.0/15")
 	v6 := netip.MustParsePrefix("fd00:daee::/96")
 	if err := store.Open(v4, v6); err != nil {
@@ -135,6 +136,7 @@ func TestFakeIPStore100kScale(t *testing.T) {
 	loadStore := NewFakeIPStore(t.TempDir(), 1)
 	loadStore.maxLive = fakeIPScaleN
 	loadStore.maxBytes = store.maxBytes
+	loadStore.snapshotLimit = store.snapshotLimit
 	if err := loadStore.Open(v4, v6); err != nil {
 		t.Fatal(err)
 	}
@@ -159,8 +161,8 @@ func TestFakeIPStore100kScale(t *testing.T) {
 	if !firstOK || !first.IsValid() {
 		t.Fatal("reload lost first mapping")
 	}
-	if live < fakeIPScaleN/2 {
-		t.Fatalf("reload forward too small: %d", live)
+	if live != fakeIPScaleN {
+		t.Fatalf("reload forward size: %d, want %d", live, fakeIPScaleN)
 	}
 }
 
@@ -175,6 +177,7 @@ func TestFakeIPStoreEvictLatency32768(t *testing.T) {
 	store := NewFakeIPStore(dir, 1)
 	store.maxLive = n + samples + 8
 	store.maxBytes = max(2<<20, 64+store.maxLive*256)
+	store.snapshotLimit = store.maxBytes
 	v4 := netip.MustParsePrefix("198.18.0.0/15")
 	v6 := netip.MustParsePrefix("fd00:daee::/96")
 	if err := store.Open(v4, v6); err != nil {
@@ -206,10 +209,12 @@ func TestFakeIPStoreEvictLatency32768(t *testing.T) {
 	evictOnly := make([]time.Duration, samples)
 	for i := 0; i < samples; i++ {
 		start := time.Now()
-		if _, err := store.evictIfNeededLocked(); err != nil {
+		victim := store.evictionCandidateLocked()
+		if victim < 0 {
 			store.mu.Unlock()
-			t.Fatal(err)
+			t.Fatal("no eviction candidate")
 		}
+		store.retireOwnerLocked(fakeIPInternID(victim), time.Now().Unix())
 		evictOnly[i] = time.Since(start)
 		// put a dummy live slot back so the next sample still sees a full table
 		for idx := range store.records {
@@ -255,6 +260,7 @@ func TestFakeIPStoreAssignCostGrowsWithTable(t *testing.T) {
 			s := NewFakeIPStore(dir, 1)
 			s.maxLive = n + 8
 			s.maxBytes = max(2<<20, 64+(n+8)*256)
+			s.snapshotLimit = s.maxBytes
 			v4 := netip.MustParsePrefix("198.18.0.0/15")
 			v6 := netip.MustParsePrefix("fd00:daee::/96")
 			if err := s.Open(v4, v6); err != nil {
@@ -302,21 +308,9 @@ func (s *FakeIPStore) fillSequentialLocked(t *testing.T, n int) netip.Addr {
 			updatedUnix: now,
 			seq:         s.seq,
 		}
-		if int(id) < len(s.records) {
-			s.records[id] = rec
-		} else {
-			s.records = append(s.records, rec)
-		}
+		s.installRecordLocked(id, rec)
 		s.active.forward[qname] = id
-		s.indexReverseLocked(id, rec)
-		if off, ok := fakeIPOffset(s.active.inet4, v4); ok {
-			s.active.v4[off] = id
-			s.active.usedV4[off] = struct{}{}
-		}
-		if off, ok := fakeIPOffset(s.active.inet6, v6); ok {
-			s.active.v6[off] = id
-			s.active.usedV6[off] = struct{}{}
-		}
+		s.markUsedLocked(s.active, id, rec)
 	}
 	s.durable = s.seq
 	return first

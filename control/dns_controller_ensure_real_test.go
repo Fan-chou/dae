@@ -526,7 +526,7 @@ func BenchmarkEnsureRealAnswersRefresh(b *testing.B) {
 			})
 			b.ReportAllocs()
 			for b.Loop() {
-				if err := ctrl.queryAndMaybeStoreRealAnswers(b.Context(), qname, dnsmessage.TypeA); err != nil {
+				if _, err := ctrl.queryAndMaybeStoreRealAnswers(b.Context(), qname, dnsmessage.TypeA); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -606,5 +606,56 @@ func TestEnsureRealAnswersZeroTTLRemovesMatchingAnswer(t *testing.T) {
 	}
 	if _, ok := c.dnsCache.Load(c.cacheKey(qname, dnsmessage.TypeA)); ok {
 		t.Fatal("zero-TTL response left an answer available for stale serving")
+	}
+}
+
+func TestFakeIPDestinationRuleZeroTTL(t *testing.T) {
+	store, _ := newTestFakeIPStore(t, "other.example")
+	cp := testDialControlPlane(newTestFixedOutboundGroup(newTestEndpointDialer()))
+	attachFakeIPStore(cp, store)
+	cp.routingMatcher = testFakeIPMatcher(t, "dip(203.0.113.0/24) -> proxy\nfallback: direct", []string{"proxy"})
+	p := NewFakeIPPolicy(config.FakeIP{Enable: true}, store, cp.routingMatcher, nil, 1)
+	cp.controlPlaneDNSRuntime = controlPlaneDNSRuntime{dnsController: newEnsureRealTestController(t, store)}
+	const name = "zero.example."
+	makeResponse := func() *dnsmessage.Msg {
+		m := dnsAResponseMsg(name, "203.0.113.10")
+		m.Answer[0].Header().Ttl = 0
+		return m
+	}
+	client := makeResponse()
+	if err := cp.ActiveDnsController().NormalizeAndCacheDnsResp_(client, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RewriteMsg(client, netip.Addr{}, [6]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	fake := ipsFromAnswers(client.Answer)[0]
+	if !store.Contains(fake) {
+		t.Fatalf("no FakeIP issued: %s", fake)
+	}
+	var calls atomic.Int32
+	withStubDnsForwarder(t, func(ctx context.Context, data []byte) (*dnsmessage.Msg, error) {
+		var q dnsmessage.Msg
+		if err := q.Unpack(data); err != nil {
+			return nil, err
+		}
+		out := new(dnsmessage.Msg).SetReply(&q)
+		if q.Question[0].Qtype == dnsmessage.TypeA {
+			calls.Add(1)
+			out.Answer = makeResponse().Answer
+		}
+		return out, nil
+	})
+	for range 2 {
+		_, err := cp.chooseProxyDialer(t.Context(), &proxyDialParam{Outbound: consts.OutboundControlPlaneRouting, Src: netip.MustParseAddrPort("192.0.2.10:40000"), Dest: netip.AddrPortFrom(fake, 443), Network: "tcp"})
+		if err != nil {
+			t.Fatalf("issued=%v, fresh TTL=0 upstream 203.0.113.10, chooseProxyDialer err=%v", fake, err)
+		}
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected a fresh answer for each dial, got %d queries", got)
+	}
+	if ips := cp.ActiveDnsController().freshAnswerIPs(name, dnsmessage.TypeA); len(ips) != 0 {
+		t.Fatalf("zero TTL reusable: %v", ips)
 	}
 }

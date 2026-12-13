@@ -2499,10 +2499,12 @@ func TestCacheVersionsAreBoundedAfterRepeatedFreshUpdates(t *testing.T) {
 }
 
 func TestMultiProviderLoadRejectsFreshAndLastGoodGenerationMix(t *testing.T) {
-	aGeneration := "one"
+	var aGeneration atomic.Value
+	aGeneration.Store("one")
 	aServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set(providerGenerationHeader, aGeneration)
-		_, _ = fmt.Fprintf(w, "payload:\n  - a-%s.example\n", aGeneration)
+		current := aGeneration.Load().(string)
+		w.Header().Set(providerGenerationHeader, current)
+		_, _ = fmt.Fprintf(w, "payload:\n  - a-%s.example\n", current)
 	}))
 	bServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(providerGenerationHeader, "one")
@@ -2539,7 +2541,7 @@ func TestMultiProviderLoadRejectsFreshAndLastGoodGenerationMix(t *testing.T) {
 		t.Fatalf("initial cache generations = A:%q B:%q, want one/one", initialA.metadata.Generation, initialB.metadata.Generation)
 	}
 
-	aGeneration = "two"
+	aGeneration.Store("two")
 	bServer.Close()
 	second, err := loadWithOptions(context.Background(), providers, dir, http.DefaultClient, loadOptions{allowPrivate: true})
 	if err != nil {
@@ -2587,9 +2589,10 @@ func TestMultiProviderLoadRejectsFreshAndLastGoodGenerationMix(t *testing.T) {
 }
 
 func TestRestartRecoversInterruptedMultiProviderPublishWithoutMixedGeneration(t *testing.T) {
-	generation := "one"
+	var generation atomic.Value
+	generation.Store("one")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintf(w, "payload:\n  - generation-%s.example\n", generation)
+		_, _ = fmt.Fprintf(w, "payload:\n  - generation-%s.example\n", generation.Load())
 	}))
 
 	dir := t.TempDir()
@@ -2615,7 +2618,7 @@ func TestRestartRecoversInterruptedMultiProviderPublishWithoutMixedGeneration(t 
 	}
 
 	// Model a process dying after provider a switched but before provider b did.
-	generation = "two"
+	generation.Store("two")
 	if _, err := loadWithOptions(context.Background(), providers[:1], dir, http.DefaultClient, loadOptions{allowPrivate: true}); err != nil {
 		server.Close()
 		t.Fatalf("partial publish setup error = %v", err)

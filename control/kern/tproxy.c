@@ -101,7 +101,6 @@ struct {
 #define MAX_ARG_LEN 128
 #define IPV6_MAX_EXTENSIONS 8
 
-
 #define TPROXY_MARK 0x8000000
 
 #define NDP_REDIRECT 137
@@ -606,8 +605,8 @@ static __noinline int fakeip_icmp6_echo_reply(struct __sk_buff *skb,
 }
 
 static __always_inline int fakeip_lan_non_tcpudp(struct __sk_buff *skb,
-					    __u32 link_h_len, __u16 eth_proto,
-					    __u8 ip_proto, __u8 l4proto, __u32 icmp6_off)
+						 __u32 link_h_len, __u16 eth_proto,
+						 __u8 ip_proto, __u8 l4proto, __u32 icmp6_off)
 {
 	if (eth_proto == bpf_htons(ETH_P_IP) && ip_proto == IPPROTO_ICMP)
 		return fakeip_icmp4_echo_reply(skb, link_h_len);
@@ -2671,8 +2670,10 @@ __mark_udp_seen(struct tuples_key *key, bool is_wan_ingress_direction,
 	struct conn_state new_state = {};
 
 	__u64 *hint = bpf_map_lookup_elem(&udp_reply_hints, key);
+
 	if (hint && !has_rt) {
 		__u64 seen = *hint;
+
 		new_state.is_wan_ingress_direction =
 			now <= seen || now - seen <= UDP_CONN_STATE_TIMEOUT_NS;
 	}
@@ -3070,7 +3071,7 @@ static __always_inline bool udp_cached_route_valid(const struct conn_state *stat
 }
 
 static __always_inline void stamp_udp_route(struct conn_state *state,
-					     __u8 slot, __u8 outbound)
+					    __u8 slot, __u8 outbound)
 {
 	state->routing_epoch_slot = slot;
 	state->udp_policy_epoch = (outbound == OUTBOUND_DIRECT ||
@@ -3170,6 +3171,7 @@ static __noinline int do_tproxy_lan_ingress(struct __sk_buff *skb, __u32 link_h_
 
 		// Load routing from the conn_state we already looked up
 		union routing_meta meta = { .raw = tcp_state->meta.raw };
+
 		outbound = meta.data.outbound;
 		mark = meta.data.mark;
 

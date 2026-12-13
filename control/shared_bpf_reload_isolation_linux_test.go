@@ -19,7 +19,91 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestPreparedSharedBpfReloadRollbackPreservesKernelFakeIPLpmMap(t *testing.T) {
+func TestFirstFakeIPEnableRollback(t *testing.T) {
+	prevCache, prevMark := getFailedQuicDcidCache(), soMarkFromDae.Load()
+	defer SetFailedQuicDcidCache(prevCache)
+	defer SetAnyfromSoMark(prevMark)
+	for _, tc := range []struct {
+		name  string
+		issue bool
+	}{{"empty", false}, {"issued", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			issue := tc.issue
+			m := newFakeIPTestLPM(t)
+			store := NewFakeIPStore(t.TempDir(), 8)
+			defer store.Close()
+			ctx := WithFakeIPStore(t.Context(), store)
+			objects := &bpfObjects{}
+			objects.FakeipLpmMap = m
+			core := &controlPlaneCore{}
+			core.bpf.Store(objects)
+			live := &ControlPlane{core: core, log: logrus.New()}
+			if err := live.initFakeIP(ctx, nil, &config.Dns{}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			next := &ControlPlane{core: core, log: logrus.New(), preparedDatapathCommit: true,
+				sharedBpfReload: true, pendingFakeIPKernelSync: true}
+			cfg := &config.Dns{FakeIP: config.FakeIP{Enable: true, Inet4Range: "198.19.0.0/24"}}
+			if err := next.initFakeIP(ctx, nil, cfg, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			addr := netip.MustParseAddr("198.19.0.7")
+			if live.destIsFakeIP(addr) {
+				t.Fatal("preparation exposed the candidate pool")
+			}
+			if err := next.CommitPreparedDatapath(); err != nil {
+				t.Fatal(err)
+			}
+			if issue {
+				var err error
+				addr, _, err = next.fakeIPPolicy.assign("issued.example")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var val uint32
+			key := cidrToBpfLpmKey(netip.PrefixFrom(addr, 32))
+			if err := m.Lookup(key, &val); err != nil {
+				t.Fatalf("before rollback: %v", err)
+			}
+			if err := live.RestoreSharedRuntimeStateForReloadRollback(); err != nil {
+				t.Fatal(err)
+			}
+			if live.fakeIPPolicy.Enabled() || live.destIsFakeIP(netip.MustParseAddr("198.18.0.7")) {
+				t.Fatal("disabled configuration began claiming the default pool")
+			}
+			if _, _, _, err := store.Assign("disabled.example"); !errors.Is(err, errFakeIPNotReady) {
+				t.Fatalf("allocation while disabled returned %v", err)
+			}
+			err := m.Lookup(key, &val)
+			if issue && err != nil || !issue && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				t.Fatalf("after rollback: issued=%v LPM error=%v", issue, err)
+			}
+			if live.destIsFakeIP(addr) != issue {
+				t.Fatalf("userspace disagrees with LPM for %v", addr)
+			}
+			if issue {
+				if name, err := live.resolveFakeIPDomain("", addr); err != nil || name != "issued.example" {
+					t.Fatalf("after rollback: name=%q err=%v", name, err)
+				}
+			}
+			retry := &ControlPlane{core: core, log: logrus.New(), preparedDatapathCommit: true,
+				sharedBpfReload: true, pendingFakeIPKernelSync: true}
+			if err := retry.initFakeIP(ctx, nil, cfg, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := retry.CommitPreparedDatapath(); err != nil {
+				t.Fatal(err)
+			}
+			if got, _, err := retry.fakeIPPolicy.assign("issued.example"); err != nil || issue && got != addr {
+				t.Fatalf("retry: addr=%v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func newFakeIPTestLPM(t *testing.T) *ebpf.Map {
+	t.Helper()
 	m, err := ebpf.NewMap(&ebpf.MapSpec{
 		Type:       ebpf.LPMTrie,
 		KeySize:    20,
@@ -33,7 +117,12 @@ func TestPreparedSharedBpfReloadRollbackPreservesKernelFakeIPLpmMap(t *testing.T
 		}
 		t.Fatal(err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
+	return m
+}
+
+func TestPreparedSharedBpfReloadRollbackPreservesKernelFakeIPLpmMap(t *testing.T) {
+	m := newFakeIPTestLPM(t)
 
 	prevCache := getFailedQuicDcidCache()
 	prevMark := soMarkFromDae.Load()
@@ -274,5 +363,67 @@ func TestPreparedSharedBpfReloadRollbackPreservesKernelFakeIPLpmMap(t *testing.T
 	}
 	if len(activeAfterFail) == 0 || activeAfterFail[0] != candidateV4 {
 		t.Fatalf("FakeIPStore was not rolled back after LPM Update failure: got %v, want %s", activeAfterFail, candidateV4)
+	}
+}
+
+func TestFakeIPPruneLastRetiredKernelPrefix(t *testing.T) {
+	t.Run("success", func(t *testing.T) { testFakeIPPrune(t, false) })
+	t.Run("delete failure", func(t *testing.T) { testFakeIPPrune(t, true) })
+}
+
+func testFakeIPPrune(t *testing.T, fail bool) {
+	s := NewFakeIPStore(t.TempDir(), 1)
+	if err := s.Open(netip.MustParsePrefix("198.18.0.0/24"), netip.Prefix{}); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	old, _, _, err := s.Assign("old.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.ApplyRanges(netip.MustParsePrefix("198.19.0.0/24"), netip.Prefix{})
+	m := newFakeIPTestLPM(t)
+	core := &controlPlaneCore{}
+	objs := &bpfObjects{}
+	objs.FakeipLpmMap = m
+	core.bpf.Store(objs)
+	cp := &ControlPlane{core: core}
+	cp.fakeIPPolicy = NewFakeIPPolicy(config.FakeIP{Enable: true}, s, nil, nil, 1)
+	if err := cp.syncFakeIPKernelPrefixes(); err != nil {
+		t.Fatal(err)
+	}
+	key := cidrToBpfLpmKey(netip.PrefixFrom(old, 32))
+	var val uint32
+	if err := m.Lookup(key, &val); err != nil {
+		t.Fatal(err)
+	}
+	if fail {
+		// Invalidate only the store's handle. The live datapath retains
+		// its descriptor, so the old prefix must still classify as fake.
+		if err := s.kernel.m.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []string{"b.example", "c.example", "d.example"} {
+		if _, _, _, err := s.Assign(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := s.LookBack(old); ok {
+		t.Fatal("address not expired")
+	}
+	if fail {
+		if err := m.Lookup(key, &val); err != nil || !cp.destIsFakeIP(old) {
+			t.Fatalf("lost published prefix after delete failure: %v", err)
+		}
+		if err := cp.syncFakeIPKernelPrefixes(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Lookup(key, &val); !errors.Is(err, ebpf.ErrKeyNotExist) || cp.destIsFakeIP(old) {
+		t.Fatalf("expired %v: LPM err=%v, destIsFakeIP=%v", old, err, cp.destIsFakeIP(old))
+	}
+	if err := m.Lookup(cidrToBpfLpmKey(netip.MustParsePrefix("198.19.0.1/32")), &val); err != nil {
+		t.Fatalf("active prefix lost: %v", err)
 	}
 }

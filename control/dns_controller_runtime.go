@@ -345,10 +345,7 @@ func (c *DnsController) freshAnswerIPs(qname string, qtype uint16) []netip.Addr 
 }
 
 func (c *DnsController) fakeIPAnswerStore() *FakeIPStore {
-	if p := c.fakeIPPolicy(); p != nil {
-		return p.store
-	}
-	return nil
+	return c.fakeIPPolicy().Store()
 }
 
 // cacheNeedsRealRefresh is true when EnsureRealAnswers should query upstream.
@@ -466,40 +463,40 @@ func (c *DnsController) storeEnsureRealMiss(cacheKey string, err error) {
 	}
 }
 
-func (c *DnsController) queryAndMaybeStoreRealAnswers(ctx context.Context, qname string, qtype uint16) error {
+func (c *DnsController) queryAndMaybeStoreRealAnswers(ctx context.Context, qname string, qtype uint16) ([]netip.Addr, error) {
 	rt := c.runtime()
 	if rt == nil || rt.routing == nil {
-		return fmt.Errorf("dns routing is not configured")
+		return nil, fmt.Errorf("dns routing is not configured")
 	}
 	qname = dnsmessage.CanonicalName(qname)
 	upstreamIndex, upstream, err := rt.routing.RequestSelect(ctx, qname, qtype)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if upstreamIndex == consts.DnsRequestOutboundIndex_Reject {
-		return fmt.Errorf("dns request rejected")
+		return nil, fmt.Errorf("dns request rejected")
 	}
 	msg := new(dnsmessage.Msg)
 	msg.SetQuestion(qname, qtype)
 	msg.RecursionDesired = true
 	data, err := msg.Pack()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req, err := c.ensureRealUpstreamRequest(upstream)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	resolution, err := c.resolveDNSUpstream(ctx, 0, req, data, upstream)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if resolution == nil || resolution.response == nil {
-		return fmt.Errorf("empty DNS response")
+		return nil, fmt.Errorf("empty DNS response")
 	}
 	resp := resolution.response
 	if resp.Rcode != dnsmessage.RcodeSuccess {
-		return dnsResponseRcodeError(resp.Rcode)
+		return nil, dnsResponseRcodeError(resp.Rcode)
 	}
 	baseKey := c.cacheKey(qname, qtype)
 	storeKey := c.responseCacheKey(baseKey, req, upstreamIndex, upstream)
@@ -517,10 +514,18 @@ func (c *DnsController) queryAndMaybeStoreRealAnswers(ctx context.Context, qname
 		len(resp.Answer) > 0 && slices.EqualFunc(cache.Answer, resp.Answer, dnsmessage.IsDuplicate) {
 		if ttl := dnsResponseEffectiveTTL(resp); ttl > 0 {
 			c.refreshExistingDnsCacheTTL(storeKey, cache, qname, qtype, ttl)
-			return nil
+			return nil, nil
 		}
 	}
-	return c.NormalizeAndCacheDnsResp_(resp, storeKey)
+	if err := c.NormalizeAndCacheDnsResp_(resp, storeKey); err != nil {
+		return nil, err
+	}
+	// A zero-TTL result is usable for this resolution only. Its route
+	// projection must never become a source of reusable DNS answers.
+	if dnsResponseEffectiveTTL(resp) == 0 {
+		return ipsFromAnswers(resp.Answer), nil
+	}
+	return nil, nil
 }
 
 // ensureRealUpstreamRequest synthesizes a dest for AsIs. Named upstreams
@@ -593,18 +598,23 @@ func (c *DnsController) forEachDnsCacheEntry(qname string, qtype uint16, fn func
 }
 
 func (c *DnsController) EnsureRealAnswers(ctx context.Context, qname string, qtype uint16) error {
+	_, err := c.ensureRealAnswers(ctx, qname, qtype)
+	return err
+}
+
+func (c *DnsController) ensureRealAnswers(ctx context.Context, qname string, qtype uint16) ([]netip.Addr, error) {
 	if c == nil || qname == "" {
-		return fmt.Errorf("dns controller is not ready")
+		return nil, fmt.Errorf("dns controller is not ready")
 	}
 	c.requireStore()
 	if !c.cacheNeedsRealRefresh(qname, qtype) {
-		return nil
+		return nil, nil
 	}
 	cacheKey := c.cacheKey(qname, qtype)
 	if err, ok := c.loadEnsureRealMiss(cacheKey); ok {
-		return err
+		return nil, err
 	}
-	_, err, _ := c.sf.Do(ensureRealFlightKey(cacheKey), func() (any, error) {
+	result, err, _ := c.sf.Do(ensureRealFlightKey(cacheKey), func() (any, error) {
 		if !c.cacheNeedsRealRefresh(qname, qtype) {
 			c.deleteEnsureRealMiss(cacheKey)
 			return nil, nil
@@ -614,15 +624,16 @@ func (c *DnsController) EnsureRealAnswers(ctx context.Context, qname string, qty
 		}
 		workCtx, cancel := c.newWorkContext(5 * time.Second)
 		defer cancel()
-		err := c.queryAndMaybeStoreRealAnswers(workCtx, qname, qtype)
+		ips, err := c.queryAndMaybeStoreRealAnswers(workCtx, qname, qtype)
 		if err != nil {
 			c.storeEnsureRealMiss(cacheKey, err)
 			return nil, err
 		}
 		c.deleteEnsureRealMiss(cacheKey)
-		return nil, nil
+		return ips, nil
 	})
-	return err
+	ips, _ := result.([]netip.Addr)
+	return ips, err
 }
 
 func (c *DnsController) runtime() *dnsControllerRuntimeState {
