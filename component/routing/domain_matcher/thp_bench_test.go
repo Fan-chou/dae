@@ -116,3 +116,34 @@ func BenchmarkBuildSuffixMatcher(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkReloadMultiMatcherBuild(b *testing.B) {
+	large := syntheticSuffixes(16384)
+	small := syntheticSuffixes(64)
+	logger := logrus.New()
+	logger.SetOutput(discardWriter{})
+	// Keep a live previous-generation matcher on the heap to mirror reload.
+	previous := NewAhocorasickSlimtrie(logger, 1)
+	previous.AddSet(0, large, consts.RoutingDomainKey_Suffix)
+	if err := previous.Build(); err != nil {
+		b.Fatal(err)
+	}
+	defer runtime.KeepAlive(previous)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		mainMatcher := NewAhocorasickSlimtrie(logger, 1)
+		mainMatcher.AddSet(0, large, consts.RoutingDomainKey_Suffix)
+		if err := mainMatcher.Build(); err != nil {
+			b.Fatal(err)
+		}
+		for range 3 {
+			aux := NewAhocorasickSlimtrie(logger, 1)
+			aux.AddSet(0, small, consts.RoutingDomainKey_Suffix)
+			if err := aux.Build(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}

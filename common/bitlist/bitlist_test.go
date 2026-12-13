@@ -86,3 +86,26 @@ func TestBitList19(t *testing.T) {
 		t.Fatal(fmt.Errorf("expect 0b%019b, got 0b%019b", 0b0000000000000000000, v))
 	}
 }
+
+func TestBitListZeroWidth(t *testing.T) {
+	bm := NewCompactBitList(0)
+	bm.Append(0)
+	bm.Set(3, 0)
+	bm.Tighten()
+	if got := bm.Get(0); got != 0 {
+		t.Fatalf("Get(0) = %d, want 0", got)
+	}
+	if got := bm.Get(3); got != 0 {
+		t.Fatalf("Get(3) = %d, want 0", got)
+	}
+	if got := bm.Get(100); got != 0 {
+		t.Fatalf("Get(100) = %d, want 0", got)
+	}
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("Set(0, 1) on zero-width bitlist did not panic")
+		}
+	}()
+	bm.Set(0, 1)
+}

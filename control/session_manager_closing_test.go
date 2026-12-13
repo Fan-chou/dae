@@ -21,8 +21,9 @@ import (
 )
 
 type fakeConnStateStore struct {
-	mu      sync.Mutex
-	entries map[bpfTuplesKey]bpfConnState
+	mu          sync.Mutex
+	entries     map[bpfTuplesKey]bpfConnState
+	failUpdates map[bpfTuplesKey]error
 }
 
 func newFakeConnStateStore() *fakeConnStateStore {
@@ -43,6 +44,9 @@ func (f *fakeConnStateStore) LookupConnState(key *bpfTuplesKey, out *bpfConnStat
 func (f *fakeConnStateStore) UpdateConnState(key *bpfTuplesKey, val *bpfConnState, flags ebpf.MapUpdateFlags) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.failUpdates[*key]; err != nil {
+		return err
+	}
 	_, exists := f.entries[*key]
 	if flags == ebpf.UpdateExist && !exists {
 		return ebpf.ErrKeyNotExist
@@ -619,5 +623,110 @@ func TestFlowRuntimeMigratesAcrossMultipleConsecutiveReloads(t *testing.T) {
 		if !ok || got.State != tcpConnStateClosing || got.LastSeenNs != nowNs {
 			t.Fatalf("%s key1 = %+v (ok=%v), want TCP_STATE_CLOSING at %d", name, got, ok, nowNs)
 		}
+	}
+}
+
+func TestFlowRuntimePartialUpdateFailureRepinUnpinsSymmetrically(t *testing.T) {
+	const nowNs uint64 = 150_000_000_000
+	primaryMap := &ebpf.Map{}
+	map2 := &ebpf.Map{}
+
+	primaryStore := newFakeConnStateStore()
+	store2 := newFakeConnStateStore()
+
+	src1 := netip.MustParseAddrPort("192.168.10.30:52000")
+	dst1 := netip.MustParseAddrPort("203.0.113.9:443")
+	key1 := bpfTuplesKeyFromAddrPorts(src1, dst1, unix.IPPROTO_TCP)
+	key2 := bpfTuplesKeyFromAddrPorts(dst1, src1, unix.IPPROTO_TCP)
+	src2 := netip.MustParseAddrPort("192.168.10.31:52001")
+	dst2 := netip.MustParseAddrPort("203.0.113.10:443")
+	key3 := bpfTuplesKeyFromAddrPorts(src2, dst2, unix.IPPROTO_TCP)
+
+	var proxiedVal bpfConnState
+	proxiedVal.LastSeenNs = 2_000_000_000
+	proxiedVal.SeenNonSyn = 1
+	proxiedVal.Meta.Data.HasRouting = 1
+	proxiedVal.Meta.Data.Outbound = uint8(consts.OutboundUserDefinedMin)
+	primaryStore.entries[key1] = proxiedVal
+	primaryStore.entries[key2] = proxiedVal
+	// Simulate UpdateConnState failing on the second key (e.g. map full).
+	store2.failUpdates = map[bpfTuplesKey]error{key2: unix.ENOSPC}
+
+	manager := NewSessionManager(context.Background())
+	defer manager.Close()
+	primaryBPF := &bpfObjects{bpfMaps: bpfMaps{ConnStateMap: primaryMap}}
+	bpf2 := &bpfObjects{bpfMaps: bpfMaps{ConnStateMap: map2}}
+	manager.udpBPF.Store(primaryBPF)
+	manager.testMonotonicNow = func() (uint64, error) { return nowNs, nil }
+	manager.testConnStateOps = func(m *ebpf.Map) bpfConnStateStore {
+		switch m {
+		case primaryMap:
+			return primaryStore
+		case map2:
+			return store2
+		default:
+			return nil
+		}
+	}
+
+	makeRuntime := func() (*egressRuntime, *dialer.Dialer) {
+		d := &dialer.Dialer{}
+		rt := newEgressRuntime(nil, nil)
+		rt.configureResources(nil, []*dialer.Dialer{d}, nil)
+		return rt, d
+	}
+	rt1, d1 := makeRuntime()
+	rt2, _ := makeRuntime()
+
+	var binding1 TcpFlowBinding
+	binding1.Route.PolicyEpoch = routing.PolicyEpoch(1)
+	binding1.Egress.Dialer = d1
+	flow1, err := manager.adoptTCP(&memoryLayoutConn{id: 501}, nil, binding1, rt1, []bpfTuplesKey{key1, key2}, src1, dst1)
+	if err != nil {
+		t.Fatalf("adoptTCP flow1: %v", err)
+	}
+	// Sibling flow shares key2 so any over-unpin on flow1 release would
+	// prematurely drop key2's pin refcount.
+	flow2, err := manager.adoptTCP(&memoryLayoutConn{id: 502}, nil, binding1, rt1, []bpfTuplesKey{key3, key2}, src2, dst2)
+	if err != nil {
+		t.Fatalf("adoptTCP flow2: %v", err)
+	}
+
+	rePinned := flow1.repinConnStateMapsForRollback(bpf2)
+	if len(rePinned) != 1 || rePinned[0] != key1 {
+		t.Fatalf("repinConnStateMapsForRollback = %v, want [%v]", rePinned, key1)
+	}
+
+	pinCount := func(k bpfTuplesKey) int {
+		sh := &manager.pinnedShards[tuplesShardIndex(&k)]
+		sh.mu.Lock()
+		defer sh.mu.Unlock()
+		return sh.keys[k]
+	}
+
+	// Pin refcounts must be: key1=2 (adopt + repin), key2=2 (flow1 + flow2, NOT repinned).
+	if got := pinCount(key1); got != 2 {
+		t.Fatalf("key1 pin count = %d, want 2", got)
+	}
+	if got := pinCount(key2); got != 2 {
+		t.Fatalf("key2 pin count = %d, want 2", got)
+	}
+
+	// Releasing flow1 must unpin key1 twice (down to 0) and key2 only once (leaving flow2's pin).
+	flow1.finish()
+	if manager.pinnedShards[tuplesShardIndex(&key1)].has(key1) {
+		t.Fatal("key1 still pinned after flow1 finish")
+	}
+	if got := pinCount(key2); got != 1 {
+		t.Fatalf("key2 pin count after flow1 finish = %d, want 1 (owned by flow2)", got)
+	}
+	// Keep rt2 referenced cleanly and finish flow2 to assert full cleanup.
+	_ = rt2
+	flow2.finish()
+	if manager.pinnedShards[tuplesShardIndex(&key2)].has(key2) {
+		t.Fatal("key2 still pinned after flow2 finish")
+	}
+	if manager.pinnedShards[tuplesShardIndex(&key3)].has(key3) {
+		t.Fatal("key3 still pinned after flow2 finish")
 	}
 }

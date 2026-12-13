@@ -34,6 +34,10 @@ func (m *CompactBitList) Set(iUnit int, v uint64) {
 	if bits.Len64(v) > m.unitBitSize {
 		panic(fmt.Sprintf("value %v exceeds unit bit size", v))
 	}
+	if m.unitBitSize <= 0 {
+		m.unitNum = common.Max(m.unitNum, iUnit+1)
+		return
+	}
 	m.growByUnitIndex(iUnit)
 	b := m.b.Slice()
 	i := iUnit * m.unitBitSize / 16
@@ -65,6 +69,9 @@ func (m *CompactBitList) Set(iUnit int, v uint64) {
 }
 
 func (m *CompactBitList) Get(iUnit int) (v uint64) {
+	if m.unitBitSize <= 0 {
+		return 0
+	}
 	bitBoundary := (iUnit + 1) * m.unitBitSize
 	if m.b.Len()*16 < bitBoundary {
 		return 0

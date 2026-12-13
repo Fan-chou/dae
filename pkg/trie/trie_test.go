@@ -156,3 +156,46 @@ func TestNewTrieFromPrefixesEmpty(t *testing.T) {
 		t.Fatalf("10.0.0.0/8 should match 10.1.2.3")
 	}
 }
+
+func TestNewTrieEmptyKeyAndDefaultRoute(t *testing.T) {
+	// A trie containing only the empty string key (for example ::/0 in a CIDR
+	// trie) has selects=[0] with 0-bit width; construction, HasPrefix, and
+	// selectsBL.Get must all work without panicking.
+	tr, err := NewTrie([]string{""}, ValidCidrChars)
+	if err != nil {
+		t.Fatalf("NewTrie([\"\"]): %v", err)
+	}
+	if got := tr.selectsBL.Get(0); got != 0 {
+		t.Fatalf("selectsBL.Get(0) = %d, want 0", got)
+	}
+	for _, probe := range []string{"", "0", "1", "010101"} {
+		if !tr.HasPrefix(probe) {
+			t.Fatalf("empty-key trie should match %q", probe)
+		}
+	}
+
+	// Default IPv6 prefix ::/0 encodes to the empty bitstring in Prefix2bin128.
+	defaultTrie, err := NewTrieFromPrefixes([]netip.Prefix{netip.MustParsePrefix("::/0")})
+	if err != nil {
+		t.Fatalf("NewTrieFromPrefixes(::/0): %v", err)
+	}
+	for _, addr := range []string{"1.2.3.4/32", "2001:db8::1/128"} {
+		if !defaultTrie.HasPrefix(Prefix2bin128(netip.MustParsePrefix(addr))) {
+			t.Fatalf("::/0 trie should match %s", addr)
+		}
+	}
+
+	// Empty key combined with non-empty keys must also match every input.
+	mixed, err := NewTrie([]string{"", "01"}, ValidCidrChars)
+	if err != nil {
+		t.Fatalf("NewTrie([\"\", \"01\"]): %v", err)
+	}
+	if !mixed.HasPrefix("") || !mixed.HasPrefix("1") || !mixed.HasPrefix("01") {
+		t.Fatalf("mixed empty-key trie failed to match expected probes")
+	}
+
+	// An invalid prefix must return an error instead of panicking.
+	if _, err := NewTrieFromPrefixes([]netip.Prefix{{}}); err == nil {
+		t.Fatal("NewTrieFromPrefixes with invalid prefix succeeded, want error")
+	}
+}

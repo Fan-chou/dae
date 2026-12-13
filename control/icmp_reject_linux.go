@@ -8,20 +8,26 @@
 package control
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"sync"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
 type icmpRawSender struct {
-	mu    sync.Mutex
-	fd    int
-	open  bool
-	inet6 bool
-	bound netip.Addr
-	mark  uint32
+	mu           sync.Mutex
+	fd           int
+	open         bool
+	inet6        bool
+	fallbackBind bool
+	bound        netip.Addr
+	mark         uint32
+	dst4         unix.SockaddrInet4
+	dst6         unix.SockaddrInet6
+	oobWords     [8]uint64
 }
 
 var (
@@ -73,6 +79,33 @@ func (s *icmpRawSender) sendMessage(msg []byte, client, dest netip.AddrPort, soM
 	if err := s.ensureLocked(soMark); err != nil {
 		return err
 	}
+	var sa unix.Sockaddr
+	if s.inet6 {
+		s.dst6 = unix.SockaddrInet6{Addr: client.Addr().As16()}
+		sa = &s.dst6
+	} else {
+		s.dst4 = unix.SockaddrInet4{Addr: client.Addr().As4()}
+		sa = &s.dst4
+	}
+	if !s.fallbackBind {
+		oob := buildICMPPktInfoCmsg(s.oobWords[:], s.inet6, dest.Addr())
+		err := unix.Sendmsg(s.fd, msg, oob, sa, 0)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EADDRNOTAVAIL) {
+			s.fallbackBind = true
+			return s.sendBoundLocked(msg, client, dest, sa, soMark)
+		}
+		if !isTransientICMPSendErr(err) {
+			s.resetLocked()
+		}
+		return fmt.Errorf("send ICMP to %v: %w", client, err)
+	}
+	return s.sendBoundLocked(msg, client, dest, sa, soMark)
+}
+
+func (s *icmpRawSender) sendBoundLocked(msg []byte, client, dest netip.AddrPort, sa unix.Sockaddr, soMark uint32) error {
 	if err := s.bindLocked(dest.Addr()); err != nil {
 		s.resetLocked()
 		if err := s.ensureLocked(soMark); err != nil {
@@ -82,23 +115,59 @@ func (s *icmpRawSender) sendMessage(msg []byte, client, dest netip.AddrPort, soM
 			return err
 		}
 	}
-	var sa unix.Sockaddr
-	if s.inet6 {
-		var dstAddr unix.SockaddrInet6
-		clientIP := client.Addr().As16()
-		copy(dstAddr.Addr[:], clientIP[:])
-		sa = &dstAddr
-	} else {
-		var dstAddr unix.SockaddrInet4
-		clientIP := client.Addr().As4()
-		copy(dstAddr.Addr[:], clientIP[:])
-		sa = &dstAddr
-	}
 	if err := unix.Sendto(s.fd, msg, 0, sa); err != nil {
-		s.resetLocked()
+		if !isTransientICMPSendErr(err) {
+			s.resetLocked()
+		}
 		return fmt.Errorf("send ICMP to %v: %w", client, err)
 	}
 	return nil
+}
+
+func isTransientICMPSendErr(err error) bool {
+	return errors.Is(err, unix.ENETUNREACH) ||
+		errors.Is(err, unix.EHOSTUNREACH) ||
+		errors.Is(err, unix.EAGAIN) ||
+		errors.Is(err, unix.ENOBUFS)
+}
+
+// buildICMPPktInfoCmsg encodes an IP_PKTINFO or IPV6_PKTINFO control message
+// into caller-supplied 8-byte-aligned backing storage so Sendmsg can spoof
+// per-packet source addresses on a single unbound IP_TRANSPARENT raw socket.
+func buildICMPPktInfoCmsg(words []uint64, inet6 bool, src netip.Addr) []byte {
+	dataOff := unix.CmsgLen(0)
+	if inet6 {
+		var info unix.Inet6Pktinfo
+		info.Addr = src.As16()
+		infoLen := int(unsafe.Sizeof(info))
+		space := unix.CmsgSpace(infoLen)
+		buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), space)
+		clear(buf)
+		hdr := (*unix.Cmsghdr)(unsafe.Pointer(&buf[0]))
+		hdr.Level = unix.IPPROTO_IPV6
+		hdr.Type = unix.IPV6_PKTINFO
+		hdr.SetLen(unix.CmsgLen(infoLen))
+		*(*unix.Inet6Pktinfo)(unsafe.Pointer(&buf[dataOff])) = info
+		return buf
+	}
+	var info unix.Inet4Pktinfo
+	info.Spec_dst = src.As4()
+	infoLen := int(unsafe.Sizeof(info))
+	space := unix.CmsgSpace(infoLen)
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), space)
+	clear(buf)
+	hdr := (*unix.Cmsghdr)(unsafe.Pointer(&buf[0]))
+	hdr.Level = unix.IPPROTO_IP
+	hdr.Type = unix.IP_PKTINFO
+	hdr.SetLen(unix.CmsgLen(infoLen))
+	*(*unix.Inet4Pktinfo)(unsafe.Pointer(&buf[dataOff])) = info
+	return buf
+}
+
+func (s *icmpRawSender) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resetLocked()
 }
 
 func (s *icmpRawSender) ensureLocked(soMark uint32) error {

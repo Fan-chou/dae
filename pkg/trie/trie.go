@@ -131,6 +131,9 @@ func NewTrieFromPrefixes(cidrs []netip.Prefix) (*Trie, error) {
 	var keys []string
 	// Convert netip.Prefix -> '0' '1' string
 	for _, prefix := range cidrs {
+		if !prefix.IsValid() {
+			return nil, fmt.Errorf("invalid prefix: %v", prefix)
+		}
 		keys = append(keys, Prefix2bin128(prefix))
 	}
 	t, err := NewTrie(keys, ValidCidrChars)
@@ -230,8 +233,16 @@ func NewTrie(keys []string, chars *ValidChars) (*Trie, error) {
 	copy(labelBitmap, ss.labelBitmap)
 	ss.labelBitmap = labelBitmap
 
-	ss.ranksBL = bitlist.NewCompactBitList(bits.Len64(uint64(ss.ranks[len(ss.ranks)-1])))
-	ss.selectsBL = bitlist.NewCompactBitList(bits.Len64(uint64(ss.selects[len(ss.selects)-1])))
+	rankBits := 0
+	if len(ss.ranks) > 0 {
+		rankBits = bits.Len64(uint64(ss.ranks[len(ss.ranks)-1]))
+	}
+	selectBits := 0
+	if len(ss.selects) > 0 {
+		selectBits = bits.Len64(uint64(ss.selects[len(ss.selects)-1]))
+	}
+	ss.ranksBL = bitlist.NewCompactBitList(rankBits)
+	ss.selectsBL = bitlist.NewCompactBitList(selectBits)
 	for _, v := range ss.ranks {
 		ss.ranksBL.Append(uint64(v))
 	}

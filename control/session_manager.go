@@ -1462,35 +1462,25 @@ func (f *FlowRuntime) repinConnStateMapsForRollback(newBpf *bpfObjects) []bpfTup
 				break
 			}
 		}
-		if existingIdx >= 0 {
-			entry := &f.migratedBpf[existingIdx]
-			for _, key := range rePinned {
-				alreadyPinned := false
-				for i := range int(entry.keyCount) {
-					if entry.keys[i] == key {
-						alreadyPinned = true
-						break
-					}
-				}
-				if !alreadyPinned && int(entry.keyCount) < len(entry.keys) {
-					entry.keys[entry.keyCount] = key
-					entry.keyCount++
-					shard := &f.manager.pinnedShards[tuplesShardIndex(&key)]
-					shard.pin(key)
+		if existingIdx < 0 {
+			f.migratedBpf = append(f.migratedBpf, migratedConnStatePin{bpf: newBpf})
+			existingIdx = len(f.migratedBpf) - 1
+		}
+		entry := &f.migratedBpf[existingIdx]
+		for _, key := range rePinned {
+			alreadyPinned := false
+			for i := range int(entry.keyCount) {
+				if entry.keys[i] == key {
+					alreadyPinned = true
+					break
 				}
 			}
-		} else {
-			var pin migratedConnStatePin
-			pin.bpf = newBpf
-			for _, key := range rePinned {
-				if int(pin.keyCount) < len(pin.keys) {
-					pin.keys[pin.keyCount] = key
-					pin.keyCount++
-				}
+			if !alreadyPinned && int(entry.keyCount) < len(entry.keys) {
+				entry.keys[entry.keyCount] = key
+				entry.keyCount++
 				shard := &f.manager.pinnedShards[tuplesShardIndex(&key)]
 				shard.pin(key)
 			}
-			f.migratedBpf = append(f.migratedBpf, pin)
 		}
 		f.manager.generationsMu.Unlock()
 	}
