@@ -49,8 +49,8 @@ jobs:
     - name: Generate and build
       run: |
         git submodule update --init
-        # Go 1.27 optimization: newinliner, simd, heapminimum512kib, and randomizedheapbase64.
-        export GOEXPERIMENT="newinliner,simd,heapminimum512kib,randomizedheapbase64"
+        # Go 1.27 optimization: newinliner, simd, and heapminimum512kib (randomizedheapbase64 is default in Go 1.27).
+        export GOEXPERIMENT="newinliner,simd,heapminimum512kib"
         make GOFLAGS="-buildvcs=false" CC=clang
 
     - name: Verify built binary is real eBPF (not stub)

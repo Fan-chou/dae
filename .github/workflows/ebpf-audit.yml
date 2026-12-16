@@ -33,7 +33,7 @@ jobs:
     name: Load, Verifier, and Dump Audit
     runs-on: ubuntu-22.04
     env:
-      GOEXPERIMENT: heapminimum512kib,randomizedheapbase64
+      GOEXPERIMENT: heapminimum512kib
       GOTOOLCHAIN: local
 
     steps:

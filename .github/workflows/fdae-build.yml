@@ -53,7 +53,7 @@ jobs:
           GOAMD64: v1
         run: |
           export GOFLAGS="-trimpath -modcacherw"
-          export GOEXPERIMENT="newinliner,simd,heapminimum512kib,randomizedheapbase64"
+          export GOEXPERIMENT="newinliner,simd,heapminimum512kib"
           export OUTPUT="$PWD/build/dae-${{ matrix.goarch }}"
           mkdir -p build
           make dae OUTPUT="$OUTPUT" VERSION="$VERSION"

@@ -116,8 +116,8 @@ jobs:
         run: |
           export CGO_ENABLED=0
           export GOFLAGS="-trimpath -modcacherw"
-          # Go 1.27 optimization: newinliner, simd, heapminimum512kib, and randomizedheapbase64.
-          export GOEXPERIMENT="newinliner,simd,heapminimum512kib,randomizedheapbase64"
+          # Go 1.27 optimization: newinliner, simd, and heapminimum512kib (randomizedheapbase64 is default in Go 1.27).
+          export GOEXPERIMENT="newinliner,simd,heapminimum512kib"
           export OUTPUT=pkgdir/usr/bin/dae
           export VERSION=${{ env.VERSION }}
           export CLANG=clang-15
