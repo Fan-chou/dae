@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -95,6 +96,17 @@ func validateRuleProviderURL(raw string) error {
 	if err != nil || u.Opaque != "" || u.Host == "" {
 		return fmt.Errorf("invalid url %q", redactRuleProviderURL(raw))
 	}
+	return ValidatePublicHTTPURL(u)
+}
+
+// ValidatePublicHTTPURL checks that a parsed HTTP(S) URL does not carry
+// credentials or target localhost, metadata endpoints, or reserved/private IP
+// ranges. It is shared by config validation and runtime rule-provider fetches
+// so both enforce identical SSRF rules.
+func ValidatePublicHTTPURL(u *url.URL) error {
+	if u == nil || u.Opaque != "" || u.Host == "" {
+		return fmt.Errorf("url is not a valid HTTP(S) URL")
+	}
 	if u.User != nil {
 		return fmt.Errorf("url userinfo is not allowed")
 	}
@@ -107,7 +119,7 @@ func validateRuleProviderURL(raw string) error {
 	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "metadata.google.internal" || host == "metadata" || strings.Contains(host, "%") || numericAddressLike(host) {
 		return fmt.Errorf("url host %q is not allowed", host)
 	}
-	if ip := net.ParseIP(host); ip != nil && blockedRuleProviderIP(ip) {
+	if ip := net.ParseIP(host); ip != nil && IsBlockedPublicIP(ip) {
 		return fmt.Errorf("url host %q is not allowed", host)
 	}
 	return nil
@@ -160,54 +172,54 @@ func numericAddressLike(host string) bool {
 	return true
 }
 
-var blockedRuleProviderNetworks = mustRuleProviderNetworks([]string{
-	"0.0.0.0/8",
-	"192.0.0.0/24",
-	"192.88.99.0/24", // 6to4 relay anycast addresses.
-	"192.0.2.0/24",
-	"198.18.0.0/15",
-	"198.51.100.0/24",
-	"203.0.113.0/24",
-	"240.0.0.0/4",
-	"100.64.0.0/10",
-	"100.100.100.200/32",
-	"168.63.129.16/32",
-	"169.254.169.254/32",
-	"64:ff9b::/96",   // NAT64 IPv4-embedded well-known prefix.
-	"64:ff9b:1::/48", // NAT64 local-use prefix.
-	"100::/64",
-	"100:0:0:1::/64", // IANA Dummy IPv6 range.
-	"5f00::/16",      // IPv6 SRv6 SID range.
-	"2001:0::/32",
-	"2001:2::/48",
-	"2001:10::/28", // ORCHIDv1.
-	"2001:20::/28", // ORCHIDv2.
-	"2001:db8::/32",
-	"2002::/16", // 6to4.
-	"3fff::/20",
-	"fec0::/10", // IPv6 site-local range.
-})
-
-func mustRuleProviderNetworks(values []string) []*net.IPNet {
-	networks := make([]*net.IPNet, 0, len(values))
-	for _, value := range values {
-		_, network, err := net.ParseCIDR(value)
-		if err != nil {
-			panic(err)
-		}
-		networks = append(networks, network)
-	}
-	return networks
+var blockedPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),          // This network is never a public endpoint.
+	netip.MustParsePrefix("192.0.0.0/24"),       // IETF protocol assignments.
+	netip.MustParsePrefix("192.88.99.0/24"),     // 6to4 relay anycast addresses.
+	netip.MustParsePrefix("192.0.2.0/24"),       // TEST-NET-1.
+	netip.MustParsePrefix("198.18.0.0/15"),      // Benchmark/testing.
+	netip.MustParsePrefix("198.51.100.0/24"),    // TEST-NET-2.
+	netip.MustParsePrefix("203.0.113.0/24"),     // TEST-NET-3.
+	netip.MustParsePrefix("240.0.0.0/4"),        // Reserved IPv4 class-E range.
+	netip.MustParsePrefix("100.64.0.0/10"),      // CGNAT.
+	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba metadata.
+	netip.MustParsePrefix("168.63.129.16/32"),   // Azure metadata.
+	netip.MustParsePrefix("169.254.169.254/32"), // Common cloud metadata.
+	netip.MustParsePrefix("64:ff9b::/96"),       // NAT64 IPv4-embedded well-known prefix.
+	netip.MustParsePrefix("64:ff9b:1::/48"),     // NAT64 local-use prefix.
+	netip.MustParsePrefix("100::/64"),           // IPv6 discard-only prefix.
+	netip.MustParsePrefix("100:0:0:1::/64"),     // IANA Dummy IPv6 range.
+	netip.MustParsePrefix("5f00::/16"),          // IPv6 SRv6 SID range.
+	netip.MustParsePrefix("2001:0::/32"),        // Teredo.
+	netip.MustParsePrefix("2001:2::/48"),        // Benchmarking.
+	netip.MustParsePrefix("2001:10::/28"),       // ORCHIDv1.
+	netip.MustParsePrefix("2001:20::/28"),       // ORCHIDv2.
+	netip.MustParsePrefix("2001:db8::/32"),      // IPv6 documentation range.
+	netip.MustParsePrefix("2002::/16"),          // 6to4 addresses can embed private/loopback IPv4.
+	netip.MustParsePrefix("3fff::/20"),          // IPv6 documentation range.
+	netip.MustParsePrefix("fec0::/10"),          // IPv6 site-local range.
 }
 
-func blockedRuleProviderIP(ip net.IP) bool {
-	if ip == nil || !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+// IsBlockedPublicIP reports whether ip falls outside globally routable public
+// unicast ranges (including loopback, private, link-local, metadata, CGNAT,
+// NAT64, 6to4, and documentation/special-purpose prefixes).
+func IsBlockedPublicIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return true
 	}
-	for _, network := range blockedRuleProviderNetworks {
-		if network.Contains(ip) {
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	for _, prefix := range blockedPublicPrefixes {
+		if prefix.Contains(addr) {
 			return true
 		}
 	}
 	return false
+}
+
+func blockedRuleProviderIP(ip net.IP) bool {
+	return IsBlockedPublicIP(ip)
 }

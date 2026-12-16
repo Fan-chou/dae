@@ -120,3 +120,14 @@ func TestValidateRuleProvidersRedactsCredentialsFromMalformedURL(t *testing.T) {
 	require.NotContains(t, err.Error(), "user")
 	require.NotContains(t, err.Error(), "provider-secret")
 }
+
+func TestIsBlockedPublicIPHandlesMappedAndPublicAddresses(t *testing.T) {
+	require.True(t, IsBlockedPublicIP(nil))
+	require.True(t, IsBlockedPublicIP(net.IP{1, 2, 3}))
+	require.True(t, IsBlockedPublicIP(net.ParseIP("::ffff:100.64.0.1")))
+	require.True(t, IsBlockedPublicIP(net.ParseIP("::ffff:198.18.0.1")))
+	require.True(t, IsBlockedPublicIP(net.ParseIP("::ffff:127.0.0.1")))
+	require.False(t, IsBlockedPublicIP(net.ParseIP("1.1.1.1")))
+	require.False(t, IsBlockedPublicIP(net.ParseIP("::ffff:1.1.1.1")))
+	require.False(t, IsBlockedPublicIP(net.ParseIP("2606:4700:4700::1111")))
+}

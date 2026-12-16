@@ -24,7 +24,6 @@ import (
 )
 
 var (
-	UdpRoutingResultCacheTtl      = 300 * time.Millisecond
 	ErrEndpointFailed             = fmt.Errorf("endpoint creation recently failed (negative cache)")
 	errUdpEndpointAdmissionClosed = stderrors.New("udp endpoint admission closed")
 	errUdpBlocked                 = stderrors.New("udp flow blocked by policy")

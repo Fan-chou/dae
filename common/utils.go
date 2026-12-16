@@ -23,7 +23,6 @@ import (
 	obcommon "github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/netproxy"
 
-	internal "github.com/daeuniverse/dae/pkg/ebpf_internal"
 	dnsmessage "github.com/miekg/dns"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -44,7 +43,7 @@ func ARangeU32(n uint32) []uint32 {
 
 func Ipv6ByteSliceToUint32Array(_ip []byte) (ip [4]uint32) {
 	for j := 0; j < 16; j += 4 {
-		ip[j/4] = internal.NativeEndian.Uint32(_ip[j : j+4])
+		ip[j/4] = binary.NativeEndian.Uint32(_ip[j : j+4])
 	}
 	return ip
 }

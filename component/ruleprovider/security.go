@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/daeuniverse/dae/config"
 )
 
 type providerSecurityError struct {
@@ -132,92 +134,9 @@ func safeDialContext(original func(context.Context, string, string) (net.Conn, e
 }
 
 func validatePublicURL(value *url.URL) error {
-	if value == nil || value.Host == "" {
-		return fmt.Errorf("provider URL is not a valid HTTP(S) URL")
-	}
-	scheme := strings.ToLower(value.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("provider URL is not a valid HTTP(S) URL")
-	}
-	if value.User != nil {
-		return fmt.Errorf("provider URL userinfo is not allowed")
-	}
-	host := strings.ToLower(strings.TrimSuffix(value.Hostname(), "."))
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "metadata.google.internal" || host == "metadata" || strings.Contains(host, "%") || numericAddressLike(host) {
-		return fmt.Errorf("provider URL host %q is not allowed", host)
-	}
-	if ip := net.ParseIP(host); ip != nil && blockedIP(ip) {
-		return fmt.Errorf("provider URL host %q is not allowed", host)
-	}
-	return nil
-}
-
-func numericAddressLike(host string) bool {
-	parts := strings.Split(host, ".")
-	if len(parts) < 1 || len(parts) > 4 {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" {
-			return false
-		}
-		for _, char := range part {
-			if char < '0' || char > '9' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-var blockedProviderNetworks = mustProviderNetworks([]string{
-	"0.0.0.0/8",          // This network is never a public provider endpoint.
-	"192.0.0.0/24",       // IETF protocol assignments.
-	"192.88.99.0/24",     // 6to4 relay anycast addresses.
-	"192.0.2.0/24",       // TEST-NET-1.
-	"198.51.100.0/24",    // TEST-NET-2.
-	"203.0.113.0/24",     // TEST-NET-3.
-	"240.0.0.0/4",        // Reserved IPv4 class-E range.
-	"100.64.0.0/10",      // CGNAT.
-	"198.18.0.0/15",      // Benchmark/testing.
-	"100.100.100.200/32", // Alibaba metadata.
-	"168.63.129.16/32",   // Azure metadata.
-	"169.254.169.254/32", // Common cloud metadata.
-	"64:ff9b::/96",       // NAT64 IPv4-embedded well-known prefix.
-	"64:ff9b:1::/48",     // NAT64 local-use prefix.
-	"100::/64",           // IPv6 discard-only prefix.
-	"100:0:0:1::/64",     // IANA Dummy IPv6 range.
-	"5f00::/16",          // IPv6 SRv6 SID range.
-	"2001:0::/32",        // Teredo.
-	"2001:2::/48",        // Benchmarking.
-	"2001:10::/28",       // ORCHIDv1.
-	"2001:20::/28",       // ORCHIDv2.
-	"2001:db8::/32",      // IPv6 documentation range.
-	"2002::/16",          // 6to4 addresses can embed private/loopback IPv4.
-	"3fff::/20",          // IPv6 documentation range.
-	"fec0::/10",          // IPv6 site-local range.
-})
-
-func mustProviderNetworks(values []string) []*net.IPNet {
-	networks := make([]*net.IPNet, 0, len(values))
-	for _, value := range values {
-		_, network, err := net.ParseCIDR(value)
-		if err != nil {
-			panic(err)
-		}
-		networks = append(networks, network)
-	}
-	return networks
+	return config.ValidatePublicHTTPURL(value)
 }
 
 func blockedIP(ip net.IP) bool {
-	if ip == nil || !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return true
-	}
-	for _, network := range blockedProviderNetworks {
-		if network.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return config.IsBlockedPublicIP(ip)
 }

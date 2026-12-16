@@ -5,11 +5,7 @@
 
 package control
 
-import (
-	"encoding/binary"
-
-	internal "github.com/daeuniverse/dae/pkg/ebpf_internal"
-)
+import "encoding/binary"
 
 // bpfHostABI owns scalar encoding for structs shared with eBPF C. Packet
 // fields declared in network byte order must continue to use explicit
@@ -18,7 +14,7 @@ type bpfHostABI struct {
 	order binary.ByteOrder
 }
 
-var nativeBpfABI = bpfHostABI{order: internal.NativeEndian}
+var nativeBpfABI = bpfHostABI{order: binary.NativeEndian}
 
 func (a bpfHostABI) uint16(b []byte) uint16 {
 	return a.order.Uint16(b)
