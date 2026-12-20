@@ -12,7 +12,7 @@ import (
 )
 
 func TestTCPOffloadFlowLeaseOutlivesGenerationHandles(t *testing.T) {
-	var maps [3]*ebpf.Map
+	var maps [6]*ebpf.Map
 	for i := range maps {
 		m, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: 4, ValueSize: 4, MaxEntries: 4})
 		if err != nil {
@@ -26,6 +26,7 @@ func TestTCPOffloadFlowLeaseOutlivesGenerationHandles(t *testing.T) {
 	}
 	bpf := &bpfObjects{}
 	bpf.FastSock, bpf.TcpOffloadPause, bpf.TcpOffloadSent = maps[0], maps[1], maps[2]
+	bpf.TcpOffloadState, bpf.TcpOffloadCtrl, bpf.TcpOffloadStats = maps[3], maps[4], maps[5]
 	var closed int
 	if _, err := attachTCPOffloadLinks(bpf, func() (tcpOffloadLinks, error) { return tcpOffloadLinks{verdict: countingCloser{&closed}}, nil }); err != nil {
 		t.Fatal(err)
@@ -50,7 +51,7 @@ func TestTCPOffloadFlowLeaseOutlivesGenerationHandles(t *testing.T) {
 	if closed != 0 {
 		t.Fatal("generation release detached active links")
 	}
-	for _, m := range a.maps {
+	for _, m := range a.maps.slice() {
 		if err := m.Update(uint32(1), uint32(42), ebpf.UpdateAny); err != nil {
 			t.Fatal(err)
 		}
@@ -65,7 +66,7 @@ func TestTCPOffloadFlowLeaseOutlivesGenerationHandles(t *testing.T) {
 	if closed != 1 {
 		t.Fatalf("link closed %d times", closed)
 	}
-	for _, m := range b.maps {
+	for _, m := range b.maps.slice() {
 		if m.FD() != -1 {
 			t.Fatal("last lease leaked cloned map handle")
 		}

@@ -87,6 +87,9 @@ func TestOffloadProgramsAndMapsComplete(t *testing.T) {
 		"fast_sock":         false,
 		"tcp_offload_pause": false,
 		"tcp_offload_sent":  false,
+		"tcp_offload_state": false,
+		"tcp_offload_ctrl":  false,
+		"tcp_offload_stats": false,
 	}
 	for _, m := range tcpRelayOffloadMaps {
 		wantMaps[m] = true
@@ -96,7 +99,7 @@ func TestOffloadProgramsAndMapsComplete(t *testing.T) {
 			t.Errorf("map %q missing from tcpRelayOffloadMaps", name)
 		}
 	}
-	if len(tcpRelayOffloadMaps) != 3 {
-		t.Errorf("expected 3 offload maps, got %d", len(tcpRelayOffloadMaps))
+	if len(tcpRelayOffloadMaps) != 6 {
+		t.Errorf("expected 6 offload maps, got %d", len(tcpRelayOffloadMaps))
 	}
 }

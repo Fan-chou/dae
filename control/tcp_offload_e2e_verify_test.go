@@ -65,6 +65,9 @@ func loadOffloadVerifyCollection(t *testing.T) *ebpf.Collection {
 		"fast_sock":         true,
 		"tcp_offload_pause": true,
 		"tcp_offload_sent":  true,
+		"tcp_offload_state": true,
+		"tcp_offload_ctrl":  true,
+		"tcp_offload_stats": true,
 	}
 	for name := range spec.Programs {
 		if !keepProg[name] {
@@ -83,6 +86,17 @@ func loadOffloadVerifyCollection(t *testing.T) *ebpf.Collection {
 		t.Fatalf("NewCollection (pruned): %v", err)
 	}
 	return coll
+}
+
+func offloadMapsFromCollection(coll *ebpf.Collection) tcpOffloadMaps {
+	return tcpOffloadMaps{
+		fastSock: coll.Maps["fast_sock"],
+		pause:    coll.Maps["tcp_offload_pause"],
+		sent:     coll.Maps["tcp_offload_sent"],
+		state:    coll.Maps["tcp_offload_state"],
+		ctrl:     coll.Maps["tcp_offload_ctrl"],
+		stats:    coll.Maps["tcp_offload_stats"],
+	}
 }
 
 func perCPUCounter(m *ebpf.Map, key *bpfTuplesKey) (uint64, error) {
@@ -393,7 +407,7 @@ func TestTCPOffloadFINRealSockmapE2E(t *testing.T) {
 	defer verdict.Close()
 	left, client := offloadTCPPair(t)
 	right, server := offloadTCPPair(t)
-	session, err := newTCPRelayOffloadSession(nil, fast, coll.Maps["tcp_offload_pause"], coll.Maps["tcp_offload_sent"], left, right, func(int64) {}, func(int64) {})
+	session, err := newTCPRelayOffloadSessionWithMaps(nil, offloadMapsFromCollection(coll), nil, left, right, func(int64) {}, func(int64) {})
 	if err != nil {
 		t.Fatal(err)
 	}

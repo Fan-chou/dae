@@ -59,7 +59,7 @@ func TestTCPOffloadBacklogUsesAcceptedBytes(t *testing.T) {
 	right, up := pair()
 	right.SetWriteBuffer(32768)
 	up.SetReadBuffer(32768)
-	s, e := newTCPRelayOffloadSession(nil, fast, c.Maps["tcp_offload_pause"], sent, left, right, func(int64) {}, func(int64) {})
+	s, e := newTCPRelayOffloadSessionWithMaps(nil, offloadMapsFromCollection(c), nil, left, right, func(int64) {}, func(int64) {})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -233,7 +233,7 @@ func TestTCPOffloadFallbackQueuedFIN(t *testing.T) {
 	defer v.Close()
 	left, client := offloadTCPPair(t)
 	server, right := offloadTCPPair(t)
-	s, err := newTCPRelayOffloadSession(nil, fast, c.Maps["tcp_offload_pause"], c.Maps["tcp_offload_sent"], left, right, func(int64) {}, func(int64) {})
+	s, err := newTCPRelayOffloadSessionWithMaps(nil, offloadMapsFromCollection(c), nil, left, right, func(int64) {}, func(int64) {})
 	if err != nil {
 		t.Fatal(err)
 	}

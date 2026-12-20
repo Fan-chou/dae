@@ -33,7 +33,7 @@ type tcpOffloadLinks struct {
 type tcpOffloadLinkEntry struct {
 	refs int
 	l    tcpOffloadLinks
-	maps [3]*ebpf.Map
+	maps tcpOffloadMaps
 }
 
 var (
@@ -81,11 +81,7 @@ func releaseTCPOffloadLinks(bpf *bpfObjects) {
 	}
 	closeQuietly(l.verdict)
 	closeQuietly(l.account)
-	for _, m := range entry.maps {
-		if m != nil {
-			_ = m.Close()
-		}
-	}
+	entry.maps.closeAll()
 }
 
 func closeQuietly(c io.Closer) {
@@ -104,9 +100,17 @@ func acquireTCPOffloadRuntime(bpf *bpfObjects) (*tcpRelayOffloadRuntime, error) 
 	if entry == nil {
 		return nil, fmt.Errorf("offload links unavailable")
 	}
-	if entry.maps[0] == nil {
-		var cloned [3]*ebpf.Map
-		for i, m := range [3]*ebpf.Map{bpf.FastSock, bpf.TcpOffloadPause, bpf.TcpOffloadSent} {
+	if entry.maps.fastSock == nil {
+		src := [6]*ebpf.Map{
+			bpf.FastSock,
+			bpf.TcpOffloadPause,
+			bpf.TcpOffloadSent,
+			bpf.TcpOffloadState,
+			bpf.TcpOffloadCtrl,
+			bpf.TcpOffloadStats,
+		}
+		var cloned [6]*ebpf.Map
+		for i, m := range src {
 			if m == nil {
 				for _, c := range cloned {
 					if c != nil {
@@ -126,7 +130,14 @@ func acquireTCPOffloadRuntime(bpf *bpfObjects) (*tcpRelayOffloadRuntime, error) 
 				return nil, err
 			}
 		}
-		entry.maps = cloned
+		entry.maps = tcpOffloadMaps{
+			fastSock: cloned[0],
+			pause:    cloned[1],
+			sent:     cloned[2],
+			state:    cloned[3],
+			ctrl:     cloned[4],
+			stats:    cloned[5],
+		}
 	}
 	entry.refs++
 	return &tcpRelayOffloadRuntime{maps: entry.maps, release: func() { releaseTCPOffloadLinks(bpf) }}, nil

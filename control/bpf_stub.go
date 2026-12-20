@@ -156,6 +156,33 @@ type bpfTuplesKey struct {
 	_       [3]uint8
 }
 
+type bpfTcpOffloadStateVal struct {
+	_               structs.HostLayout
+	TxBase          uint64
+	RedirectedBytes uint64
+	LimitBytes      uint64
+	LastExcess      uint64
+	Paused          uint8
+	Pad             [7]uint8
+}
+
+type bpfTcpOffloadCtrlVal struct {
+	_               structs.HostLayout
+	GlobalBudget    uint64
+	GoGlobalBacklog uint64
+	GoEpoch         uint64
+	PauseFlags      uint64
+}
+
+type bpfTcpOffloadStatsVal struct {
+	_           structs.HostLayout
+	FlowFuses   uint64
+	GlobalFuses uint64
+	MemFuses    uint64
+	BurstEpoch  uint64
+	BurstBytes  [4]uint64
+}
+
 type bpfConnState struct {
 	_                     structs.HostLayout
 	IsWanIngressDirection bool
@@ -251,6 +278,9 @@ type bpfMapSpecs struct {
 	FastSock                 *ebpf.MapSpec `ebpf:"fast_sock"`
 	TcpOffloadPause          *ebpf.MapSpec `ebpf:"tcp_offload_pause"`
 	TcpOffloadSent           *ebpf.MapSpec `ebpf:"tcp_offload_sent"`
+	TcpOffloadState          *ebpf.MapSpec `ebpf:"tcp_offload_state"`
+	TcpOffloadCtrl           *ebpf.MapSpec `ebpf:"tcp_offload_ctrl"`
+	TcpOffloadStats          *ebpf.MapSpec `ebpf:"tcp_offload_stats"`
 	ListenSocketMap          *ebpf.MapSpec `ebpf:"listen_socket_map"`
 	LocalAddrMap             *ebpf.MapSpec `ebpf:"local_addr_map"`
 	LpmArrayMap              *ebpf.MapSpec `ebpf:"lpm_array_map"`
@@ -303,6 +333,9 @@ type bpfMaps struct {
 	FastSock                 *ebpf.Map `ebpf:"fast_sock"`
 	TcpOffloadPause          *ebpf.Map `ebpf:"tcp_offload_pause"`
 	TcpOffloadSent           *ebpf.Map `ebpf:"tcp_offload_sent"`
+	TcpOffloadState          *ebpf.Map `ebpf:"tcp_offload_state"`
+	TcpOffloadCtrl           *ebpf.Map `ebpf:"tcp_offload_ctrl"`
+	TcpOffloadStats          *ebpf.Map `ebpf:"tcp_offload_stats"`
 	ListenSocketMap          *ebpf.Map `ebpf:"listen_socket_map"`
 	LocalAddrMap             *ebpf.Map `ebpf:"local_addr_map"`
 	LpmArrayMap              *ebpf.Map `ebpf:"lpm_array_map"`
@@ -338,6 +371,9 @@ func (m *bpfMaps) Close() error {
 		m.FastSock,
 		m.TcpOffloadPause,
 		m.TcpOffloadSent,
+		m.TcpOffloadState,
+		m.TcpOffloadCtrl,
+		m.TcpOffloadStats,
 		m.ListenSocketMap,
 		m.LocalAddrMap,
 		m.LpmArrayMap,

@@ -38,6 +38,9 @@ var tcpRelayOffloadMaps = []string{
 	"fast_sock",
 	"tcp_offload_pause",
 	"tcp_offload_sent",
+	"tcp_offload_state",
+	"tcp_offload_ctrl",
+	"tcp_offload_stats",
 }
 
 // tcpRelayOffloadEnabled reports whether the opt-in TCP relay eBPF offload

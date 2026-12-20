@@ -214,7 +214,7 @@ func TestTCPOffloadLiveAccountingRealRedirect(t *testing.T) {
 
 	left, client := offloadTCPPair(t)
 	server, right := offloadTCPPair(t) // production egress is dialed
-	s, err := newTCPRelayOffloadSession(nil, fast, coll.Maps["tcp_offload_pause"], coll.Maps["tcp_offload_sent"], left, right, add(&down), add(&up))
+	s, err := newTCPRelayOffloadSessionWithMaps(nil, offloadMapsFromCollection(coll), nil, left, right, add(&down), add(&up))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -27,7 +27,7 @@ func TestTCPOffloadEarlyResponseDrainsUpload(t *testing.T) {
 	server, right := offloadTCPPair(t)
 	require.NoError(t, server.SetReadBuffer(4096))
 	require.NoError(t, right.SetWriteBuffer(4096))
-	s, e := newTCPRelayOffloadSession(nil, fast, coll.Maps["tcp_offload_pause"], coll.Maps["tcp_offload_sent"], left, right, func(int64) {}, func(int64) {})
+	s, e := newTCPRelayOffloadSessionWithMaps(nil, offloadMapsFromCollection(coll), nil, left, right, func(int64) {}, func(int64) {})
 	if e != nil {
 		t.Fatal(e)
 	}

@@ -37,7 +37,7 @@ func TestTCPOffloadFINRealRedirect(t *testing.T) {
 			defer lnk.Close()
 			left, client := offloadTCPPair(t)
 			server, right := offloadTCPPair(t) // production egress is dialed
-			s, err := newTCPRelayOffloadSession(nil, fast, coll.Maps["tcp_offload_pause"], coll.Maps["tcp_offload_sent"], left, right, func(int64) {}, func(int64) {})
+			s, err := newTCPRelayOffloadSessionWithMaps(nil, offloadMapsFromCollection(coll), nil, left, right, func(int64) {}, func(int64) {})
 			if err != nil {
 				t.Fatal(err)
 			}

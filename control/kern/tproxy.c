@@ -48,6 +48,9 @@
 #ifndef BIT
 #define BIT(nr) (1UL << (nr))
 #endif
+#ifndef BIT_ULL
+#define BIT_ULL(nr) (1ULL << (nr))
+#endif
 
 #define IPV6_BYTE_LENGTH 16
 #define TASK_COMM_LEN 16
@@ -347,14 +350,74 @@ struct {
  * redirecting, so the userspace fallback forwards it while the kernel drains
  * skbs already queued on the peer's egress retry path. Unlike deleting the
  * fast_sock entry, a pause does not tear down the psock (which would drop
- * the queued skbs); the Go side removes the key once the backlog drains.
+ * the queued skbs). Use a non-LRU hash map so memory pressure cannot evict a
+ * latched pause key and silently re-enable redirection.
  */
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, struct tuples_key);
 	__type(value, __u8);
 	__uint(max_entries, MAX_TCP_OFFLOAD_NUM * 2);
 } tcp_offload_pause SEC(".maps");
+
+#define TCP_OFFLOAD_PAUSE_NONE 0
+#define TCP_OFFLOAD_PAUSE_GO 1
+#define TCP_OFFLOAD_PAUSE_BPF_FLOW 2
+#define TCP_OFFLOAD_PAUSE_BPF_GLOBAL 3
+#define TCP_OFFLOAD_PAUSE_BPF_MEM 4
+
+#define TCP_OFFLOAD_CTRL_FLAG_GLOBAL_BUDGET BIT_ULL(0)
+#define TCP_OFFLOAD_CTRL_FLAG_MEM_PRESSURE  BIT_ULL(1)
+
+#define TCP_OFFLOAD_GLOBAL_NOISE_FLOOR (256ULL << 10)
+#define TCP_OFFLOAD_MEM_PRESSURE_FLOOR (64ULL << 10)
+
+struct tcp_offload_state_val {
+	__u64 tx_base;
+	__u64 redirected_bytes;
+	__u64 limit_bytes;
+	__u64 last_excess;
+	__u8 paused;
+	__u8 pad[7];
+};
+
+struct tcp_offload_ctrl_val {
+	__u64 global_budget;
+	__u64 go_global_backlog;
+	__u64 go_epoch;
+	__u64 pause_flags;
+};
+
+struct tcp_offload_stats_val {
+	__u64 flow_fuses;
+	__u64 global_fuses;
+	__u64 mem_fuses;
+	__u64 burst_epoch;
+	__u64 burst_bytes[4];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, struct tuples_key);
+	__type(value, struct tcp_offload_state_val);
+	__uint(max_entries, MAX_TCP_OFFLOAD_NUM * 2);
+} tcp_offload_state SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, __u32);
+	__type(value, struct tcp_offload_ctrl_val);
+	__uint(max_entries, 1);
+} tcp_offload_ctrl SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, __u32);
+	__type(value, struct tcp_offload_stats_val);
+	__uint(max_entries, 1);
+} tcp_offload_stats SEC(".maps");
 
 /* tcp_offload_sent counts attempted bytes at the send-function entry,
  * keyed by the skb's reversed four-tuple. Partial writes and retries can
@@ -4386,16 +4449,74 @@ int tproxy_wan_cg_sendmsg6(struct bpf_sock_addr *ctx)
 // bpf_sk_redirect_hash returns SK_DROP when the key is not found, so a miss
 // must be turned into SK_PASS before calling the helper or the packet would
 // be silently dropped.
+static __always_inline __u8
+tcp_offload_check_pressure(struct tcp_offload_state_val *state,
+			   struct tcp_offload_ctrl_val *ctrl,
+			   struct tcp_offload_stats_val *stats,
+			   __u64 cur_backlog, __u64 projected)
+{
+	__u64 flags = *(const volatile __u64 *)&ctrl->pause_flags;
+	__u64 budget, go_bl, go_ep, excess, delta;
+	__u64 cur_burst = 0;
+	__u32 slot;
+
+	if ((flags & TCP_OFFLOAD_CTRL_FLAG_MEM_PRESSURE) &&
+	    projected > TCP_OFFLOAD_MEM_PRESSURE_FLOOR)
+		return TCP_OFFLOAD_PAUSE_BPF_MEM;
+
+	if (projected <= TCP_OFFLOAD_GLOBAL_NOISE_FLOOR) {
+		if (cur_backlog <= (TCP_OFFLOAD_GLOBAL_NOISE_FLOOR >> 1) &&
+		    state->last_excess > 0)
+			state->last_excess = 0;
+		return TCP_OFFLOAD_PAUSE_NONE;
+	}
+
+	budget = *(const volatile __u64 *)&ctrl->global_budget;
+	go_bl = *(const volatile __u64 *)&ctrl->go_global_backlog;
+	go_ep = *(const volatile __u64 *)&ctrl->go_epoch;
+	excess = projected - TCP_OFFLOAD_GLOBAL_NOISE_FLOOR;
+	delta = excess > state->last_excess ? excess - state->last_excess : 0;
+	slot = (__u32)(go_ep & 3);
+
+	if (stats) {
+		__u64 seen_ep = *(const volatile __u64 *)&stats->burst_epoch;
+
+		if (seen_ep != go_ep &&
+		    __sync_val_compare_and_swap(&stats->burst_epoch,
+						seen_ep, go_ep) == seen_ep) {
+			__u32 clear_slot = (__u32)((go_ep + 2) & 3);
+
+			*(volatile __u64 *)&stats->burst_bytes[clear_slot] = 0;
+		}
+		cur_burst = *(const volatile __u64 *)&stats->burst_bytes[slot];
+	}
+
+	if ((flags & TCP_OFFLOAD_CTRL_FLAG_GLOBAL_BUDGET) ||
+	    (budget > 0 && go_bl + cur_burst + delta > budget))
+		return TCP_OFFLOAD_PAUSE_BPF_GLOBAL;
+
+	if (delta > 0) {
+		state->last_excess = excess;
+		if (stats)
+			__sync_fetch_and_add(&stats->burst_bytes[slot], delta);
+	}
+	return TCP_OFFLOAD_PAUSE_NONE;
+}
+
 SEC("sk_skb/tcp_offload_redirect")
 int tcp_offload_redirect(struct __sk_buff *skb)
 {
+	__u32 skb_len = skb->len;
+	struct tuples_key peer_key = {};
+	struct tcp_offload_state_val *state;
+	struct bpf_sock *peer;
+	int ret;
+
 	/* A FIN-only skb has no payload for skb_send_sock. Redirecting it
 	 * queues a zero-byte send, which sk_psock_backlog treats as EPIPE.
 	 * Leave EOF on the source socket for the relay's half-close state. */
-	if (skb->len == 0)
+	if (skb_len == 0)
 		return SK_PASS;
-
-	struct tuples_key peer_key = {};
 
 	// Key layout must match Go's makeTuplesKey(remote, local, TCP):
 	// sip=remote, dip=local, sport=remote_port(BE), dport=local_port(BE).
@@ -4424,20 +4545,88 @@ int tcp_offload_redirect(struct __sk_buff *skb)
 	if (bpf_map_lookup_elem(&tcp_offload_pause, &peer_key))
 		return SK_PASS;
 
+	state = bpf_map_lookup_elem(&tcp_offload_state, &peer_key);
+	if (state && state->paused)
+		return SK_PASS;
+
 	// Pre-check: bpf_sk_redirect_hash returns SK_DROP when the key is not
 	// found, which would silently discard the packet. Pass instead. The
 	// lookup acquires a socket reference that must be released before the
 	// program exits (the redirect helper takes its own reference).
-	{
-		struct bpf_sock *peer =
-			bpf_map_lookup_elem(&fast_sock, &peer_key);
-		if (!peer)
+	peer = bpf_map_lookup_elem(&fast_sock, &peer_key);
+	if (!peer)
+		return SK_PASS;
+
+	if (state) {
+		struct tcp_offload_stats_val *stats = NULL;
+		struct tcp_offload_ctrl_val *ctrl = NULL;
+		struct tcp_sock *tp;
+		__u64 cur_backlog = 0;
+		__u64 projected = 0;
+		bool have_backlog = false;
+		__u8 pause_reason = TCP_OFFLOAD_PAUSE_NONE;
+		__u32 zero = 0;
+
+		tp = bpf_skc_to_tcp_sock(peer);
+		if (tp) {
+			/* Read bytes_acked before snd_una/write_seq so a
+			 * concurrent ACK only undercounts accepted bytes. */
+			__u64 acked = *(const volatile __u64 *)
+				__builtin_preserve_access_index(&tp->bytes_acked);
+			__u32 una = *(const volatile __u32 *)
+				__builtin_preserve_access_index(&tp->snd_una);
+			__u32 wseq = *(const volatile __u32 *)
+				__builtin_preserve_access_index(&tp->write_seq);
+			__s32 outq_s = (__s32)(wseq - una);
+			__u64 outq = outq_s > 0 ? (__u64)(__u32)outq_s : 0;
+			__u64 accepted = acked + outq;
+			__u64 sent = accepted > state->tx_base ?
+				     accepted - state->tx_base : 0;
+
+			cur_backlog = state->redirected_bytes > sent ?
+				      state->redirected_bytes - sent : 0;
+			projected = cur_backlog + skb_len;
+			have_backlog = true;
+		}
+
+		ctrl = bpf_map_lookup_elem(&tcp_offload_ctrl, &zero);
+		stats = bpf_map_lookup_elem(&tcp_offload_stats, &zero);
+
+		if (have_backlog && state->limit_bytes > 0 &&
+		    projected > state->limit_bytes)
+			pause_reason = TCP_OFFLOAD_PAUSE_BPF_FLOW;
+		else if (ctrl && have_backlog)
+			pause_reason = tcp_offload_check_pressure(state, ctrl,
+								  stats,
+								  cur_backlog,
+								  projected);
+
+		if (pause_reason != TCP_OFFLOAD_PAUSE_NONE) {
+			__u8 one = 1;
+
+			state->paused = pause_reason;
+			bpf_map_update_elem(&tcp_offload_pause, &peer_key, &one,
+					    BPF_ANY);
+			if (stats) {
+				if (pause_reason == TCP_OFFLOAD_PAUSE_BPF_FLOW)
+					__sync_fetch_and_add(&stats->flow_fuses, 1);
+				else if (pause_reason == TCP_OFFLOAD_PAUSE_BPF_GLOBAL)
+					__sync_fetch_and_add(&stats->global_fuses, 1);
+				else if (pause_reason == TCP_OFFLOAD_PAUSE_BPF_MEM)
+					__sync_fetch_and_add(&stats->mem_fuses, 1);
+			}
+			bpf_sk_release(peer);
 			return SK_PASS;
-		bpf_sk_release(peer);
+		}
 	}
 
+	bpf_sk_release(peer);
+
 	// flags == 0 selects the egress path: the peer socket sends the data.
-	return bpf_sk_redirect_hash(skb, &fast_sock, &peer_key, 0);
+	ret = bpf_sk_redirect_hash(skb, &fast_sock, &peer_key, 0);
+	if (ret == SK_PASS && state)
+		state->redirected_bytes += skb_len;
+	return ret;
 }
 
 SEC("license") const char __license[] = "Dual BSD/GPL";

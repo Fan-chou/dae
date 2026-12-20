@@ -332,7 +332,8 @@ type bpfDataplanePrograms struct {
 
 // bpfDataplaneMaps mirrors the always-on datapath maps declared in the generated
 // bpfMaps, but WITHOUT the opt-in offload maps (fast_sock, tcp_offload_pause,
-// tcp_offload_sent). Used as the binding target for the mandatory load pass.
+// tcp_offload_sent, tcp_offload_state, tcp_offload_ctrl, tcp_offload_stats).
+// Used as the binding target for the mandatory load pass.
 type bpfDataplaneMaps struct {
 	ActiveRoutingEpochMap    *ebpf.Map `ebpf:"active_routing_epoch_map"`
 	AliveBlockRateMap        *ebpf.Map `ebpf:"alive_block_rate_map"`
@@ -722,8 +723,9 @@ func assignDataplaneToBpf(bpf *bpfObjects, dp *bpfDataplane) {
 // fentry/skb_send_sock accounting hook, still run the always-on tproxy datapath.
 //
 // The offload programs only reference the offload maps (fast_sock,
-// tcp_offload_pause, tcp_offload_sent) and not the PARAM rodata or the main
-// datapath maps, so they can be loaded from a self-contained sub-spec. We load
+// tcp_offload_pause, tcp_offload_sent, tcp_offload_state, tcp_offload_ctrl,
+// tcp_offload_stats) and not the PARAM rodata or the main datapath maps, so
+// they can be loaded from a self-contained sub-spec. We load
 // the eligible sub-spec as one collection: architecture-specific kprobe
 // fallbacks are omitted when their pt_regs ABI does not match. If any remaining
 // offload program is rejected, the collection fails and we leave every offload
@@ -781,6 +783,15 @@ func loadOffloadBpfObjects(bpf *bpfObjects) error {
 	}
 	if m := coll.Maps["tcp_offload_sent"]; m != nil {
 		bpf.TcpOffloadSent = m
+	}
+	if m := coll.Maps["tcp_offload_state"]; m != nil {
+		bpf.TcpOffloadState = m
+	}
+	if m := coll.Maps["tcp_offload_ctrl"]; m != nil {
+		bpf.TcpOffloadCtrl = m
+	}
+	if m := coll.Maps["tcp_offload_stats"]; m != nil {
+		bpf.TcpOffloadStats = m
 	}
 	return nil
 }

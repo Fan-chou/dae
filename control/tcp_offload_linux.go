@@ -36,45 +36,10 @@ const (
 	// tcpOffloadEpollWaitCap caps each epoll wait so the idle watchdog and the
 	// half-close timer stay responsive.
 	tcpOffloadEpollWaitCap = 1 * time.Second
-	// tcpOffloadMaxPeerBacklog bounds the egress retry-queue backlog
-	// (redirected bytes not yet pushed into the peers' send paths, the
-	// kernel-buffered tail that is not charged to socket buffers or memcg,
-	// bpf-next 2025-04 series issue #4). Exceeding it engages the backlog
-	// fuse: the verdict passes data through and the userspace fallback
-	// forwards it only after the kernel has drained the queue.
-	tcpOffloadMaxPeerBacklog         = 64 << 20
-	tcpOffloadLowMemMaxPeerBacklog   = 16 << 20
-	tcpOffloadLowMemHostRAMThreshold = 1536 << 20
 	// relayPassWriteTimeout bounds a userspace-fallback write to a congested
 	// peer socket so one stalled direction cannot wedge the session loop.
 	relayPassWriteTimeout = 5 * time.Second
 )
-
-var (
-	tcpOffloadEffectiveBacklogOnce sync.Once
-	tcpOffloadEffectiveBacklogVal  uint64 = tcpOffloadMaxPeerBacklog
-)
-
-func tcpOffloadMaxPeerBacklogForRAM(totalRAM uint64) uint64 {
-	if totalRAM > 0 && totalRAM <= tcpOffloadLowMemHostRAMThreshold {
-		return tcpOffloadLowMemMaxPeerBacklog
-	}
-	return tcpOffloadMaxPeerBacklog
-}
-
-func tcpOffloadEffectiveMaxPeerBacklog() uint64 {
-	tcpOffloadEffectiveBacklogOnce.Do(func() {
-		var si unix.Sysinfo_t
-		if err := unix.Sysinfo(&si); err == nil && si.Totalram > 0 {
-			unit := uint64(si.Unit)
-			if unit == 0 {
-				unit = 1
-			}
-			tcpOffloadEffectiveBacklogVal = tcpOffloadMaxPeerBacklogForRAM(uint64(si.Totalram) * unit)
-		}
-	})
-	return tcpOffloadEffectiveBacklogVal
-}
 
 var errTCPRelayOffloadUnavailable = errors.New("tcp relay eBPF offload unavailable")
 
@@ -99,6 +64,10 @@ type tcpRelayOffloadSession struct {
 	fastSock *ebpf.Map
 	pauseMap *ebpf.Map
 	sentMap  *ebpf.Map
+	stateMap *ebpf.Map
+	ctrlMap  *ebpf.Map
+	statsMap *ebpf.Map
+	coord    *tcpOffloadCoordinator
 	log      *logrus.Logger
 
 	left    *net.TCPConn
@@ -134,6 +103,9 @@ type tcpRelayOffloadSession struct {
 	// installed and epoll drives userspace reads until this session closes.
 	// Returning to redirection could overtake a queued SK_PASS tail.
 	fallbackReady bool
+	// reportedBacklog is this session's current contribution to coord.globalBacklog.
+	reportedBacklog uint64
+	fuseReason      uint8
 
 	// live, when set, receives tcp_info receive deltas while the session runs
 	// so an offloaded flow's byte counters (flow list, global rate) advance
@@ -214,6 +186,20 @@ func (c *ControlPlane) tryOffloadTCPRelay(ctx context.Context, left, right netpr
 	return r.run(ctx, left, right, leftRecord, rightRecord, live)
 }
 
+func (r *tcpRelayOffloadRuntime) coordinator() *tcpOffloadCoordinator {
+	if r != nil && r.coord != nil {
+		return r.coord
+	}
+	return getDefaultTCPOffloadCoordinator()
+}
+
+func (s *tcpRelayOffloadSession) coordinator() *tcpOffloadCoordinator {
+	if s != nil && s.coord != nil {
+		return s.coord
+	}
+	return getDefaultTCPOffloadCoordinator()
+}
+
 func (r *tcpRelayOffloadRuntime) run(ctx context.Context, left, right netproxy.Conn, leftRecord, rightRecord func(int64), live *tcpOffloadLiveAccounting) (offloaded bool, reason string, err error) {
 	if r == nil {
 		return false, "offload disabled", nil
@@ -224,6 +210,13 @@ func (r *tcpRelayOffloadRuntime) run(ctx context.Context, left, right netproxy.C
 	if err := ctx.Err(); err != nil {
 		return false, "canceled", err
 	}
+	// Check admission before prefix/early-data consumption so rejected flows
+	// fall back cleanly to the userspace relay with intact buffered prefixes.
+	if r.maps.fastSock != nil {
+		if ok, rejectReason := r.coordinator().allowAdmission(r.maps.ctrl); !ok {
+			return false, rejectReason, nil
+		}
+	}
 	// Cancellation also has to interrupt prefix and early-data writes
 	// before Run installs its poll waiter.
 	stop := context.AfterFunc(ctx, func() {
@@ -231,7 +224,7 @@ func (r *tcpRelayOffloadRuntime) run(ctx context.Context, left, right netproxy.C
 		_ = left.SetWriteDeadline(now)
 		_ = right.SetWriteDeadline(now)
 	})
-	session, err := newTCPRelayOffloadSession(r.log, r.maps[0], r.maps[1], r.maps[2], left, right, leftRecord, rightRecord)
+	session, err := newTCPRelayOffloadSessionWithMaps(r.log, r.maps, r.coord, left, right, leftRecord, rightRecord)
 	stop()
 	if err != nil {
 		if errors.Is(err, errTCPRelayOffloadUnavailable) {
@@ -256,6 +249,14 @@ func (r *tcpRelayOffloadRuntime) run(ctx context.Context, left, right netproxy.C
 }
 
 func newTCPRelayOffloadSession(log *logrus.Logger, fastSock, pauseMap, sentMap *ebpf.Map, left, right netproxy.Conn, leftRecord, rightRecord func(int64)) (*tcpRelayOffloadSession, error) {
+	return newTCPRelayOffloadSessionWithMaps(log, tcpOffloadMaps{
+		fastSock: fastSock,
+		pause:    pauseMap,
+		sent:     sentMap,
+	}, nil, left, right, leftRecord, rightRecord)
+}
+
+func newTCPRelayOffloadSessionWithMaps(log *logrus.Logger, maps tcpOffloadMaps, coord *tcpOffloadCoordinator, left, right netproxy.Conn, leftRecord, rightRecord func(int64)) (*tcpRelayOffloadSession, error) {
 	leftTCP, ok := unwrapRelayTCPConn(left)
 	if !ok {
 		return nil, fmt.Errorf("%w: left connection cannot be unwrapped to *net.TCPConn", errTCPRelayOffloadUnavailable)
@@ -331,9 +332,13 @@ func newTCPRelayOffloadSession(log *logrus.Logger, fastSock, pauseMap, sentMap *
 	}
 
 	session := &tcpRelayOffloadSession{
-		fastSock:    fastSock,
-		pauseMap:    pauseMap,
-		sentMap:     sentMap,
+		fastSock:    maps.fastSock,
+		pauseMap:    maps.pause,
+		sentMap:     maps.sent,
+		stateMap:    maps.state,
+		ctrlMap:     maps.ctrl,
+		statsMap:    maps.stats,
+		coord:       coord,
 		log:         log,
 		left:        leftTCP,
 		right:       rightTCP,
@@ -352,11 +357,42 @@ func newTCPRelayOffloadSession(log *logrus.Logger, fastSock, pauseMap, sentMap *
 }
 
 func (s *tcpRelayOffloadSession) register() error {
+	coord := s.coordinator()
+	coord.syncCtrl(s.ctrlMap, true)
+	if s.pauseMap != nil {
+		_ = s.pauseMap.Delete(&s.leftKey)
+		_ = s.pauseMap.Delete(&s.rightKey)
+	}
+	if s.stateMap != nil {
+		leftState := bpfTcpOffloadStateVal{
+			TxBase:     s.txBase[1],
+			LimitBytes: coord.policy.PerFlowCap,
+		}
+		if err := s.stateMap.Update(&s.leftKey, &leftState, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("%w: init left state: %v", errTCPRelayOffloadUnavailable, err)
+		}
+		rightState := bpfTcpOffloadStateVal{
+			TxBase:     s.txBase[0],
+			LimitBytes: coord.policy.PerFlowCap,
+		}
+		if err := s.stateMap.Update(&s.rightKey, &rightState, ebpf.UpdateAny); err != nil {
+			_ = s.stateMap.Delete(&s.leftKey)
+			return fmt.Errorf("%w: init right state: %v", errTCPRelayOffloadUnavailable, err)
+		}
+	}
 	if err := s.fastSock.Update(&s.leftKey, uint64(s.rightFD), ebpf.UpdateAny); err != nil {
+		if s.stateMap != nil {
+			_ = s.stateMap.Delete(&s.leftKey)
+			_ = s.stateMap.Delete(&s.rightKey)
+		}
 		return fmt.Errorf("%w: register left socket: %v", errTCPRelayOffloadUnavailable, err)
 	}
 	if err := s.fastSock.Update(&s.rightKey, uint64(s.leftFD), ebpf.UpdateAny); err != nil {
 		_ = s.fastSock.Delete(&s.leftKey)
+		if s.stateMap != nil {
+			_ = s.stateMap.Delete(&s.leftKey)
+			_ = s.stateMap.Delete(&s.rightKey)
+		}
 		return fmt.Errorf("%w: register right socket: %v", errTCPRelayOffloadUnavailable, err)
 	}
 	return nil
@@ -367,18 +403,33 @@ func (s *tcpRelayOffloadSession) register() error {
 func (s *tcpRelayOffloadSession) Close() error {
 	var errs []error
 	s.closeOnce.Do(func() {
-		if err := s.fastSock.Delete(&s.leftKey); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, fmt.Errorf("delete left fast_sock key: %w", err))
+		if s.fastSock != nil {
+			if err := s.fastSock.Delete(&s.leftKey); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				errs = append(errs, fmt.Errorf("delete left fast_sock key: %w", err))
+			}
+			if err := s.fastSock.Delete(&s.rightKey); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				errs = append(errs, fmt.Errorf("delete right fast_sock key: %w", err))
+			}
 		}
-		if err := s.fastSock.Delete(&s.rightKey); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, fmt.Errorf("delete right fast_sock key: %w", err))
+		if !s.fused {
+			if reason := s.detectBPFPause(); reason != tcpOffloadPauseNone && reason != tcpOffloadPauseGo {
+				recordTCPOffloadFuseReason(reason)
+			}
 		}
 		// Clear fuse state so a future connection reusing the same tuples
 		// starts with a clean backlog baseline and no residual pause.
-		_ = s.pauseMap.Delete(&s.leftKey)
-		_ = s.pauseMap.Delete(&s.rightKey)
-		_ = s.sentMap.Delete(&s.leftKey)
-		_ = s.sentMap.Delete(&s.rightKey)
+		if s.pauseMap != nil {
+			_ = s.pauseMap.Delete(&s.leftKey)
+			_ = s.pauseMap.Delete(&s.rightKey)
+		}
+		if s.stateMap != nil {
+			_ = s.stateMap.Delete(&s.leftKey)
+			_ = s.stateMap.Delete(&s.rightKey)
+		}
+		if s.sentMap != nil {
+			_ = s.sentMap.Delete(&s.leftKey)
+			_ = s.sentMap.Delete(&s.rightKey)
+		}
 	})
 	return errors.Join(errs...)
 }
@@ -464,6 +515,47 @@ func (s *tcpRelayOffloadSession) offloadBacklog() (uint64, error) {
 	return backlog, nil
 }
 
+func (s *tcpRelayOffloadSession) detectBPFPause() uint8 {
+	if s.stateMap != nil {
+		var st bpfTcpOffloadStateVal
+		if err := s.stateMap.Lookup(&s.leftKey, &st); err == nil && st.Paused != tcpOffloadPauseNone {
+			return st.Paused
+		}
+		st = bpfTcpOffloadStateVal{}
+		if err := s.stateMap.Lookup(&s.rightKey, &st); err == nil && st.Paused != tcpOffloadPauseNone {
+			return st.Paused
+		}
+	}
+	if s.pauseMap != nil {
+		var paused uint8
+		if err := s.pauseMap.Lookup(&s.leftKey, &paused); err == nil && paused != 0 {
+			return tcpOffloadPauseGo
+		}
+		paused = 0
+		if err := s.pauseMap.Lookup(&s.rightKey, &paused); err == nil && paused != 0 {
+			return tcpOffloadPauseGo
+		}
+	}
+	return tcpOffloadPauseNone
+}
+
+func (s *tcpRelayOffloadSession) engageSessionFuse(reason uint8, backlog uint64) error {
+	one := uint8(1)
+	if err := s.pauseMap.Update(&s.leftKey, &one, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("pause left redirect: %w", err)
+	}
+	if err := s.pauseMap.Update(&s.rightKey, &one, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("pause right redirect: %w", err)
+	}
+	s.fused = true
+	s.fuseReason = reason
+	recordTCPOffloadFuseReason(reason)
+	if s.log != nil && s.log.IsLevelEnabled(logrus.DebugLevel) {
+		s.log.Debugf("TCP relay eBPF offload fuse engaged (reason=%d backlog=%d): %v <-> %v", reason, backlog, s.left.RemoteAddr(), s.right.RemoteAddr())
+	}
+	return nil
+}
+
 // fuseStep stops new redirects, then enables userspace forwarding only after
 // every old redirected byte has entered the destination TCP send queue.
 // The pause keys remain installed until Close: this transition is one-way.
@@ -475,6 +567,11 @@ func (s *tcpRelayOffloadSession) fuseStep() (engage, startFallback bool, err err
 	if err != nil {
 		return false, false, err
 	}
+	coord := s.coordinator()
+	globalBacklog := coord.updateSessionBacklog(s.reportedBacklog, backlog)
+	s.reportedBacklog = backlog
+	memPressure := coord.refreshMemPressure(time.Now())
+	coord.syncCtrl(s.ctrlMap, false)
 	if s.fused {
 		if backlog == 0 {
 			s.fallbackReady = true
@@ -485,17 +582,19 @@ func (s *tcpRelayOffloadSession) fuseStep() (engage, startFallback bool, err err
 		}
 		return false, false, nil
 	}
-	if backlog > tcpOffloadEffectiveMaxPeerBacklog() {
-		one := uint8(1)
-		if err := s.pauseMap.Update(&s.leftKey, &one, ebpf.UpdateAny); err != nil {
-			return false, false, fmt.Errorf("pause left redirect: %w", err)
-		}
-		if err := s.pauseMap.Update(&s.rightKey, &one, ebpf.UpdateAny); err != nil {
-			return false, false, fmt.Errorf("pause right redirect: %w", err)
-		}
-		s.fused = true
-		if s.log != nil && s.log.IsLevelEnabled(logrus.DebugLevel) {
-			s.log.Debugf("TCP relay eBPF offload fuse engaged (backlog=%d): %v <-> %v", backlog, s.left.RemoteAddr(), s.right.RemoteAddr())
+	var reason uint8
+	if detected := s.detectBPFPause(); detected != tcpOffloadPauseNone {
+		reason = detected
+	} else if backlog > coord.policy.PerFlowCap {
+		reason = tcpOffloadFuseReasonGoFlow
+	} else if coord.policy.GlobalBudget > 0 && globalBacklog >= coord.policy.GlobalBudget && backlog > tcpOffloadFastPollBacklogThreshold {
+		reason = tcpOffloadFuseReasonGoGlobal
+	} else if memPressure && backlog > tcpOffloadMemPressureBacklogFloor {
+		reason = tcpOffloadFuseReasonGoMem
+	}
+	if reason != tcpOffloadPauseNone {
+		if err := s.engageSessionFuse(reason, backlog); err != nil {
+			return false, false, err
 		}
 		return true, false, nil
 	}
@@ -515,6 +614,12 @@ func (s *tcpRelayOffloadSession) Run(ctx context.Context) (int64, int64, error) 
 func (s *tcpRelayOffloadSession) runWithTimeouts(ctx context.Context, idleTimeout, halfTimeout time.Duration) (leftRx, rightRx int64, err error) {
 	tcpOffloadActive.Add(1)
 	defer tcpOffloadActive.Add(-1)
+	coord := s.coordinator()
+	coord.sessionStart()
+	defer func() {
+		coord.sessionEnd(s.reportedBacklog, s.ctrlMap)
+		s.reportedBacklog = 0
+	}()
 	finPending := false
 	defer func() {
 		if finPending {
@@ -574,10 +679,11 @@ func (s *tcpRelayOffloadSession) runWithTimeouts(ctx context.Context, idleTimeou
 	}
 
 	var (
-		events       [2]unix.EpollEvent
-		lastProgress = time.Now()
-		lastGuard    = time.Now()
-		lastRxTotal  = s.leftRxBase + s.rightRxBase
+		events         [2]unix.EpollEvent
+		lastProgress   = time.Now()
+		lastGuard      = time.Now()
+		lastLiveReport = time.Now()
+		lastRxTotal    = s.leftRxBase + s.rightRxBase
 	)
 
 	for {
@@ -603,11 +709,20 @@ func (s *tcpRelayOffloadSession) runWithTimeouts(ctx context.Context, idleTimeou
 		// (consumed input minus accepted TCP output), engage
 		// the pause or start permanent userspace forwarding. Checked at the
 		// top of every iteration (throttled) so a busy event stream cannot
-		// starve it.
-		guardDue := time.Since(lastGuard) >= tcpOffloadEpollWaitCap
-		if guardDue {
-			lastGuard = time.Now()
+		// starve it. Poll faster only while backlog/pressure/drain is active.
+		guardInterval := tcpOffloadEpollWaitCap
+		if !s.fallbackReady && ((s.fused) || s.reportedBacklog > tcpOffloadFastPollBacklogThreshold || coord.underPressure()) {
+			guardInterval = tcpOffloadActiveBacklogPollInterval
+		}
+		now := time.Now()
+		liveDue := now.Sub(lastLiveReport) >= tcpOffloadEpollWaitCap
+		guardDue := now.Sub(lastGuard) >= guardInterval
+		if liveDue {
+			lastLiveReport = now
 			s.reportLive()
+		}
+		if guardDue {
+			lastGuard = now
 			engage, startFallback, err := s.fuseStep()
 			if err != nil {
 				s.forceClose()
@@ -632,7 +747,11 @@ func (s *tcpRelayOffloadSession) runWithTimeouts(ctx context.Context, idleTimeou
 			}
 		}
 
-		waitMs := int(tcpOffloadEpollWaitCap.Milliseconds())
+		guardInterval = tcpOffloadEpollWaitCap
+		if !s.fallbackReady && (s.fused || s.reportedBacklog > tcpOffloadFastPollBacklogThreshold || coord.underPressure()) {
+			guardInterval = tcpOffloadActiveBacklogPollInterval
+		}
+		waitMs := int(guardInterval.Milliseconds())
 		pending := poller.closed != s.finSent
 		if pending != finPending {
 			if pending {
@@ -655,7 +774,7 @@ func (s *tcpRelayOffloadSession) runWithTimeouts(ctx context.Context, idleTimeou
 		if timeout > 0 {
 			// Redirected traffic does not generate EPOLLIN. Sample only at
 			// maintenance ticks or an expiring deadline, never per event.
-			if guardDue || time.Since(lastProgress) >= timeout {
+			if liveDue || time.Since(lastProgress) >= timeout {
 				if rx, ok := s.rxTotalOK(); ok && rx != lastRxTotal {
 					lastRxTotal = rx
 					lastProgress = time.Now()
@@ -703,7 +822,34 @@ func (s *tcpRelayOffloadSession) runWithTimeouts(ctx context.Context, idleTimeou
 		if n == 0 || ctx.Err() != nil {
 			continue
 		}
+		// Ordering invariant: if BPF latched a pause key and returned SK_PASS,
+		// EPOLLIN fires immediately while previously redirected skbs may still
+		// sit on the peer's retry queue. Disarm epoll and verify backlog == 0
+		// before reading/forwarding any SK_PASS bytes in userspace.
+		if s.fastSock != nil && !s.fallbackReady {
+			if s.fused {
+				if err := poller.disarm(); err != nil {
+					s.forceClose()
+					return 0, 0, err
+				}
+				lastGuard = time.Time{}
+				continue
+			}
+			if reason := s.detectBPFPause(); reason != tcpOffloadPauseNone {
+				if err := s.engageSessionFuse(reason, s.reportedBacklog); err != nil {
+					s.forceClose()
+					return 0, 0, fmt.Errorf("offload fallback transition: %w", err)
+				}
+				if err := poller.disarm(); err != nil {
+					s.forceClose()
+					return 0, 0, err
+				}
+				lastGuard = time.Time{}
+				continue
+			}
+		}
 		wasOpen := poller.closed == 0
+		needFuseDrain := false
 		for i := 0; i < n; i++ {
 			index := events[i].Fd
 			if poller.closed&(1<<uint(index)) != 0 {
@@ -713,6 +859,43 @@ func (s *tcpRelayOffloadSession) runWithTimeouts(ctx context.Context, idleTimeou
 			// Keep reading until EOF, rather than retiring on the event flag.
 			if events[i].Events&(unix.EPOLLIN|unix.EPOLLRDHUP|unix.EPOLLHUP|unix.EPOLLERR) == 0 {
 				continue
+			}
+			// Strict ordering invariant: while kernel redirection is active
+			// (fastSock != nil && !fallbackReady), never read payload from src
+			// until offloadBacklog() == 0 proves all prior redirected skbs
+			// have entered dst's TCP send queue. Any pending bytes on src must
+			// have arrived via SK_PASS; engage fuse and drain first.
+			if s.fastSock != nil && !s.fallbackReady {
+				src := s.left
+				if index == 1 {
+					src = s.right
+				}
+				if reason := s.detectBPFPause(); reason != tcpOffloadPauseNone {
+					if err := s.engageSessionFuse(reason, s.reportedBacklog); err != nil {
+						s.forceClose()
+						return 0, 0, fmt.Errorf("offload fallback transition: %w", err)
+					}
+					needFuseDrain = true
+					break
+				}
+				pending, perr := tcpConnPendingBytes(src)
+				if perr == nil && pending > 0 {
+					reason := s.detectBPFPause()
+					if reason == tcpOffloadPauseNone {
+						reason = tcpOffloadPauseGo
+					}
+					if err := s.engageSessionFuse(reason, s.reportedBacklog); err != nil {
+						s.forceClose()
+						return 0, 0, fmt.Errorf("offload fallback transition: %w", err)
+					}
+					needFuseDrain = true
+					break
+				}
+				if perr == nil && pending == 0 && events[i].Events&(unix.EPOLLRDHUP|unix.EPOLLHUP|unix.EPOLLERR) == 0 {
+					if srcInfo, ierr := tcpConnInfo(src); ierr == nil && srcInfo.State == 1 {
+						continue
+					}
+				}
 			}
 			closed, err := s.relayPassData(ctx, index, &lastProgress)
 			if err != nil {
@@ -727,6 +910,14 @@ func (s *tcpRelayOffloadSession) runWithTimeouts(ctx context.Context, idleTimeou
 					return 0, 0, err
 				}
 			}
+		}
+		if needFuseDrain {
+			if err := poller.disarm(); err != nil {
+				s.forceClose()
+				return 0, 0, err
+			}
+			lastGuard = time.Time{}
+			continue
 		}
 
 		if err := s.propagateFIN(poller.closed); err != nil {

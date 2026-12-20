@@ -24,9 +24,31 @@ func canResolveTCPRelayOffloadConn(conn netproxy.Conn) bool {
 	return ok
 }
 
+type tcpOffloadMaps struct {
+	fastSock *ebpf.Map
+	pause    *ebpf.Map
+	sent     *ebpf.Map
+	state    *ebpf.Map
+	ctrl     *ebpf.Map
+	stats    *ebpf.Map
+}
+
+func (m tcpOffloadMaps) slice() [6]*ebpf.Map {
+	return [6]*ebpf.Map{m.fastSock, m.pause, m.sent, m.state, m.ctrl, m.stats}
+}
+
+func (m tcpOffloadMaps) closeAll() {
+	for _, h := range m.slice() {
+		if h != nil {
+			_ = h.Close()
+		}
+	}
+}
+
 // A per-flow lease on shared offload resources. Disabled offload uses nil.
 type tcpRelayOffloadRuntime struct {
-	maps    [3]*ebpf.Map
+	maps    tcpOffloadMaps
+	coord   *tcpOffloadCoordinator
 	log     *logrus.Logger
 	release func()
 	once    sync.Once

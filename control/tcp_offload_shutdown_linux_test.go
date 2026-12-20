@@ -63,7 +63,7 @@ func TestTCPOffloadAbortRecordsFinalBytes(t *testing.T) {
 	defer rt.releaseOwner()
 	f, err := m.adoptTCP(left, right, TcpFlowBinding{}, rt, nil, client.LocalAddr().(*net.TCPAddr).AddrPort(), server.LocalAddr().(*net.TCPAddr).AddrPort())
 	require.NoError(t, err)
-	task := establishedTCPTask{flow: f, left: left, right: right, offload: &tcpRelayOffloadRuntime{maps: [3]*ebpf.Map{fast, coll.Maps["tcp_offload_pause"], coll.Maps["tcp_offload_sent"]}}}
+	task := establishedTCPTask{flow: f, left: left, right: right, offload: &tcpRelayOffloadRuntime{maps: offloadMapsFromCollection(coll)}}
 	done := make(chan error, 1)
 	go func() { _, _, err := task.tryOffload(); done <- err }()
 	require.Eventually(t, f.offloaded.Load, time.Second, time.Millisecond)

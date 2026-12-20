@@ -372,8 +372,8 @@ func (c *controlPlaneCore) setupTCPRelayOffload() error {
 	}
 
 	bpf := c.bpf.Load()
-	if bpf == nil || bpf.FastSock == nil || bpf.TcpOffloadRedirect == nil || bpf.TcpOffloadSent == nil || bpf.TcpOffloadPause == nil {
-		return fmt.Errorf("fast_sock, tcp_offload_redirect, tcp_offload_pause, tcp_offload_sent unavailable")
+	if bpf == nil || bpf.FastSock == nil || bpf.TcpOffloadRedirect == nil || bpf.TcpOffloadSent == nil || bpf.TcpOffloadPause == nil || bpf.TcpOffloadState == nil || bpf.TcpOffloadCtrl == nil || bpf.TcpOffloadStats == nil {
+		return fmt.Errorf("fast_sock, tcp_offload_redirect, tcp_offload_pause, tcp_offload_sent, tcp_offload_state, tcp_offload_ctrl, tcp_offload_stats unavailable")
 	}
 
 	switch {
@@ -417,6 +417,7 @@ func (c *controlPlaneCore) setupTCPRelayOffload() error {
 	if err != nil {
 		return err
 	}
+	getDefaultTCPOffloadCoordinator().syncCtrl(bpf.TcpOffloadCtrl, true)
 	c.addManagedBpfHookCleanup(func() error {
 		releaseTCPOffloadLinks(bpf)
 		return nil
