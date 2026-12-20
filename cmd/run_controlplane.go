@@ -31,6 +31,7 @@ import (
 	"github.com/daeuniverse/dae/common/subscription"
 	"github.com/daeuniverse/dae/component/daedns"
 	"github.com/daeuniverse/dae/component/outbound"
+	"github.com/daeuniverse/dae/component/ruleprovider"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
 	"github.com/sirupsen/logrus"
@@ -215,6 +216,34 @@ func configureGOMAXPROCS(log *logrus.Logger) {
 	}
 }
 
+func cloneConfigForControlPlaneBuild(conf *config.Config) *config.Config {
+	origRules := conf.Routing.Rules
+	if len(conf.Routing.UnexpandedRules) > 0 {
+		// Release the expanded AST from the caller's long-lived config object so
+		// w.conf / active.conf / sourcesHolder.conf never keep it resident and
+		// post-build GC can reclaim it immediately.
+		conf.Routing.Rules = nil
+	}
+	shallow := *conf
+	shallow.Routing.Rules = nil
+	shallow.Routing.UnexpandedRules = nil
+	copied := deepcopy.Copy(&shallow).(*config.Config)
+	copied.Routing.Rules = origRules
+	return copied
+}
+
+func prepareRollbackConfig(ctx context.Context, conf *config.Config, baseDir string) (*config.Config, error) {
+	if conf == nil || len(conf.Routing.Rules) > 0 || len(conf.Routing.UnexpandedRules) == 0 {
+		return conf, nil
+	}
+	copied := *conf
+	copied.Routing.Rules = conf.Routing.UnexpandedRules
+	if _, err := ruleprovider.LoadAndExpandCachedWithReport(ctx, &copied, baseDir, http.DefaultClient, ruleprovider.CacheOnly); err != nil {
+		return nil, fmt.Errorf("re-expand rollback routing rules: %w", err)
+	}
+	return &copied, nil
+}
+
 func newControlPlaneWithMode(ctx context.Context, log *logrus.Logger, bpf any, dnsCache map[string]*control.DnsCache, conf *config.Config, externGeoDataDirs []string, prepareOnly bool, dnsRoutingUnchanged bool, isReloadBuild bool) (c *control.ControlPlane, err error) {
 	tcpMSS, err := common.ProcessTCPMSS()
 	if err != nil {
@@ -223,8 +252,8 @@ func newControlPlaneWithMode(ctx context.Context, log *logrus.Logger, bpf any, d
 	if tcpMSS.Dial != 0 || tcpMSS.Listen != 0 {
 		log.WithFields(logrus.Fields{"dial_mss": tcpMSS.Dial, "listen_mss": tcpMSS.Listen}).Info("TCP MSS experiment enabled; changes require restart")
 	}
-	// Deep copy to prevent modification.
-	conf = deepcopy.Copy(conf).(*config.Config)
+	// Deep copy non-routing sections to prevent mutation without cloning the expanded rule AST.
+	conf = cloneConfigForControlPlaneBuild(conf)
 	if cfgFile != "" {
 		selectionStore := outbound.NewDefaultGroupSelectionStore(filepath.Dir(cfgFile))
 		if loadErr := selectionStore.Load(); loadErr != nil {

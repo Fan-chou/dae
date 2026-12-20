@@ -77,20 +77,19 @@ func (c *controlPlaneCore) bindDomainRoutingFingerprinter(matcher *RoutingMatche
 }
 
 func (c *controlPlaneCore) attachDomainRoutingFingerprints(cache *DnsCache, snapshot *domainRoutingOwnerSnapshot) {
-	if c == nil || c.domainRoutingFingerprinter == nil || snapshot == nil || len(snapshot.ips) == 0 {
+	if c == nil || c.domainRoutingFingerprinter == nil || snapshot == nil || len(snapshot.entries) == 0 {
 		return
 	}
 	bitmap := snapshot.bitmap.Bitmap[:]
-	fingerprints := make(map[[4]uint32]domainRoutingFingerprint, len(snapshot.ips))
 	for _, ip := range extractIPsFromDnsCache(cache) {
 		ip6 := ip.As16()
 		key := common.Ipv6ByteSliceToUint32Array(ip6[:])
-		if _, ok := snapshot.ips[key]; !ok {
+		idx := snapshot.indexOf(key)
+		if idx < 0 {
 			continue
 		}
-		fingerprints[key] = c.domainRoutingFingerprinter(ip, bitmap)
+		snapshot.entries[idx].fingerprint = c.domainRoutingFingerprinter(ip, bitmap)
 	}
-	snapshot.fingerprints = fingerprints
 }
 
 // BatchUpdateDomainRouting update bpf map domain_routing. Since one IP may have multiple domains, this function should

@@ -8,6 +8,7 @@ package control
 import (
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"sync"
 	"syscall"
 
@@ -31,8 +32,8 @@ func isBpfMapFullError(err error) bool {
 // (valid=false) is ignored when detecting conflicts so tests without a matcher
 // keep the historical OR-only merge.
 type domainRoutingFingerprint struct {
-	outbound consts.OutboundIndex
 	mark     uint32
+	outbound consts.OutboundIndex
 	must     bool
 	// identitySensitive is set when the dest-only fingerprint skipped an
 	// identity conjunct (L4/source/MAC/port/process/DSCP) on the hitting
@@ -42,56 +43,110 @@ type domainRoutingFingerprint struct {
 	valid             bool
 }
 
-type domainRoutingOwnerSnapshot struct {
-	bitmap       bpfDomainRouting
-	ips          map[[4]uint32]struct{}
-	fingerprints map[[4]uint32]domainRoutingFingerprint
-}
-
-type domainRoutingIPOwner struct {
-	bitmap      bpfDomainRouting
+type domainRoutingOwnerIP struct {
+	ip          [4]uint32
 	fingerprint domainRoutingFingerprint
 }
 
+type domainRoutingOwnerSnapshot struct {
+	bitmap  bpfDomainRouting
+	entries []domainRoutingOwnerIP // sorted by ip, unique
+}
+
 type domainRoutingIPState struct {
-	owners map[string]domainRoutingIPOwner
-	merged bpfDomainRouting
+	singleOwner string
+	extraOwners []string
 }
 
 type domainRoutingTracker struct {
 	mu             sync.Mutex
 	owners         map[string]domainRoutingOwnerSnapshot
-	ips            map[[4]uint32]*domainRoutingIPState
+	ips            map[[4]uint32]domainRoutingIPState
 	pendingRepairs map[bpfRoutingEpochIp]struct{}
 }
 
 func newDomainRoutingTracker() *domainRoutingTracker {
 	return &domainRoutingTracker{
 		owners: make(map[string]domainRoutingOwnerSnapshot),
-		ips:    make(map[[4]uint32]*domainRoutingIPState),
+		ips:    make(map[[4]uint32]domainRoutingIPState),
 	}
 }
 
-func cloneDomainRoutingIPSet(src map[[4]uint32]struct{}) map[[4]uint32]struct{} {
-	if len(src) == 0 {
-		return nil
+func compareDomainRoutingIP(a, b [4]uint32) int {
+	for i := range a {
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
 	}
-	dst := make(map[[4]uint32]struct{}, len(src))
-	for key := range src {
-		dst[key] = struct{}{}
-	}
-	return dst
+	return 0
 }
 
-func cloneDomainRoutingFingerprints(src map[[4]uint32]domainRoutingFingerprint) map[[4]uint32]domainRoutingFingerprint {
-	if len(src) == 0 {
-		return nil
+func domainRoutingEntriesSortedUnique(entries []domainRoutingOwnerIP) bool {
+	for i := 1; i < len(entries); i++ {
+		if compareDomainRoutingIP(entries[i-1].ip, entries[i].ip) >= 0 {
+			return false
+		}
 	}
-	dst := make(map[[4]uint32]domainRoutingFingerprint, len(src))
-	for key, fp := range src {
-		dst[key] = fp
+	return true
+}
+
+func sortAndDedupeDomainRoutingEntries(entries []domainRoutingOwnerIP) []domainRoutingOwnerIP {
+	if len(entries) <= 1 {
+		return entries
 	}
-	return dst
+	if domainRoutingEntriesSortedUnique(entries) {
+		return entries
+	}
+	slices.SortStableFunc(entries, func(a, b domainRoutingOwnerIP) int {
+		return compareDomainRoutingIP(a.ip, b.ip)
+	})
+	w := 0
+	for _, entry := range entries {
+		if w > 0 && entries[w-1].ip == entry.ip {
+			entries[w-1] = entry
+			continue
+		}
+		entries[w] = entry
+		w++
+	}
+	clear(entries[w:])
+	return entries[:w]
+}
+
+func (s domainRoutingOwnerSnapshot) indexOf(key [4]uint32) int {
+	if len(s.entries) <= 8 {
+		for i := range s.entries {
+			if s.entries[i].ip == key {
+				return i
+			}
+		}
+		return -1
+	}
+	lo, hi := 0, len(s.entries)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		cmp := compareDomainRoutingIP(s.entries[mid].ip, key)
+		switch {
+		case cmp < 0:
+			lo = mid + 1
+		case cmp > 0:
+			hi = mid
+		default:
+			return mid
+		}
+	}
+	return -1
+}
+
+func (s domainRoutingOwnerSnapshot) lookup(key [4]uint32) (domainRoutingFingerprint, bool) {
+	idx := s.indexOf(key)
+	if idx < 0 {
+		return domainRoutingFingerprint{}, false
+	}
+	return s.entries[idx].fingerprint, true
 }
 
 func isZeroDomainRoutingBitmap(bitmap bpfDomainRouting) bool {
@@ -109,51 +164,61 @@ func orDomainRoutingBitmap(dst *bpfDomainRouting, src bpfDomainRouting) {
 	}
 }
 
-func mergeDomainRoutingIPOwners(owners map[string]domainRoutingIPOwner) bpfDomainRouting {
-	var merged bpfDomainRouting
-	var seen domainRoutingFingerprint
-	var firstBitmap [len(merged.Bitmap)]uint32
-	seenBitmap := false
-	bitmapsMatch := true
-	seenValid := false
-	ambiguous := false
-	anyIdentitySensitive := false
-	validCount := 0
-	for _, owner := range owners {
-		orDomainRoutingBitmap(&merged, owner.bitmap)
-		if !seenBitmap {
-			firstBitmap = owner.bitmap.Bitmap
-			seenBitmap = true
-		} else if owner.bitmap.Bitmap != firstBitmap {
-			bitmapsMatch = false
-		}
-		if !owner.fingerprint.valid {
-			continue
-		}
-		validCount++
-		if owner.fingerprint.identitySensitive {
-			anyIdentitySensitive = true
-		}
-		if !seenValid {
-			seen = owner.fingerprint
-			seenValid = true
-			continue
-		}
-		if owner.fingerprint != seen {
-			ambiguous = true
-		}
+type domainRoutingMerger struct {
+	merged               bpfDomainRouting
+	seen                 domainRoutingFingerprint
+	firstBitmap          [len(bpfDomainRouting{}.Bitmap)]uint32
+	seenBitmap           bool
+	bitmapsMatch         bool
+	seenValid            bool
+	ambiguous            bool
+	anyIdentitySensitive bool
+	validCount           int
+	present              bool
+}
+
+func (m *domainRoutingMerger) add(bitmap bpfDomainRouting, fp domainRoutingFingerprint) {
+	m.present = true
+	orDomainRoutingBitmap(&m.merged, bitmap)
+	if !m.seenBitmap {
+		m.firstBitmap = bitmap.Bitmap
+		m.seenBitmap = true
+		m.bitmapsMatch = true
+	} else if bitmap.Bitmap != m.firstBitmap {
+		m.bitmapsMatch = false
+	}
+	if !fp.valid {
+		return
+	}
+	m.validCount++
+	if fp.identitySensitive {
+		m.anyIdentitySensitive = true
+	}
+	if !m.seenValid {
+		m.seen = fp
+		m.seenValid = true
+		return
+	}
+	if fp != m.seen {
+		m.ambiguous = true
+	}
+}
+
+func (m *domainRoutingMerger) finish() (bpfDomainRouting, bool) {
+	if !m.present {
+		return bpfDomainRouting{}, false
 	}
 	// Multiple owners sharing an IP only diverge under identity-sensitive rules
 	// when their compiled routing bitmaps differ; identical bitmaps with equal
 	// dest-only fingerprints select the exact same eBPF route() branch regardless
 	// of port, L4 protocol, or source identity.
-	if validCount > 1 && anyIdentitySensitive && !bitmapsMatch {
-		ambiguous = true
+	if m.validCount > 1 && m.anyIdentitySensitive && !m.bitmapsMatch {
+		m.ambiguous = true
 	}
-	if ambiguous {
-		merged.Ambiguous = 1
+	if m.ambiguous {
+		m.merged.Ambiguous = 1
 	}
-	return merged
+	return m.merged, true
 }
 
 func buildDomainRoutingOwnerSnapshot(cache *DnsCache) (domainRoutingOwnerSnapshot, error) {
@@ -169,12 +234,41 @@ func buildDomainRoutingOwnerSnapshot(cache *DnsCache) (domainRoutingOwnerSnapsho
 	if len(ips) == 0 {
 		return snapshot, nil
 	}
-	snapshot.ips = make(map[[4]uint32]struct{}, len(ips))
-	for _, ip := range ips {
+	entries := make([]domainRoutingOwnerIP, len(ips))
+	for i, ip := range ips {
 		ip6 := ip.As16()
-		snapshot.ips[common.Ipv6ByteSliceToUint32Array(ip6[:])] = struct{}{}
+		entries[i].ip = common.Ipv6ByteSliceToUint32Array(ip6[:])
 	}
+	snapshot.entries = sortAndDedupeDomainRoutingEntries(entries)
 	return snapshot, nil
+}
+
+func (t *domainRoutingTracker) addOwnerToMergerLocked(m *domainRoutingMerger, key [4]uint32, ownerKey string) {
+	snap, ok := t.owners[ownerKey]
+	if !ok {
+		return
+	}
+	fp, _ := snap.lookup(key)
+	m.add(snap.bitmap, fp)
+}
+
+func (t *domainRoutingTracker) mergedForStateLocked(key [4]uint32, state domainRoutingIPState) bpfDomainRouting {
+	if len(state.extraOwners) == 0 {
+		snap, ok := t.owners[state.singleOwner]
+		if !ok {
+			return bpfDomainRouting{}
+		}
+		merged := snap.bitmap
+		merged.Ambiguous = 0
+		return merged
+	}
+	var m domainRoutingMerger
+	t.addOwnerToMergerLocked(&m, key, state.singleOwner)
+	for _, ownerKey := range state.extraOwners {
+		t.addOwnerToMergerLocked(&m, key, ownerKey)
+	}
+	merged, _ := m.finish()
+	return merged
 }
 
 func (t *domainRoutingTracker) desiredBitmapForKeyLocked(
@@ -182,29 +276,24 @@ func (t *domainRoutingTracker) desiredBitmapForKeyLocked(
 	ownerKey string,
 	snapshot domainRoutingOwnerSnapshot,
 ) (bitmap bpfDomainRouting, present bool) {
-	owners := make(map[string]domainRoutingIPOwner)
-	if state := t.ips[key]; state != nil {
-		for existingOwnerKey, existing := range state.owners {
+	var m domainRoutingMerger
+	if state, ok := t.ips[key]; ok {
+		if state.singleOwner != ownerKey {
+			t.addOwnerToMergerLocked(&m, key, state.singleOwner)
+		}
+		for _, existingOwnerKey := range state.extraOwners {
 			if existingOwnerKey == ownerKey {
 				continue
 			}
-			owners[existingOwnerKey] = existing
-			present = true
+			t.addOwnerToMergerLocked(&m, key, existingOwnerKey)
 		}
 	}
-	if len(snapshot.ips) > 0 && !isZeroDomainRoutingBitmap(snapshot.bitmap) {
-		if _, ok := snapshot.ips[key]; ok {
-			owners[ownerKey] = domainRoutingIPOwner{
-				bitmap:      snapshot.bitmap,
-				fingerprint: snapshot.fingerprints[key],
-			}
-			present = true
+	if len(snapshot.entries) > 0 && !isZeroDomainRoutingBitmap(snapshot.bitmap) {
+		if fp, ok := snapshot.lookup(key); ok {
+			m.add(snapshot.bitmap, fp)
 		}
 	}
-	if !present {
-		return bpfDomainRouting{}, false
-	}
-	return mergeDomainRoutingIPOwners(owners), true
+	return m.finish()
 }
 
 func (t *domainRoutingTracker) applyOwnerSnapshotLocked(ownerKey string, snapshot domainRoutingOwnerSnapshot) {
@@ -212,42 +301,59 @@ func (t *domainRoutingTracker) applyOwnerSnapshotLocked(ownerKey string, snapsho
 		return
 	}
 	if old, ok := t.owners[ownerKey]; ok {
-		for key := range old.ips {
-			state := t.ips[key]
-			if state == nil {
+		for _, entry := range old.entries {
+			state, exists := t.ips[entry.ip]
+			if !exists {
 				continue
 			}
-			delete(state.owners, ownerKey)
-			if len(state.owners) == 0 {
-				delete(t.ips, key)
+			if state.singleOwner == ownerKey {
+				if len(state.extraOwners) == 0 {
+					delete(t.ips, entry.ip)
+					continue
+				}
+				last := len(state.extraOwners) - 1
+				state.singleOwner = state.extraOwners[last]
+				state.extraOwners[last] = ""
+				if last == 0 {
+					state.extraOwners = nil
+				} else {
+					state.extraOwners = state.extraOwners[:last]
+				}
+				t.ips[entry.ip] = state
 				continue
 			}
-			state.merged = mergeDomainRoutingIPOwners(state.owners)
+			if idx := slices.Index(state.extraOwners, ownerKey); idx >= 0 {
+				last := len(state.extraOwners) - 1
+				state.extraOwners[idx] = state.extraOwners[last]
+				state.extraOwners[last] = ""
+				if last == 0 {
+					state.extraOwners = nil
+				} else {
+					state.extraOwners = state.extraOwners[:last]
+				}
+				t.ips[entry.ip] = state
+			}
 		}
 		delete(t.owners, ownerKey)
 	}
-	if len(snapshot.ips) == 0 || isZeroDomainRoutingBitmap(snapshot.bitmap) {
+	entries := sortAndDedupeDomainRoutingEntries(slices.Clone(snapshot.entries))
+	if len(entries) == 0 || isZeroDomainRoutingBitmap(snapshot.bitmap) {
 		return
 	}
-	cloned := domainRoutingOwnerSnapshot{
-		bitmap:       snapshot.bitmap,
-		ips:          cloneDomainRoutingIPSet(snapshot.ips),
-		fingerprints: cloneDomainRoutingFingerprints(snapshot.fingerprints),
+	t.owners[ownerKey] = domainRoutingOwnerSnapshot{
+		bitmap:  snapshot.bitmap,
+		entries: entries,
 	}
-	t.owners[ownerKey] = cloned
-	for key := range cloned.ips {
-		state := t.ips[key]
-		if state == nil {
-			state = &domainRoutingIPState{
-				owners: make(map[string]domainRoutingIPOwner),
-			}
-			t.ips[key] = state
+	for _, entry := range entries {
+		state, exists := t.ips[entry.ip]
+		if !exists {
+			t.ips[entry.ip] = domainRoutingIPState{singleOwner: ownerKey}
+			continue
 		}
-		state.owners[ownerKey] = domainRoutingIPOwner{
-			bitmap:      cloned.bitmap,
-			fingerprint: cloned.fingerprints[key],
+		if state.singleOwner != ownerKey && !slices.Contains(state.extraOwners, ownerKey) {
+			state.extraOwners = append(state.extraOwners, ownerKey)
+			t.ips[entry.ip] = state
 		}
-		state.merged = mergeDomainRoutingIPOwners(state.owners)
 	}
 }
 
@@ -267,13 +373,13 @@ func (t *domainRoutingTracker) repairLocked(m *ebpf.Map, slot uint32, touched ..
 	var firstErr error
 	for _, restore := range []bool{false, true} {
 		for key := range t.pendingRepairs {
-			old := t.ips[key.Addr]
-			if key.Slot != slot || (old != nil) != restore {
+			old, exists := t.ips[key.Addr]
+			if key.Slot != slot || exists != restore {
 				continue
 			}
 			var err error
-			if old != nil {
-				err = m.Update(key, old.merged, ebpf.UpdateAny)
+			if exists {
+				err = m.Update(key, t.mergedForStateLocked(key.Addr, old), ebpf.UpdateAny)
 			} else {
 				err = m.Delete(key)
 				if stderrors.Is(err, ebpf.ErrKeyNotExist) {
@@ -306,31 +412,56 @@ func (t *domainRoutingTracker) syncOwnerForSlot(
 		return fmt.Errorf("invalid domain routing epoch slot %d", slot)
 	}
 
+	if !domainRoutingEntriesSortedUnique(snapshot.entries) {
+		snapshot.entries = sortAndDedupeDomainRoutingEntries(slices.Clone(snapshot.entries))
+	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	oldSnapshot := t.owners[ownerKey]
-	affected := make(map[[4]uint32]struct{}, len(oldSnapshot.ips)+len(snapshot.ips))
-	for key := range oldSnapshot.ips {
-		affected[key] = struct{}{}
-	}
-	for key := range snapshot.ips {
-		affected[key] = struct{}{}
+	var affectedBuf [8][4]uint32
+	affected := affectedBuf[:0]
+	for i, j := 0, 0; i < len(oldSnapshot.entries) || j < len(snapshot.entries); {
+		var key [4]uint32
+		switch {
+		case j >= len(snapshot.entries):
+			key = oldSnapshot.entries[i].ip
+			i++
+		case i >= len(oldSnapshot.entries):
+			key = snapshot.entries[j].ip
+			j++
+		default:
+			cmp := compareDomainRoutingIP(oldSnapshot.entries[i].ip, snapshot.entries[j].ip)
+			switch {
+			case cmp < 0:
+				key = oldSnapshot.entries[i].ip
+				i++
+			case cmp > 0:
+				key = snapshot.entries[j].ip
+				j++
+			default:
+				key = oldSnapshot.entries[i].ip
+				i++
+				j++
+			}
+		}
+		affected = append(affected, key)
 	}
 
 	keysToUpdate := make([]bpfRoutingEpochIp, 0, len(affected))
 	valuesToUpdate := make([]bpfDomainRouting, 0, len(affected))
 	keysToDelete := make([]bpfRoutingEpochIp, 0, len(affected))
 
-	for key := range affected {
+	for _, key := range affected {
 		desiredBitmap, present := t.desiredBitmapForKeyLocked(key, ownerKey, snapshot)
-		current := t.ips[key]
+		current, hasCurrent := t.ips[key]
 		switch {
 		case !present:
-			if current != nil {
+			if hasCurrent {
 				keysToDelete = append(keysToDelete, bpfRoutingEpochIp{Slot: slot, Addr: key})
 			}
-		case current == nil || current.merged != desiredBitmap:
+		case !hasCurrent || t.mergedForStateLocked(key, current) != desiredBitmap:
 			keysToUpdate = append(keysToUpdate, bpfRoutingEpochIp{Slot: slot, Addr: key})
 			valuesToUpdate = append(valuesToUpdate, desiredBitmap)
 		}

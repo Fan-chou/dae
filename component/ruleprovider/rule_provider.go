@@ -476,8 +476,12 @@ func refreshWithOptions(ctx context.Context, conf *config.Config, baseDir string
 	if conf == nil {
 		return RefreshReport{}, LoadReport{}, nil
 	}
+	validationRules := conf.Routing.UnexpandedRules
+	if validationRules == nil {
+		validationRules = conf.Routing.Rules
+	}
 	if len(conf.RuleProvider) == 0 {
-		if _, err := ExpandRoutingRules(conf.Routing.Rules, Registry{}); err != nil {
+		if _, err := ExpandRoutingRules(validationRules, Registry{}); err != nil {
 			return RefreshReport{}, LoadReport{}, err
 		}
 		return RefreshReport{}, LoadReport{}, nil
@@ -496,7 +500,7 @@ func refreshWithOptions(ctx context.Context, conf *config.Config, baseDir string
 			return RefreshReport{}, LoadReport{}, err
 		}
 	}
-	if _, err := ExpandRoutingRules(conf.Routing.Rules, registry); err != nil {
+	if _, err := ExpandRoutingRules(validationRules, registry); err != nil {
 		return RefreshReport{}, LoadReport{}, err
 	}
 
@@ -534,8 +538,12 @@ func loadAndExpandWithOptionsAndReport(ctx context.Context, conf *config.Config,
 	if conf == nil {
 		return LoadReport{}, nil
 	}
+	sourceRules := conf.Routing.Rules
+	if len(sourceRules) == 0 && len(conf.Routing.UnexpandedRules) > 0 {
+		sourceRules = conf.Routing.UnexpandedRules
+	}
 	if len(conf.RuleProvider) == 0 {
-		rules, err := ExpandRoutingRules(conf.Routing.Rules, Registry{})
+		rules, err := ExpandRoutingRules(sourceRules, Registry{})
 		if err != nil {
 			return LoadReport{}, err
 		}
@@ -560,7 +568,7 @@ func loadAndExpandWithOptionsAndReport(ctx context.Context, conf *config.Config,
 			}
 		}
 	}
-	rules, err := ExpandRoutingRules(conf.Routing.Rules, registry)
+	rules, err := ExpandRoutingRules(sourceRules, registry)
 	if err != nil {
 		return report, err
 	}
@@ -577,6 +585,9 @@ func loadAndExpandWithOptionsAndReport(ctx context.Context, conf *config.Config,
 				return report, err
 			}
 		}
+	}
+	if conf.Routing.UnexpandedRules == nil {
+		conf.Routing.UnexpandedRules = sourceRules
 	}
 	conf.Routing.Rules = rules
 	return report, nil

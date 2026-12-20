@@ -144,10 +144,11 @@ func TestAttachDomainRoutingFingerprints(t *testing.T) {
 		t.Fatalf("snapshot: %v", err)
 	}
 	core.attachDomainRoutingFingerprints(cache, &snapshot)
-	if len(snapshot.fingerprints) != 1 {
-		t.Fatalf("fingerprint count = %d, want 1", len(snapshot.fingerprints))
+	if len(snapshot.entries) != 1 {
+		t.Fatalf("fingerprint count = %d, want 1", len(snapshot.entries))
 	}
-	for _, fp := range snapshot.fingerprints {
+	for _, entry := range snapshot.entries {
+		fp := entry.fingerprint
 		if !fp.valid || fp.outbound != consts.OutboundDirect {
 			t.Fatalf("fingerprint = %+v, want valid direct", fp)
 		}

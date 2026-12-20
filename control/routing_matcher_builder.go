@@ -1181,6 +1181,8 @@ func (b *RoutingMatcherBuilder) BuildUserspace() (matcher *RoutingMatcher, err e
 	b.simulatedLpmTries = nil
 	b.rules = nil
 	b.compiledRules = nil
+	b.orderedRules = nil
+	b.evaluationSpans = nil
 	b.predicateGroups = nil
 	b.ruleMetaByMatchIndex = nil
 	b.currentRuleMeta = nil

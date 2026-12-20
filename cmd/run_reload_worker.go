@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/daeuniverse/dae/common/consts"
@@ -399,7 +400,11 @@ func (w *reloadWorker) run() {
 				reloadBpf = nil
 			}
 			ctx, cancel = context.WithTimeout(context.Background(), reloadPrepareTimeout)
-			newC, err = newControlPlane(ctx, w.log, reloadBpf, rollbackDNSCache, w.conf, w.externGeoDataDirs, false, true)
+			var rollbackConf *config.Config
+			rollbackConf, err = prepareRollbackConfig(ctx, w.conf, filepath.Dir(cfgFile))
+			if err == nil {
+				newC, err = newControlPlane(ctx, w.log, reloadBpf, rollbackDNSCache, rollbackConf, w.externGeoDataDirs, false, true)
+			}
 			cancel()
 			err = attachPreparedSessionManager(newC, w.processSessions, err)
 			err = wrapReloadTimeoutError("rollback control plane", err, reloadPrepareTimeout)

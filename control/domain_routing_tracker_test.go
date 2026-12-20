@@ -217,9 +217,8 @@ func projectDomainRoutingWithFingerprint(
 	if err != nil {
 		return err
 	}
-	snapshot.fingerprints = make(map[[4]uint32]domainRoutingFingerprint, len(snapshot.ips))
-	for key := range snapshot.ips {
-		snapshot.fingerprints[key] = fp
+	for i := range snapshot.entries {
+		snapshot.entries[i].fingerprint = fp
 	}
 	return tracker.syncOwnerForSlot(nil, slot, cache.RouteOwnerKey, snapshot)
 }
@@ -230,18 +229,103 @@ func requireTrackerMerged(t *testing.T, tracker *domainRoutingTracker, cache *Dn
 	if err != nil {
 		t.Fatalf("build snapshot: %v", err)
 	}
-	if len(snapshot.ips) != 1 {
-		t.Fatalf("ip count = %d, want 1", len(snapshot.ips))
+	if len(snapshot.entries) != 1 {
+		t.Fatalf("ip count = %d, want 1", len(snapshot.entries))
 	}
-	for key := range snapshot.ips {
-		tracker.mu.Lock()
-		state := tracker.ips[key]
-		tracker.mu.Unlock()
-		if state == nil {
-			t.Fatalf("domain routing state for %q is absent", cache.RouteOwnerKey)
-		}
-		return state.merged
+	key := snapshot.entries[0].ip
+	tracker.mu.Lock()
+	state, ok := tracker.ips[key]
+	var merged bpfDomainRouting
+	if ok {
+		merged = tracker.mergedForStateLocked(key, state)
 	}
-	t.Fatal("snapshot had no IP keys")
-	return bpfDomainRouting{}
+	tracker.mu.Unlock()
+	if !ok {
+		t.Fatalf("domain routing state for %q is absent", cache.RouteOwnerKey)
+	}
+	return merged
+}
+
+func TestDomainRoutingTrackerCompactLifecycleAndPromotion(t *testing.T) {
+	tracker := newDomainRoutingTracker()
+	cacheA := domainRoutingACache("a.example.:1", "203.0.113.88", domainRoutingBitmap(0x1))
+	cacheB := domainRoutingACache("b.example.:1", "203.0.113.88", domainRoutingBitmap(0x2))
+	cacheC := domainRoutingACache("c.example.:1", "203.0.113.88", domainRoutingBitmap(0x2))
+
+	fpA := domainRoutingFingerprint{outbound: consts.OutboundDirect, valid: true}
+	fpB := domainRoutingFingerprint{outbound: consts.OutboundUserDefinedMin, valid: true}
+
+	// Single owner add -> remove leaves tracker maps empty.
+	if err := projectDomainRoutingWithFingerprint(tracker, 0, cacheA, fpA); err != nil {
+		t.Fatalf("project A: %v", err)
+	}
+	if err := removeDnsCacheFromTracker(tracker, 0, cacheA); err != nil {
+		t.Fatalf("remove A: %v", err)
+	}
+	if len(tracker.owners) != 0 || len(tracker.ips) != 0 {
+		t.Fatalf("tracker not empty after single-owner remove: owners=%d ips=%d", len(tracker.owners), len(tracker.ips))
+	}
+
+	// Three owners sharing one IP: removing singleOwner (A) promotes from extraOwners
+	// and clears Ambiguous because B and C agree on both bitmap and fingerprint.
+	if err := projectDomainRoutingWithFingerprint(tracker, 0, cacheA, fpA); err != nil {
+		t.Fatalf("project A: %v", err)
+	}
+	if err := projectDomainRoutingWithFingerprint(tracker, 0, cacheB, fpB); err != nil {
+		t.Fatalf("project B: %v", err)
+	}
+	if err := projectDomainRoutingWithFingerprint(tracker, 0, cacheC, fpB); err != nil {
+		t.Fatalf("project C: %v", err)
+	}
+	merged := requireTrackerMerged(t, tracker, cacheA)
+	if merged.Ambiguous != 1 || merged.Bitmap[0] != 0x3 {
+		t.Fatalf("merged with A+B+C = (bitmap=%#x, ambiguous=%d), want (0x3, 1)", merged.Bitmap[0], merged.Ambiguous)
+	}
+	if err := removeDnsCacheFromTracker(tracker, 0, cacheA); err != nil {
+		t.Fatalf("remove A: %v", err)
+	}
+	merged = requireTrackerMerged(t, tracker, cacheB)
+	if merged.Ambiguous != 0 || merged.Bitmap[0] != 0x2 {
+		t.Fatalf("merged after removing A = (bitmap=%#x, ambiguous=%d), want (0x2, 0)", merged.Bitmap[0], merged.Ambiguous)
+	}
+	// Remove extra owner C, then remaining singleOwner B -> empty.
+	if err := removeDnsCacheFromTracker(tracker, 0, cacheC); err != nil {
+		t.Fatalf("remove C: %v", err)
+	}
+	if err := removeDnsCacheFromTracker(tracker, 0, cacheB); err != nil {
+		t.Fatalf("remove B: %v", err)
+	}
+	if len(tracker.owners) != 0 || len(tracker.ips) != 0 {
+		t.Fatalf("tracker not empty after removing all owners: owners=%d ips=%d", len(tracker.owners), len(tracker.ips))
+	}
+}
+
+func TestDomainRoutingTrackerUnsortedAndDuplicateEntries(t *testing.T) {
+	tracker := newDomainRoutingTracker()
+	var bitmap bpfDomainRouting
+	bitmap.Bitmap[0] = 0x5
+	snap := domainRoutingOwnerSnapshot{
+		bitmap: bitmap,
+		entries: []domainRoutingOwnerIP{
+			{ip: [4]uint32{0, 0, 0, 3}, fingerprint: domainRoutingFingerprint{outbound: consts.OutboundDirect, valid: true}},
+			{ip: [4]uint32{0, 0, 0, 1}, fingerprint: domainRoutingFingerprint{outbound: consts.OutboundDirect, valid: true}},
+			{ip: [4]uint32{0, 0, 0, 3}, fingerprint: domainRoutingFingerprint{outbound: consts.OutboundUserDefinedMin, valid: true}},
+		},
+	}
+	if err := tracker.syncOwnerForSlot(nil, 0, "dup-owner", snap); err != nil {
+		t.Fatalf("sync unsorted/dup snapshot: %v", err)
+	}
+	tracker.mu.Lock()
+	stored := tracker.owners["dup-owner"]
+	ipCount := len(tracker.ips)
+	tracker.mu.Unlock()
+	if len(stored.entries) != 2 || ipCount != 2 {
+		t.Fatalf("stored entries=%d ips=%d, want 2 and 2", len(stored.entries), ipCount)
+	}
+	if stored.entries[0].ip != [4]uint32{0, 0, 0, 1} || stored.entries[1].ip != [4]uint32{0, 0, 0, 3} {
+		t.Fatalf("stored entries not sorted: %+v", stored.entries)
+	}
+	if stored.entries[1].fingerprint.outbound != consts.OutboundUserDefinedMin {
+		t.Fatalf("duplicate IP kept outbound=%v, want last-write-wins %v", stored.entries[1].fingerprint.outbound, consts.OutboundUserDefinedMin)
+	}
 }

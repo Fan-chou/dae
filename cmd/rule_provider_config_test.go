@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -315,5 +316,67 @@ func TestCoalesceReloadRequestPreservesFromRefreshOnlyWhenAllFromRefresh(t *test
 	got = rm.coalesceReloadRequest(reloadRequest{fromRefresh: true, requestedAt: time.Now()})
 	if got.fromRefresh {
 		t.Fatal("coalescing a manual reload with a fromRefresh request kept fromRefresh=true")
+	}
+}
+
+func TestCloneConfigForControlPlaneBuildReleasesExpandedRulesAndRollbackReexpands(t *testing.T) {
+	dir := t.TempDir()
+	providerPath := filepath.Join(dir, "local.yaml")
+	if err := os.WriteFile(providerPath, []byte("payload:\n  - a.example\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(provider) error = %v", err)
+	}
+	configPath := filepath.Join(dir, "config.dae")
+	configBody := `
+global {
+  log_level: info
+}
+rule_provider {
+  local {
+    type: file
+    path: local.yaml
+    behavior: domain
+    format: yaml
+  }
+}
+routing {
+  ruleset(local) -> direct
+  fallback: direct
+}
+`
+	if err := os.WriteFile(configPath, []byte(configBody), 0o600); err != nil {
+		t.Fatalf("WriteFile(config) error = %v", err)
+	}
+	conf, _, err := readConfig(configPath)
+	if err != nil {
+		t.Fatalf("readConfig() error = %v", err)
+	}
+	if len(conf.Routing.Rules) != 1 || len(conf.Routing.UnexpandedRules) != 1 {
+		t.Fatalf("rules=%d unexpanded=%d, want 1 and 1", len(conf.Routing.Rules), len(conf.Routing.UnexpandedRules))
+	}
+
+	buildConf := cloneConfigForControlPlaneBuild(conf)
+	if len(conf.Routing.Rules) != 0 {
+		t.Fatalf("caller conf.Routing.Rules len = %d, want 0 after cloneConfigForControlPlaneBuild", len(conf.Routing.Rules))
+	}
+	if len(conf.Routing.UnexpandedRules) != 1 {
+		t.Fatalf("caller conf.Routing.UnexpandedRules len = %d, want 1", len(conf.Routing.UnexpandedRules))
+	}
+	if len(buildConf.Routing.Rules) != 1 || buildConf.Routing.Rules[0].AndFunctions[0].Name != "domain" {
+		t.Fatalf("buildConf.Routing.Rules = %#v, want expanded domain rule", buildConf.Routing.Rules)
+	}
+	buildConf.Global.LogLevel = "debug"
+	if conf.Global.LogLevel != "info" {
+		t.Fatalf("mutating buildConf.Global leaked to caller conf.Global: %q", conf.Global.LogLevel)
+	}
+
+	rollbackConf, err := prepareRollbackConfig(context.Background(), conf, dir)
+	if err != nil {
+		t.Fatalf("prepareRollbackConfig() error = %v", err)
+	}
+	if len(rollbackConf.Routing.Rules) != 1 || rollbackConf.Routing.Rules[0].AndFunctions[0].Params[0].Val != "a.example" {
+		t.Fatalf("rollbackConf.Routing.Rules = %#v, want re-expanded a.example", rollbackConf.Routing.Rules)
+	}
+	if len(conf.Routing.Rules) != 0 {
+		t.Fatalf("prepareRollbackConfig mutated caller conf.Routing.Rules len = %d, want 0", len(conf.Routing.Rules))
 	}
 }

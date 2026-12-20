@@ -916,6 +916,7 @@ func NewControlPlaneWithContextOptions(
 
 	// Get referenced outbounds to limit health checks.
 	referencedOutbounds := builder.GetReferencedOutbounds()
+	udpRouteScopeSensitive := builder.UsesPacketMetadataRouting()
 	if len(referencedOutbounds) > 0 {
 		var names []string
 		for name := range referencedOutbounds {
@@ -933,7 +934,12 @@ func NewControlPlaneWithContextOptions(
 	}
 
 	// Routing compilation allocates large temporary slices and trie builders.
-	// Startup/reload is infrequent.
+	// Startup/reload is infrequent, so drop the builder/program references and
+	// run one GC pass before sampling memory stats so temporary build garbage
+	// does not linger on low-RAM hosts.
+	routingProgram = nil
+	builder = nil
+	runtime.GC()
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	log.Infof("Memory usage after routing build: Alloc=%vMiB, Sys=%vMiB, HeapObjects=%v",
@@ -1027,7 +1033,7 @@ func NewControlPlaneWithContextOptions(
 		blockQuic:                     global.BlockQuic,
 		soMarkFromDae:                 global.SoMarkFromDae,
 		mptcp:                         global.Mptcp,
-		udpRouteScopeSensitive:        builder.UsesPacketMetadataRouting(),
+		udpRouteScopeSensitive:        udpRouteScopeSensitive,
 		controlPlaneUDPRuntime: controlPlaneUDPRuntime{
 			udpReplyDrought:      udpReplyDrought,
 			failedQuicDcidCache:  newFailedQuicDcidCache(failedQuicDcidCacheMaxEntries),

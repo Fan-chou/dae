@@ -254,8 +254,12 @@ type Dns struct {
 }
 
 type Routing struct {
-	Rules    []*config_parser.RoutingRule `mapstructure:"_"`
-	Fallback FunctionOrString             `mapstructure:"fallback" default:"direct"`
+	Rules []*config_parser.RoutingRule `mapstructure:"_"`
+	// UnexpandedRules retains the pre-expansion rules when rule providers are
+	// configured so background refreshes and legacy rollback can validate or
+	// re-expand without keeping the expanded AST resident on active configs.
+	UnexpandedRules []*config_parser.RoutingRule `mapstructure:"-"`
+	Fallback        FunctionOrString             `mapstructure:"fallback" default:"direct"`
 }
 
 type Config struct {

@@ -3985,3 +3985,55 @@ func TestPrepareProviderBatchReportsAllFailingProvidersInRound(t *testing.T) {
 		}
 	}
 }
+
+func TestRefreshValidatesAgainstUnexpandedRulesWhenExpandedCleared(t *testing.T) {
+	dir := t.TempDir()
+	providerPath := filepath.Join(dir, "local.yaml")
+	if err := os.WriteFile(providerPath, []byte("payload:\n  - a.example\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile error = %v", err)
+	}
+	origRules := []*config_parser.RoutingRule{
+		{
+			AndFunctions: []*config_parser.Function{{
+				Name:   "ruleset",
+				Params: []*config_parser.Param{{Val: "local"}},
+			}},
+			Outbound: config_parser.Function{Name: "direct"},
+		},
+	}
+	conf := &config.Config{
+		RuleProvider: []config.RuleProvider{
+			{Name: "local", Type: "file", Path: "local.yaml", Behavior: "domain", Format: "yaml"},
+		},
+		Routing: config.Routing{Rules: origRules},
+	}
+	if _, err := LoadAndExpandCachedWithReport(context.Background(), conf, dir, http.DefaultClient, CacheNever); err != nil {
+		t.Fatalf("initial LoadAndExpandCachedWithReport error = %v", err)
+	}
+	if len(conf.Routing.UnexpandedRules) != 1 {
+		t.Fatalf("UnexpandedRules len = %d, want 1", len(conf.Routing.UnexpandedRules))
+	}
+	if len(conf.Routing.Rules) != 1 || conf.Routing.Rules[0].AndFunctions[0].Name != "domain" {
+		t.Fatalf("expanded Rules = %#v, want domain(a.example)", conf.Routing.Rules)
+	}
+	// Simulate releasing the expanded AST after control-plane construction.
+	conf.Routing.Rules = nil
+
+	if _, _, err := RefreshWithReport(context.Background(), conf, dir, http.DefaultClient); err != nil {
+		t.Fatalf("RefreshWithReport with valid provider error = %v", err)
+	}
+	// Confirm RefreshWithReport validates UnexpandedRules even when Rules is nil:
+	// an unknown provider referenced in UnexpandedRules must be rejected.
+	conf.Routing.UnexpandedRules = []*config_parser.RoutingRule{
+		{
+			AndFunctions: []*config_parser.Function{{
+				Name:   "ruleset",
+				Params: []*config_parser.Param{{Val: "missing"}},
+			}},
+			Outbound: config_parser.Function{Name: "direct"},
+		},
+	}
+	if _, _, err := RefreshWithReport(context.Background(), conf, dir, http.DefaultClient); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("RefreshWithReport error = %v, want unknown provider %q error from UnexpandedRules", err, "missing")
+	}
+}

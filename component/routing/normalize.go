@@ -193,7 +193,7 @@ func NewNormalizedProgram(
 				filtered = append(filtered, o)
 			}
 		}
-		normalized, err := ApplyRulesOptimizers(expanded, filtered...)
+		normalized, err := applyRulesOptimizersInPlace(expanded, filtered...)
 		if err != nil {
 			return nil, err
 		}
@@ -206,7 +206,7 @@ func NewNormalizedProgram(
 		err        error
 	)
 	if len(optimizers) > 0 {
-		normalized, err = ApplyRulesOptimizers(stamped, optimizers...)
+		normalized, err = applyRulesOptimizersInPlace(stamped, optimizers...)
 		if err != nil {
 			return nil, err
 		}

@@ -245,6 +245,45 @@ func TestDnsCacheSecondaryIndexSynchronizationAndRemoveFamily(t *testing.T) {
 	}
 }
 
+func TestDnsBaseIndexCompactLifecycleAndPromotion(t *testing.T) {
+	ctrl := newEnsureRealTestController(t, nil)
+	k1 := "compact.example.com.1|upstream@a"
+	k2 := "compact.example.com.1|upstream@b"
+	k3 := dnsRouteOnlyPrefix + "compact.example.com.1|upstream@c"
+	baseKey := dnsKnowledgeBaseKey(k1)
+
+	ctrl.indexDnsCacheKey(k1)
+	ctrl.indexDnsCacheKey(k1) // duplicate must be idempotent
+	ctrl.indexDnsCacheKey(k2)
+	ctrl.indexDnsCacheKey(k3)
+
+	if got := ctrl.indexedDnsCacheKeys(baseKey, false); len(got) != 2 {
+		t.Fatalf("indexedDnsCacheKeys(includeRouteOnly=false) = %v, want 2 keys", got)
+	}
+	if got := ctrl.indexedDnsCacheKeys(baseKey, true); len(got) != 3 {
+		t.Fatalf("indexedDnsCacheKeys(includeRouteOnly=true) = %v, want 3 keys", got)
+	}
+
+	// Remove single key (k1) -> promotes from extra.
+	ctrl.unindexDnsCacheKey(k1)
+	if got := ctrl.indexedDnsCacheKeys(baseKey, true); len(got) != 2 {
+		t.Fatalf("after removing single key = %v, want 2 keys", got)
+	}
+	// Remove extra key (k2) -> preserves remaining key (k3).
+	ctrl.unindexDnsCacheKey(k2)
+	if got := ctrl.indexedDnsCacheKeys(baseKey, true); len(got) != 1 || got[0] != k3 {
+		t.Fatalf("after removing extra key = %v, want [%s]", got, k3)
+	}
+	// Remove last key (k3) -> deletes baseKey entry entirely.
+	ctrl.unindexDnsCacheKey(k3)
+	ctrl.dnsBaseIndexMu.RLock()
+	_, stillPresent := ctrl.dnsBaseIndex[baseKey]
+	ctrl.dnsBaseIndexMu.RUnlock()
+	if stillPresent {
+		t.Fatal("dnsBaseIndex retained empty entry after removing last key")
+	}
+}
+
 func TestEnsureRealMissEvictsExpiredAndEnforcesCap(t *testing.T) {
 	ctrl := newEnsureRealTestController(t, nil)
 	sampleErr := errors.New("upstream timeout")

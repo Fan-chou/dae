@@ -23,12 +23,12 @@ func TestDomainRoutingPartialBatchRollback(t *testing.T) {
 	}
 	defer m.Close()
 	tracker := newDomainRoutingTracker()
-	old := domainRoutingOwnerSnapshot{ips: map[[4]uint32]struct{}{{1}: {}}}
+	old := domainRoutingOwnerSnapshot{entries: []domainRoutingOwnerIP{{ip: [4]uint32{1}}}}
 	old.bitmap.Bitmap[0] = 42
 	if err := tracker.syncOwnerForSlot(m, 0, "test", old); err != nil {
 		t.Fatal(err)
 	}
-	next := domainRoutingOwnerSnapshot{ips: map[[4]uint32]struct{}{{2}: {}, {3}: {}}}
+	next := domainRoutingOwnerSnapshot{entries: []domainRoutingOwnerIP{{ip: [4]uint32{2}}, {ip: [4]uint32{3}}}}
 	next.bitmap.Bitmap[0] = 7
 	if err := tracker.syncOwnerForSlot(m, 0, "test", next); !errors.Is(err, ErrBpfMapFull) {
 		t.Fatalf("expected capacity error, got %v", err)
@@ -37,7 +37,7 @@ func TestDomainRoutingPartialBatchRollback(t *testing.T) {
 	if err := m.Lookup(bpfRoutingEpochIp{Addr: [4]uint32{1}}, &value); err != nil || value != old.bitmap || len(tracker.pendingRepairs) != 0 {
 		t.Fatalf("rollback returned %+v, %v", value, err)
 	}
-	delete(next.ips, [4]uint32{3})
+	next.entries = next.entries[:1]
 	if err := tracker.syncOwnerForSlot(m, 0, "test", next); err != nil {
 		t.Fatal(err)
 	}

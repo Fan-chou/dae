@@ -85,12 +85,17 @@ type DnsControllerOption struct {
 	FakeIPPolicy          *FakeIPPolicy
 }
 
+type dnsBaseIndexEntry struct {
+	single string
+	extra  []string
+}
+
 type dnsControllerStore struct {
 	// dnsCache uses sync.Map for lock-free concurrent access
 	dnsCache       sync.Map // map[string]*DnsCache
 	dnsCacheSize   atomic.Int64
 	dnsBaseIndexMu sync.RWMutex
-	dnsBaseIndex   map[string]map[string]struct{} // dnsKnowledgeBaseKey(cacheKey) -> set of active cacheKeys
+	dnsBaseIndex   map[string]dnsBaseIndexEntry // dnsKnowledgeBaseKey(cacheKey) -> active cacheKeys
 	dnsKnowledge   sync.Map                       // map[string]int64 (base cache key -> original deadline unix nano)
 	dnsKnowledgeMu sync.Mutex
 	// runtimeState owns the complete immutable runtime and behavior snapshot so

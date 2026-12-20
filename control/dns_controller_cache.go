@@ -8,6 +8,7 @@ package control
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -69,14 +70,15 @@ func (c *DnsController) indexDnsCacheKey(cacheKey string) {
 	}
 	c.dnsBaseIndexMu.Lock()
 	if c.dnsBaseIndex == nil {
-		c.dnsBaseIndex = make(map[string]map[string]struct{})
+		c.dnsBaseIndex = make(map[string]dnsBaseIndexEntry)
 	}
-	bucket := c.dnsBaseIndex[baseKey]
-	if bucket == nil {
-		bucket = make(map[string]struct{}, 2)
-		c.dnsBaseIndex[baseKey] = bucket
+	entry, exists := c.dnsBaseIndex[baseKey]
+	if !exists {
+		c.dnsBaseIndex[baseKey] = dnsBaseIndexEntry{single: cacheKey}
+	} else if entry.single != cacheKey && !slices.Contains(entry.extra, cacheKey) {
+		entry.extra = append(entry.extra, cacheKey)
+		c.dnsBaseIndex[baseKey] = entry
 	}
-	bucket[cacheKey] = struct{}{}
 	c.dnsBaseIndexMu.Unlock()
 }
 
@@ -89,10 +91,31 @@ func (c *DnsController) unindexDnsCacheKey(cacheKey string) {
 	// Re-check live membership under lock so a concurrent storeDnsCache for the
 	// same key cannot be erased by a delayed unindex from a prior delete.
 	if _, stillLive := c.dnsCache.Load(cacheKey); !stillLive && c.dnsBaseIndex != nil {
-		if bucket := c.dnsBaseIndex[baseKey]; bucket != nil {
-			delete(bucket, cacheKey)
-			if len(bucket) == 0 {
-				delete(c.dnsBaseIndex, baseKey)
+		if entry, exists := c.dnsBaseIndex[baseKey]; exists {
+			if entry.single == cacheKey {
+				if len(entry.extra) == 0 {
+					delete(c.dnsBaseIndex, baseKey)
+				} else {
+					last := len(entry.extra) - 1
+					entry.single = entry.extra[last]
+					entry.extra[last] = ""
+					if last == 0 {
+						entry.extra = nil
+					} else {
+						entry.extra = entry.extra[:last]
+					}
+					c.dnsBaseIndex[baseKey] = entry
+				}
+			} else if idx := slices.Index(entry.extra, cacheKey); idx >= 0 {
+				last := len(entry.extra) - 1
+				entry.extra[idx] = entry.extra[last]
+				entry.extra[last] = ""
+				if last == 0 {
+					entry.extra = nil
+				} else {
+					entry.extra = entry.extra[:last]
+				}
+				c.dnsBaseIndex[baseKey] = entry
 			}
 		}
 	}
@@ -104,13 +127,16 @@ func (c *DnsController) indexedDnsCacheKeys(baseKey string, includeRouteOnly boo
 		return nil
 	}
 	c.dnsBaseIndexMu.RLock()
-	bucket := c.dnsBaseIndex[baseKey]
-	if len(bucket) == 0 {
+	entry, ok := c.dnsBaseIndex[baseKey]
+	if !ok {
 		c.dnsBaseIndexMu.RUnlock()
 		return nil
 	}
-	keys := make([]string, 0, len(bucket))
-	for k := range bucket {
+	keys := make([]string, 0, 1+len(entry.extra))
+	if includeRouteOnly || !strings.HasPrefix(entry.single, dnsRouteOnlyPrefix) {
+		keys = append(keys, entry.single)
+	}
+	for _, k := range entry.extra {
 		if !includeRouteOnly && strings.HasPrefix(k, dnsRouteOnlyPrefix) {
 			continue
 		}

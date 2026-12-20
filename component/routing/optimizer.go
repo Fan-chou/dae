@@ -31,8 +31,7 @@ func DeepCloneRules(rules []*config_parser.RoutingRule) (newRules []*config_pars
 	return deepcopy.Copy(rules).([]*config_parser.RoutingRule)
 }
 
-func ApplyRulesOptimizers(rules []*config_parser.RoutingRule, optimizers ...RulesOptimizer) ([]*config_parser.RoutingRule, error) {
-	rules = DeepCloneRules(rules)
+func applyRulesOptimizersInPlace(rules []*config_parser.RoutingRule, optimizers ...RulesOptimizer) ([]*config_parser.RoutingRule, error) {
 	var err error
 	for _, opt := range optimizers {
 		if rules, err = opt.Optimize(rules); err != nil {
@@ -40,6 +39,10 @@ func ApplyRulesOptimizers(rules []*config_parser.RoutingRule, optimizers ...Rule
 		}
 	}
 	return rules, err
+}
+
+func ApplyRulesOptimizers(rules []*config_parser.RoutingRule, optimizers ...RulesOptimizer) ([]*config_parser.RoutingRule, error) {
+	return applyRulesOptimizersInPlace(DeepCloneRules(rules), optimizers...)
 }
 
 type AliasOptimizer struct {

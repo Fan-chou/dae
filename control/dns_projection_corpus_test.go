@@ -174,17 +174,19 @@ func domainRoutingTrackerBitmapForCache(t *testing.T, tracker *domainRoutingTrac
 	if err != nil {
 		t.Fatalf("build domain routing snapshot for %q: %v", cache.RouteOwnerKey, err)
 	}
-	if len(snapshot.ips) != 1 {
-		t.Fatalf("domain routing IP count for %q = %d, want 1", cache.RouteOwnerKey, len(snapshot.ips))
+	if len(snapshot.entries) != 1 {
+		t.Fatalf("domain routing IP count for %q = %d, want 1", cache.RouteOwnerKey, len(snapshot.entries))
 	}
-	for key := range snapshot.ips {
-		tracker.mu.Lock()
-		state := tracker.ips[key]
-		tracker.mu.Unlock()
-		if state == nil {
-			return 0, false
-		}
-		return state.merged.Bitmap[0], true
+	key := snapshot.entries[0].ip
+	tracker.mu.Lock()
+	state, ok := tracker.ips[key]
+	var merged bpfDomainRouting
+	if ok {
+		merged = tracker.mergedForStateLocked(key, state)
 	}
-	return 0, false
+	tracker.mu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	return merged.Bitmap[0], true
 }

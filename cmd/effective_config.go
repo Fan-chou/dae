@@ -167,7 +167,11 @@ func buildEffectiveConfig(conf *config.Config, merge *mihomoMerge) *EffectiveCon
 		}
 		view.RuleProviders = append(view.RuleProviders, item)
 	}
-	for i, r := range conf.Routing.Rules {
+	rules := conf.Routing.UnexpandedRules
+	if rules == nil {
+		rules = conf.Routing.Rules
+	}
+	for i, r := range rules {
 		view.Rules = append(view.Rules, EffectiveRule{
 			Index: i + 1, Text: mihomo.DescribeRule(r), Origin: originAt(i, ruleStart(merge)),
 		})
