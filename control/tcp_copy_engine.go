@@ -9,11 +9,25 @@ import (
 	"context"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
 )
 
-const relayCopyBufferSize = 32 << 10
+const (
+	relayCopyBufferSize  = 32 << 10
+	relayStageBufferSize = 4 << 10
+	relayStageIdle       = 200 * time.Millisecond
+)
+
+var relayNow = time.Now
+
+var relayStageBufferPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, relayStageBufferSize)
+		return &b
+	},
+}
 
 var relayCopyBufferPool = sync.Pool{
 	New: func() any {
@@ -51,11 +65,76 @@ func (defaultRelayCopyEngine) Copy(ctx context.Context, dst netproxy.Conn, src n
 	if shouldUseRelayFastPath(dst, src) {
 		return relayFastCopy(ctx, dst, src, record, onActive)
 	}
-	// Slow path: will call Read() on wrapped connections
-	bufPtr := relayCopyBufferPool.Get().(*[]byte)
-	buf := *bufPtr
-	defer relayCopyBufferPool.Put(bufPtr)
-	return relayCopyLoop(ctx, dst, src, buf, record, onActive)
+	// Slow path: park blocking reads on a small 4 KiB stage buffer and promote
+	// to the full 32 KiB buffer while reads stay active, returning it after an
+	// idle read >= relayStageIdle.
+	return relayCopyBlocking(ctx, dst, src, record, onActive)
+}
+
+func relayCopyBlocking(ctx context.Context, dst io.Writer, src io.Reader, record func(int64), onActive func(int64)) (written int64, err error) {
+	record = normalizeTrafficRecord(record)
+	onActive = normalizeTrafficRecord(onActive)
+	stagePtr := relayStageBufferPool.Get().(*[]byte)
+	stage := *stagePtr
+	defer relayStageBufferPool.Put(stagePtr)
+	var fullPtr *[]byte
+	releaseFull := func() {
+		if fullPtr != nil {
+			relayCopyBufferPool.Put(fullPtr)
+			fullPtr = nil
+		}
+	}
+	defer releaseFull()
+
+	for {
+		if cerr := ctx.Err(); cerr != nil {
+			return written, cerr
+		}
+		var (
+			buf    []byte
+			waited time.Duration
+		)
+		var nr int
+		var er error
+		if fullPtr != nil {
+			buf = *fullPtr
+			start := relayNow()
+			nr, er = src.Read(buf)
+			waited = relayNow().Sub(start)
+		} else {
+			buf = stage
+			nr, er = src.Read(buf)
+		}
+		if nr > 0 {
+			onActive(int64(nr))
+			nw, ew := dst.Write(buf[:nr])
+			written += int64(nw)
+			if nw > 0 {
+				record(int64(nw))
+				onActive(int64(nw))
+			}
+			if ew != nil {
+				return written, ew
+			}
+			if nw < nr {
+				return written, io.ErrShortWrite
+			}
+		}
+		if er != nil {
+			if er == io.EOF {
+				return written, nil
+			}
+			return written, er
+		}
+		switch {
+		case fullPtr != nil:
+			if waited >= relayStageIdle {
+				releaseFull()
+			}
+		case nr == len(stage):
+			fullPtr = relayCopyBufferPool.Get().(*[]byte)
+		}
+	}
 }
 
 func relayCopyLoop(ctx context.Context, dst netproxy.Conn, src netproxy.Conn, buf []byte, record func(int64), onActive func(int64)) (written int64, err error) {

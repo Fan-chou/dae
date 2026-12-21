@@ -1166,103 +1166,105 @@ getNew:
 			sessionManager: sessionManager,
 			egressRuntime:  c.egressRuntime,
 			replyDrought:   c.udpReplyDrought,
-			GetDialOption: func(ctx context.Context) (option *DialOption, err error) {
-				dialParam := &proxyDialParam{
-					Outbound:       consts.OutboundIndex(routingResult.Outbound),
-					Must:           routingResult.Must != 0,
-					Domain:         domain,
-					Mac:            routingResult.Mac,
-					Dscp:           routingResult.Dscp,
-					ProcessName:    routingResult.Pname,
-					Src:            realSrc,
-					Dest:           realDst,
-					Mark:           routingResult.Mark,
-					Network:        "udp",
-					Excluded:       excludedDialer,
-					IdentifiedQuic: quicIdentified,
-				}
-
-				if recoveryForRetry != nil {
-					dialParam.ResolveDNSRecovery = recoveryForRetry
-					if dialParam.Domain == "" {
-						dialParam.Domain = recoveryForRetry.domain
+			GetDialOption: func(dialDomain string, dialExcluded *dialer.Dialer) func(context.Context) (*DialOption, error) {
+				return func(ctx context.Context) (option *DialOption, err error) {
+					dialParam := &proxyDialParam{
+						Outbound:       consts.OutboundIndex(routingResult.Outbound),
+						Must:           routingResult.Must != 0,
+						Domain:         dialDomain,
+						Mac:            routingResult.Mac,
+						Dscp:           routingResult.Dscp,
+						ProcessName:    routingResult.Pname,
+						Src:            realSrc,
+						Dest:           realDst,
+						Mark:           routingResult.Mark,
+						Network:        "udp",
+						Excluded:       dialExcluded,
+						IdentifiedQuic: quicIdentified,
 					}
-				} else if sessionManager != nil {
-					if recovery, ok := sessionManager.resolveDNSRecovery.lookup(ueKey, flowDecision.PacketSnifferKey(), flowDecision.IsQuicInitial); ok {
-						dialParam.ResolveDNSRecovery = &recovery
+
+					if recoveryForRetry != nil {
+						dialParam.ResolveDNSRecovery = recoveryForRetry
 						if dialParam.Domain == "" {
-							dialParam.Domain = recovery.domain
+							dialParam.Domain = recoveryForRetry.domain
+						}
+					} else if sessionManager != nil {
+						if recovery, ok := sessionManager.resolveDNSRecovery.lookup(ueKey, flowDecision.PacketSnifferKey(), flowDecision.IsQuicInitial); ok {
+							dialParam.ResolveDNSRecovery = &recovery
+							if dialParam.Domain == "" {
+								dialParam.Domain = recovery.domain
+							}
 						}
 					}
-				}
-				res, err := c.chooseProxyDialer(ctx, dialParam)
-				if err != nil {
-					if res != nil && res.Outbound != nil && stderrors.Is(err, ob.ErrNoAliveDialer) {
-						res.Outbound.HandleNoAliveDialer(
-							res.OrigNetworkType,
-							res.SelectionNetworkTypeObj,
-							realSrc,
-							realDst,
-							domain,
-							res.IsDialIp,
-						)
+					res, err := c.chooseProxyDialer(ctx, dialParam)
+					if err != nil {
+						if res != nil && res.Outbound != nil && stderrors.Is(err, ob.ErrNoAliveDialer) {
+							res.Outbound.HandleNoAliveDialer(
+								res.OrigNetworkType,
+								res.SelectionNetworkTypeObj,
+								realSrc,
+								realDst,
+								dialDomain,
+								res.IsDialIp,
+							)
+							return nil, err
+						}
 						return nil, err
 					}
-					return nil, err
-				}
-				if c.shouldRejectProxiedQuic(res.Dialer, quicIdentified) {
-					return nil, ErrQuicAdministrativelyProhibited
-				}
-				if isBuiltinBlockUdpSelection(res) {
-					return nil, errUdpBlocked
-				}
-				if shouldRejectNewUdpDialSelection(res) {
-					if res.Outbound != nil {
-						res.Outbound.HandleNoAliveDialer(
-							res.OrigNetworkType,
-							res.SelectionNetworkTypeObj,
-							realSrc,
-							realDst,
-							domain,
-							res.IsDialIp,
-						)
+					if c.shouldRejectProxiedQuic(res.Dialer, quicIdentified) {
+						return nil, ErrQuicAdministrativelyProhibited
 					}
-					return nil, ob.ErrNoAliveDialer
-				}
+					if isBuiltinBlockUdpSelection(res) {
+						return nil, errUdpBlocked
+					}
+					if shouldRejectNewUdpDialSelection(res) {
+						if res.Outbound != nil {
+							res.Outbound.HandleNoAliveDialer(
+								res.OrigNetworkType,
+								res.SelectionNetworkTypeObj,
+								realSrc,
+								realDst,
+								dialDomain,
+								res.IsDialIp,
+							)
+						}
+						return nil, ob.ErrNoAliveDialer
+					}
 
-				option = &DialOption{
-					ResolveDNSPinned:         res.ResolveDNSPinned,
-					ResolveDNSInitial:        flowDecision.PacketSnifferKey(),
-					ResolveDNSOriginalNative: originalNative,
-					PassiveReplyPin:          res.PassiveReplyPin,
-					ResolveDNSPinKey:         res.ResolveDNSPinKey,
-					ResolveDNSPinCache:       &c.resolveDNSPins,
-					FakeIPName:               fakeIPName,
-					FakeIPStore:              fakeIPStoreFor(fakeDestination, c),
-					// Pass the domain (or resolve_dns-pinned IP) from chooseProxyDialer.
-					// Endpoint key stays on the client destination (including FakeIP).
-					Target:         udpDialTarget(res.DialTarget, realDst.String()),
-					Dialer:         res.Dialer,
-					Outbound:       res.Outbound,
-					Network:        res.Network,
-					NetworkType:    res.SelectionNetworkTypeObj,
-					SniffedDomain:  res.SniffedDomain,
-					StickySite:     res.StickySite,
-					IsDialIp:       res.IsDialIp,
-					SelectPath:     res.SelectPath,
-					Excluded:       excludedDialer,
-					NowNano:        nowNano,
-					RuleMatchIndex: res.RuleMatchIndex,
-					Rule:           res.Rule,
+					option = &DialOption{
+						ResolveDNSPinned:         res.ResolveDNSPinned,
+						ResolveDNSInitial:        flowDecision.PacketSnifferKey(),
+						ResolveDNSOriginalNative: originalNative,
+						PassiveReplyPin:          res.PassiveReplyPin,
+						ResolveDNSPinKey:         res.ResolveDNSPinKey,
+						ResolveDNSPinCache:       &c.resolveDNSPins,
+						FakeIPName:               fakeIPName,
+						FakeIPStore:              fakeIPStoreFor(fakeDestination, c),
+						// Pass the domain (or resolve_dns-pinned IP) from chooseProxyDialer.
+						// Endpoint key stays on the client destination (including FakeIP).
+						Target:         udpDialTarget(res.DialTarget, realDst.String()),
+						Dialer:         res.Dialer,
+						Outbound:       res.Outbound,
+						Network:        res.Network,
+						NetworkType:    res.SelectionNetworkTypeObj,
+						SniffedDomain:  res.SniffedDomain,
+						StickySite:     res.StickySite,
+						IsDialIp:       res.IsDialIp,
+						SelectPath:     res.SelectPath,
+						Excluded:       dialExcluded,
+						NowNano:        nowNano,
+						RuleMatchIndex: res.RuleMatchIndex,
+						Rule:           res.Rule,
+					}
+					if res.ResolveDNSRestored && dialParam.ResolveDNSRecovery != nil {
+						option.ResolveDNSInitial = dialParam.ResolveDNSRecovery.initial
+					}
+					option.Binding = newUdpFlowBinding(c.PolicyEpoch(), res.OutboundIndex, res.Mark, res.Must, option)
+					option.Binding.Mac = routingResult.Mac
+					option.Binding.Process = pnameString(routingResult.Pname)
+					return option, nil
 				}
-				if res.ResolveDNSRestored && dialParam.ResolveDNSRecovery != nil {
-					option.ResolveDNSInitial = dialParam.ResolveDNSRecovery.initial
-				}
-				option.Binding = newUdpFlowBinding(c.PolicyEpoch(), res.OutboundIndex, res.Mark, res.Must, option)
-				option.Binding.Mac = routingResult.Mac
-				option.Binding.Process = pnameString(routingResult.Pname)
-				return option, nil
-			},
+			}(domain, excludedDialer),
 		})
 		if err != nil {
 			if stderrors.Is(err, ErrQuicAdministrativelyProhibited) {

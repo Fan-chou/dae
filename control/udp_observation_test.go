@@ -2,6 +2,7 @@ package control
 
 import (
 	"encoding/json"
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/stretchr/testify/require"
 	"net/netip"
 	"testing"
@@ -39,10 +40,10 @@ func TestUDPReplyOverloadRecordsConsumerStage(t *testing.T) {
 	ue.replyQueueCh = make(chan *udpEndpointReply, 1)
 	from := netip.MustParseAddrPort("192.0.2.2:443")
 	ue.observeReplyStage(udpReplySocketWrite)
-	require.True(t, ue.enqueueReceivedReply([]byte("first"), from, nil))
+	require.True(t, ue.enqueueReceivedReply(netproxy.NewReceivedPacket([]byte("first"), from, nil, nil), from))
 	released := false
 	udpLastReplyOverloadAt.Store(0)
-	require.True(t, ue.enqueueReceivedReply([]byte("overflow"), from, func() { released = true }))
+	require.True(t, ue.enqueueReceivedReply(netproxy.NewReceivedPacket([]byte("overflow"), from, nil, func() { released = true }), from))
 	require.True(t, released)
 	e := udpLastReplyOverload.Load()
 	require.Equal(t, "socket_write", e.Stage)

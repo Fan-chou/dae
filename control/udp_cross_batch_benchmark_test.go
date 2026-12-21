@@ -50,7 +50,6 @@ func BenchmarkCrossFamilyReplyBatch(b *testing.B) {
 					n++
 					peer := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, byte(n >> 8), byte(n)}), 443)
 					r := takeUdpEndpointReply(nil, peer)
-					r.release = func() {}
 					queue <- r
 				}
 				close(queue)

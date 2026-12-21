@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 )
 
@@ -318,10 +319,11 @@ type udpEndpointReply struct {
 	queuedAt time.Time
 	data     pool.PB
 	from     netip.AddrPort
-	// release, when set, owns the reply payload instead of the package pool:
-	// transport-owned packet receivers hand their buffers in with a release
-	// callback (ReceivedPacket.Release).
-	release func()
+	// packet, when set, owns the reply payload instead of the package pool:
+	// transport-owned packet receivers hand their buffers in as the packet
+	// they delivered, and it is released exactly once when consumed. Storing
+	// the packet avoids a method-value closure allocation on every reply.
+	packet *netproxy.ReceivedPacket
 }
 
 var udpEndpointReplyObjects = sync.Pool{
@@ -339,10 +341,10 @@ func takeUdpEndpointReply(data pool.PB, from netip.AddrPort) *udpEndpointReply {
 	reply.data = data
 	reply.from = from
 	reply.queuedAt = udpReplyWait.start()
-	// Clear any stale release callback explicitly instead of relying solely
-	// on recycleUdpEndpointReply's whole-struct zeroing: recycled objects must
+	// Clear any stale packet owner explicitly instead of relying solely on
+	// recycleUdpEndpointReply's whole-struct zeroing: recycled objects must
 	// never inherit transport-owned buffer ownership from a previous use.
-	reply.release = nil
+	reply.packet = nil
 	return reply
 }
 
@@ -350,8 +352,8 @@ func recycleUdpEndpointReply(reply *udpEndpointReply, releaseData bool) {
 	if reply == nil {
 		return
 	}
-	if reply.release != nil {
-		reply.release()
+	if reply.packet != nil {
+		reply.packet.Release()
 	} else if releaseData {
 		putUdpEndpointReplyData(reply.data)
 	}
