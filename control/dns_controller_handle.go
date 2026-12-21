@@ -84,7 +84,7 @@ func (c *DnsController) forwardWithFallback(
 	}
 	primaryCtx, primaryCancel := childTimeout(ctx, primaryBudget)
 
-	respMsg, err = c.forwardWithDialArg(primaryCtx, upstream, primaryDialArg, data)
+	respMsg, err = c.forwardWithDialArgBudget(primaryCtx, primaryBudget, upstream, primaryDialArg, data)
 	primaryCancel()
 	if err == nil {
 		return respMsg, primaryDialArg, nil

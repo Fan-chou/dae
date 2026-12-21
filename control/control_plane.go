@@ -1136,6 +1136,12 @@ func NewControlPlaneWithContextOptions(
 				plane.registerDNSListenerStop()
 			}
 		}
+	} else if len(dnsConfig.Upstream) > 0 || len(dnsConfig.Routing.Request.Rules) > 0 || len(dnsConfig.Routing.Response.Rules) > 0 {
+		if len(global.LanInterface) == 0 && len(global.WanInterface) == 0 {
+			log.Warnln("dns.bind is empty and no lan_interface/wan_interface is configured; DNS upstream/routing rules will not serve traffic")
+		} else {
+			log.Debugln("dns.bind is empty; local DNS listener is disabled (only eBPF-intercepted port-53 traffic is served)")
+		}
 	}
 
 	// Init immediately to avoid DNS leaking in the very beginning because param control_plane_dns_routing will
@@ -1143,6 +1149,7 @@ func NewControlPlaneWithContextOptions(
 	if err = dnsUpstream.CheckUpstreamsFormat(); err != nil {
 		return nil, err
 	}
+	plane.startHostAddrDnsResetWatcher()
 	dnsUpstreamsReady := plane.dnsUpstreamsReady
 	dnsUpstreamsCtx := plane.ctx
 	go func() {
@@ -3323,6 +3330,17 @@ func (c *ControlPlane) SetPreparedDNSStartHook(hook func() error) {
 		return
 	}
 	c.setPreparedDNSStartHook(hook)
+}
+
+// SetPreparedDNSControllerHook installs the DNS controller handoff for a
+// prepared staged reload. CommitPreparedDatapath runs it after staging the new
+// routing epoch and before refreshing the projected cache, so cache mutations
+// during the cutover window already go through the replacement runtime.
+func (c *ControlPlane) SetPreparedDNSControllerHook(hook func() error) {
+	if c == nil {
+		return
+	}
+	c.setPreparedDNSControllerHook(hook)
 }
 
 func (c *ControlPlane) SetPreparedDNSReuseHook(hook func() error) {

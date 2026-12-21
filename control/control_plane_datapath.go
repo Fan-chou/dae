@@ -238,6 +238,19 @@ func (c *ControlPlane) CommitPreparedDatapath() error {
 			return fmt.Errorf("stage routing epoch: %w", err)
 		}
 	}
+	// Move DNS controller ownership before the cache refresh so mutations during
+	// the cutover window project through the replacement runtime into the
+	// staged slot. Wait for upstream availability first so queries on the
+	// still-attached old listener never hit an unwarmed replacement runtime.
+	if c.preparedDNSControllerHook != nil {
+		if err := c.waitDNSUpstreamAvailable(c.ctx, preparedDNSWarmupTimeout); err != nil {
+			return fmt.Errorf("wait for DNS upstream availability before prepared controller handoff: %w", err)
+		}
+		if err := c.preparedDNSControllerHook(); err != nil {
+			return fmt.Errorf("hand off DNS controller for prepared cutover: %w", err)
+		}
+		c.preparedDNSControllerHook = nil
+	}
 	refreshedDnsReloadCache, err := c.refreshDnsReloadCacheForCutover()
 	if err != nil {
 		return fmt.Errorf("refresh DNS reload cache for cutover: %w", err)

@@ -878,9 +878,16 @@ func (d *DoTCP) Close() error {
 
 // udpConnWithTimestamp wraps a connection with its last use time
 type udpConnWithTimestamp struct {
-	conn     netproxy.Conn
-	lastUsed time.Time
+	conn                netproxy.Conn
+	lastUsed            time.Time
+	consecutiveTimeouts int
 }
+
+// maxDirectUdpConsecutiveTimeouts retires a pooled direct UDP DNS socket after
+// consecutive read timeouts (e.g. a silent WAN/PPPoE IP change that leaves the
+// old socket blackholing without returning ENETUNREACH), while tolerating a
+// single transient DNS timeout (honk#633).
+const maxDirectUdpConsecutiveTimeouts = 2
 
 // udpConnPool implements a UDP connection pool.
 // It uses a poor-man's pool (borrow/return) to reuse sockets sequentially.
@@ -1007,69 +1014,78 @@ func (p *udpConnPool) discard(conn netproxy.Conn) {
 	}
 }
 
-func (p *udpConnPool) takeIdleConn() (netproxy.Conn, error, bool) {
+func (p *udpConnPool) takeIdleConn() (netproxy.Conn, int, error, bool) {
 	select {
 	case connWithTime := <-p.idleConns:
 		if connWithTime == nil {
-			return nil, io.ErrClosedPipe, true
+			return nil, 0, io.ErrClosedPipe, true
 		}
 
 		if p.closed.Load() {
 			p.discard(connWithTime.conn)
-			return nil, io.ErrClosedPipe, true
+			return nil, 0, io.ErrClosedPipe, true
 		}
 
 		if time.Since(connWithTime.lastUsed) > p.maxIdleTime {
 			p.discard(connWithTime.conn)
-			return nil, nil, false
+			return nil, 0, nil, false
 		}
 
-		return connWithTime.conn, nil, true
+		return connWithTime.conn, connWithTime.consecutiveTimeouts, nil, true
 	default:
-		return nil, nil, false
+		return nil, 0, nil, false
 	}
 }
 
 func (p *udpConnPool) get(ctx context.Context) (netproxy.Conn, error) {
+	conn, _, err := p.getWithTimeouts(ctx)
+	return conn, err
+}
+
+func (p *udpConnPool) getWithTimeouts(ctx context.Context) (netproxy.Conn, int, error) {
 	if p.closed.Load() {
-		return nil, io.ErrClosedPipe
+		return nil, 0, io.ErrClosedPipe
 	}
 
-	if conn, err, ok := p.takeIdleConn(); ok {
+	if conn, timeouts, err, ok := p.takeIdleConn(); ok {
 		if err == nil && conn != nil {
 			// Deadlines belong to the current borrower, not the idle pool entry.
 			// Clear any leftover request deadline right before handing the socket
 			// to a new DNS exchange.
 			_ = conn.SetDeadline(time.Time{})
 		}
-		return conn, err
+		return conn, timeouts, err
 	}
 
 	if p.closed.Load() {
-		return nil, io.ErrClosedPipe
+		return nil, 0, io.ErrClosedPipe
 	}
 
 	if p.tryAcquireActiveSlot() {
 		conn, err := p.dialer(ctx)
 		if err != nil {
 			p.releaseActiveSlot()
-			return nil, err
+			return nil, 0, err
 		}
 		p.registerLiveConn(conn)
 		if p.closed.Load() {
 			p.discard(conn)
-			return nil, io.ErrClosedPipe
+			return nil, 0, io.ErrClosedPipe
 		}
-		return conn, nil
+		return conn, 0, nil
 	}
 
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return nil, ErrDNSUDPConnPoolExhausted
+	return nil, 0, ErrDNSUDPConnPoolExhausted
 }
 
 func (p *udpConnPool) put(conn netproxy.Conn) {
+	p.putWithTimeouts(conn, 0)
+}
+
+func (p *udpConnPool) putWithTimeouts(conn netproxy.Conn, consecutiveTimeouts int) {
 	if conn == nil {
 		return
 	}
@@ -1081,8 +1097,9 @@ func (p *udpConnPool) put(conn netproxy.Conn) {
 
 	// Wrap connection with current timestamp
 	connWithTime := &udpConnWithTimestamp{
-		conn:     conn,
-		lastUsed: time.Now(),
+		conn:                conn,
+		lastUsed:            time.Now(),
+		consecutiveTimeouts: consecutiveTimeouts,
 	}
 
 	p.opsMu.Lock()
@@ -1186,7 +1203,7 @@ func (d *DoUDP) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 		return nil, net.ErrClosed
 	}
 	lifecycle, hasLifecycle := newDnsUdpLifecycleContext(&d.dialArgument, profile)
-	conn, err := udpPool.get(ctx)
+	conn, consecutiveTimeouts, err := udpPool.getWithTimeouts(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1195,7 +1212,7 @@ func (d *DoUDP) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 	badConn := false
 	defer func() {
 		if !badConn {
-			udpPool.put(conn)
+			udpPool.putWithTimeouts(conn, consecutiveTimeouts)
 		}
 		// If badConn is true, conn.Close() was already called
 	}()
@@ -1288,6 +1305,12 @@ func (d *DoUDP) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 				if profile.DiscardPooledConnOnTimeout {
 					udpPool.discard(conn)
 					badConn = true
+				} else {
+					consecutiveTimeouts++
+					if consecutiveTimeouts >= maxDirectUdpConsecutiveTimeouts {
+						udpPool.discard(conn)
+						badConn = true
+					}
 				}
 				return nil, err
 			}
@@ -1329,8 +1352,10 @@ func (d *DoUDP) ForwardDNS(ctx context.Context, data []byte) (*dnsmessage.Msg, e
 			return nil, err
 		}
 		if msg.Truncated {
+			consecutiveTimeouts = 0
 			return &msg, ErrDNSTruncated
 		}
+		consecutiveTimeouts = 0
 		return &msg, nil
 	}
 }

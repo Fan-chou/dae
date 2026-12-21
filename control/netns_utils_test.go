@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
@@ -41,6 +42,28 @@ func newDaeNetnsWithCurrentHandles(t *testing.T) *DaeNetns {
 		}
 	})
 	return ns
+}
+
+func TestDaeNetnsSyncDae0NeighborsSkipsUnchangedMAC(t *testing.T) {
+	mac := []byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+	ns := &DaeNetns{
+		dae0:     &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: HostVethName, HardwareAddr: mac}},
+		dae0peer: &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: NsVethName, Index: 42}},
+	}
+	ns.setupDone.Store(true)
+
+	same := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: HostVethName, HardwareAddr: append([]byte(nil), mac...)}}
+	updated, err := ns.SyncDae0Neighbors(same)
+	if err != nil {
+		t.Fatalf("SyncDae0Neighbors(same) err = %v", err)
+	}
+	if updated {
+		t.Fatal("SyncDae0Neighbors should skip unchanged MAC without switching netns")
+	}
+
+	if updated, err := ns.SyncDae0Neighbors(nil); err != nil || updated {
+		t.Fatalf("SyncDae0Neighbors(nil) = (%v, %v), want (false, nil)", updated, err)
+	}
 }
 
 func TestDaeNetnsWithReportsCallbackAndRestoreFailures(t *testing.T) {

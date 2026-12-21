@@ -444,6 +444,10 @@ func (c *DnsController) getOrCreateDnsForwarder(upstream *dns.Upstream, dialArg 
 }
 
 func (c *DnsController) forwardWithDialArg(ctx context.Context, upstream *dns.Upstream, dialArg *dialArgument, data []byte) (result *dnsmessage.Msg, resultErr error) {
+	return c.forwardWithDialArgBudget(ctx, consts.DefaultDialTimeout, upstream, dialArg, data)
+}
+
+func (c *DnsController) forwardWithDialArgBudget(ctx context.Context, budget time.Duration, upstream *dns.Upstream, dialArg *dialArgument, data []byte) (result *dnsmessage.Msg, resultErr error) {
 	if rt := c.runtime(); rt != nil && rt.capture != nil {
 		if trace := rt.capture.NewTrace(); trace != nil {
 			start := time.Now()
@@ -474,12 +478,32 @@ func (c *DnsController) forwardWithDialArg(ctx context.Context, upstream *dns.Up
 		respMsg, err := entry.forwarder.ForwardDNS(ctx, data)
 		entry.endUse()
 		if err != nil {
-			// ErrDNSTruncated is a valid DNS protocol signal (response too
-			// large for UDP), not a transport failure.  Propagate the error
-			// so the caller can react (e.g. tcp+udp fallback, or TC=1 to
-			// client), but do NOT retire the forwarder, penalise the dialer
-			// or emit a misleading failure log.
-			if !errors.Is(err, ErrDNSTruncated) && commonerrors.ClassifyForwardErrorContext(ctx, err) != commonerrors.ClassCallerAbort {
+			// A shortened caller deadline is local bookkeeping (e.g. reserving
+			// half the budget for TCP fallback), not the path's exchange budget.
+			// Keep it out of failure evidence, forwarder retirement, logs, and
+			// dialer unavailability reports.
+			healthErr := err
+			if ctx != nil && ctx.Err() == context.DeadlineExceeded && commonerrors.IsClosedConnection(err) {
+				healthErr = context.DeadlineExceeded
+			}
+			var timeoutErr interface{ Timeout() bool }
+			if budget > 0 && budget < consts.DefaultDialTimeout && errors.As(healthErr, &timeoutErr) && timeoutErr.Timeout() {
+				return nil, err
+			}
+			// A truncated (TC=1) reply is the transport's retry signal, not a
+			// final answer: it may omit the echoed question. Propagate it so
+			// TCP fallback or TC=1 forwarding runs, but still reject a reply
+			// that explicitly echoes a different question.
+			if errors.Is(err, ErrDNSTruncated) {
+				if respMsg != nil && len(respMsg.Question) > 0 {
+					var reqMsg dnsmessage.Msg
+					if reqMsg.Unpack(data) == nil && len(reqMsg.Question) > 0 && !questionEchoMatches(reqMsg.Question[0], respMsg) {
+						return nil, fmt.Errorf("upstream %v reply does not echo the request question (possible spoofing or upstream cross-talk); dropped", upstream)
+					}
+				}
+				return nil, err
+			}
+			if commonerrors.ClassifyForwardErrorContext(ctx, err) != commonerrors.ClassCallerAbort {
 				c.handleDnsForwardFailure(upstream, dialArg, key, entry, err)
 			}
 			return nil, err

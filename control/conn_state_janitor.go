@@ -10,6 +10,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/consts"
 	"golang.org/x/sys/unix"
 )
 
@@ -72,11 +73,17 @@ var (
 
 	tcpConnStateClosing uint8 = 1
 
-	// Cilium CT defaults: SYN-only 60s, established 8000s (2h13m20s),
-	// FIN/RST 10s. UDP timeouts are unchanged.
-	tcpConnStateTimeoutSyn         = 60 * time.Second
-	tcpConnStateTimeoutEstablished = 8000 * time.Second
-	tcpConnStateTimeoutClosing     = 10 * time.Second
+	// Cilium CT defaults: SYN-only 60s, FIN/RST 10s. Backstops bound TCP
+	// conn_state entries that no live flow pins (dae#1187); routed DIRECT with
+	// a non-zero mark keeps a 24h idle backstop and survives reload stale
+	// retirement so established direct flows are not disrupted mid-flight.
+	tcpConnStateTimeoutSyn          = 60 * time.Second
+	tcpConnStateTimeoutEstablished  = 8000 * time.Second
+	tcpConnStateTimeoutClosing      = 10 * time.Second
+	tcpConnStateRoutinglessBackstop = 5 * time.Minute
+	tcpConnStateBlockedBackstop     = 5 * time.Minute
+	tcpConnStateUnpinnedBackstop    = 10 * time.Minute
+	tcpConnStateDirectBackstop      = 24 * time.Hour
 )
 
 type mapCleanupStats struct {
@@ -267,6 +274,78 @@ func (c *ControlPlane) stopConnStateJanitor() {
 	})
 }
 
+// tcpConnStateBackstops are the idle ages after which the janitor retires a
+// TCP conn_state entry that no live flow pins (dae#1187).
+type tcpConnStateBackstops struct {
+	closing     time.Duration
+	syn         time.Duration
+	routingless time.Duration
+	blocked     time.Duration
+	unpinned    time.Duration
+	direct      time.Duration
+}
+
+func tcpConnStateBackstopsFor(aggressive bool) tcpConnStateBackstops {
+	b := tcpConnStateBackstops{
+		closing:     tcpConnStateTimeoutClosing,
+		syn:         tcpConnStateTimeoutSyn,
+		routingless: tcpConnStateRoutinglessBackstop,
+		blocked:     tcpConnStateBlockedBackstop,
+		unpinned:    tcpConnStateUnpinnedBackstop,
+		direct:      tcpConnStateDirectBackstop,
+	}
+	if aggressive {
+		b.closing /= 2
+		b.syn /= 2
+		b.routingless /= 2
+		b.blocked /= 2
+		b.unpinned /= 2
+		b.direct /= 2
+	}
+	return b
+}
+
+func tcpConnStateDirectMarked(value *bpfConnState) bool {
+	return value != nil &&
+		value.Meta.Data.HasRouting != 0 &&
+		value.Meta.Data.Outbound == uint8(consts.OutboundDirect) &&
+		value.Meta.Data.Mark != 0
+}
+
+func connStateStale(value *bpfConnState, staleBeforeNs uint64) bool {
+	return staleBeforeNs > 0 && (value.LastSeenNs == 0 || value.LastSeenNs < staleBeforeNs)
+}
+
+func tcpConnStateStale(value *bpfConnState, staleBeforeNs uint64) bool {
+	if !connStateStale(value, staleBeforeNs) {
+		return false
+	}
+	return !tcpConnStateDirectMarked(value)
+}
+
+func tcpConnStateExpired(value *bpfConnState, nowNano int64, currentGeneration uint16, backstops tcpConnStateBackstops) bool {
+	if value.LastSeenNs == 0 {
+		return true
+	}
+	age := time.Duration(nowNano - int64(value.LastSeenNs))
+	switch {
+	case value.State == tcpConnStateClosing:
+		return age > backstops.closing
+	case value.SeenNonSyn == 0 && (currentGeneration == 0 || value.DatapathGeneration == currentGeneration):
+		return age > backstops.syn
+	case value.Meta.Data.HasRouting == 0:
+		return age > backstops.routingless
+	case value.Meta.Data.Outbound == uint8(consts.OutboundBlock):
+		return age > backstops.blocked
+	case tcpConnStateDirectMarked(value):
+		return age > backstops.direct
+	case value.Meta.Data.Outbound == uint8(consts.OutboundDirect):
+		return age > backstops.unpinned
+	default:
+		return age > backstops.unpinned
+	}
+}
+
 // tcpConnStateExpireTimeoutNs returns the idle timeout for an unpinned TCP
 // conn_state entry. Matches Cilium CT: SYN-only 60s, established 8000s,
 // CLOSING 10s. Aggressive mode halves each timeout, same as UDP.
@@ -325,6 +404,7 @@ func (c *ControlPlane) cleanupConnStateMapBeforeLocked(aggressiveCleanup bool, s
 	normalTimeoutNano := QuicNatTimeout.Nanoseconds()
 	aggressiveTimeout := normalTimeoutNano / 2
 	aggressiveDnsTimeout := dnsTimeoutNano / 2
+	tcpBackstops := tcpConnStateBackstopsFor(aggressiveCleanup)
 
 	scratch := c.connStateJanitorScratch()
 	udpKeysToDelete := takeJanitorDeleteScratch(scratch.udpDelete)
@@ -374,8 +454,7 @@ func (c *ControlPlane) cleanupConnStateMapBeforeLocked(aggressiveCleanup bool, s
 						}
 					}
 					age := nowNano - int64(value.LastSeenNs)
-					if age > timeout ||
-						(staleBeforeNs > 0 && (value.LastSeenNs == 0 || value.LastSeenNs < staleBeforeNs)) {
+					if value.LastSeenNs == 0 || age > timeout || connStateStale(&value, staleBeforeNs) {
 						udpKeysToDelete = append(udpKeysToDelete, key)
 					}
 				case unix.IPPROTO_TCP:
@@ -383,12 +462,11 @@ func (c *ControlPlane) cleanupConnStateMapBeforeLocked(aggressiveCleanup bool, s
 					if _, pinned := pinnedTCPSnap[key]; pinned {
 						continue
 					}
-					age := nowNano - int64(value.LastSeenNs)
 					currentGen := uint16(0)
 					if c.core != nil {
 						currentGen = uint16(c.core.datapathGeneration.Load())
 					}
-					if age > tcpConnStateExpireTimeoutNs(value.State, value.SeenNonSyn, value.DatapathGeneration, currentGen, aggressiveCleanup) || (staleBeforeNs > 0 && (value.LastSeenNs == 0 || value.LastSeenNs < staleBeforeNs)) {
+					if tcpConnStateExpired(&value, nowNano, currentGen, tcpBackstops) || tcpConnStateStale(&value, staleBeforeNs) {
 						tcpKeysToDelete = append(tcpKeysToDelete, key)
 					}
 				}

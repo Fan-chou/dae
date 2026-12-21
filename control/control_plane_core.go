@@ -13,9 +13,11 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cilium/ebpf"
 	ciliumLink "github.com/cilium/ebpf/link"
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	internal "github.com/daeuniverse/dae/pkg/ebpf_internal"
@@ -639,6 +641,13 @@ func (c *controlPlaneCore) startIfindexWatcher() {
 				if upd.Link.Attrs().Name != HostVethName {
 					continue
 				}
+				if daens := GetDaeNetns(); daens != nil {
+					if updated, err := daens.SyncDae0Neighbors(upd.Link); err != nil {
+						c.log.WithError(err).Warn("Failed to refresh daens permanent neighbors after dae0 MAC change")
+					} else if updated {
+						c.log.Infof("dae0 MAC drift detected; refreshed daens permanent neighbors to %s", upd.Link.Attrs().HardwareAddr)
+					}
+				}
 				newIfindex := uint32(upd.Link.Attrs().Index)
 				bpf := c.PeekBpf()
 				if bpf == nil || bpf.DaeIfindexMap == nil {
@@ -655,6 +664,94 @@ func (c *controlPlaneCore) startIfindexWatcher() {
 					c.log.Errorf("Failed to update dae_ifindex_map: %v", err)
 				} else {
 					c.log.Warnf("dae0 ifindex drift detected and recovered: %d -> %d", currentIfindex, newIfindex)
+				}
+			}
+		}
+	}()
+}
+
+// hostAddrChangeDebounce coalesces bursts of RTM_NEWADDR/RTM_DELADDR during
+// PPPoE reconnects or DHCP renewals into a single DNS forwarder reset.
+const hostAddrChangeDebounce = 200 * time.Millisecond
+
+func (c *ControlPlane) startHostAddrDnsResetWatcher() {
+	if c == nil || c.core == nil {
+		return
+	}
+	ch := make(chan netlink.AddrUpdate)
+	done := make(chan struct{})
+	if err := netlink.AddrSubscribeWithOptions(ch, done, netlink.AddrSubscribeOptions{
+		ErrorCallback: func(err error) {
+			select {
+			case <-c.ctx.Done():
+				return
+			default:
+				if c.log != nil {
+					c.log.WithError(err).Debug("host addr watcher AddrSubscribe error")
+				}
+			}
+		},
+		ListExisting: false,
+	}); err != nil {
+		if c.log != nil {
+			c.log.WithError(err).Debug("Failed to subscribe to host address updates for DNS forwarder reset")
+		}
+		return
+	}
+
+	daeIfIndex := -1
+	if daens := GetDaeNetns(); daens != nil && daens.Dae0() != nil {
+		daeIfIndex = daens.Dae0().Attrs().Index
+	}
+
+	go func() {
+		defer close(done)
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		stopTimer := func() {
+			if timer != nil {
+				timer.Stop()
+				timer = nil
+				timerCh = nil
+			}
+		}
+		defer stopTimer()
+		for {
+			select {
+			case <-c.ctx.Done():
+				go func() {
+					for range ch {
+					}
+				}()
+				return
+			case upd, ok := <-ch:
+				if !ok {
+					return
+				}
+				if upd.LinkIndex == consts.LoopbackIfIndex || (daeIfIndex > 0 && upd.LinkIndex == daeIfIndex) {
+					continue
+				}
+				if timer == nil {
+					timer = time.NewTimer(hostAddrChangeDebounce)
+					timerCh = timer.C
+				} else {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(hostAddrChangeDebounce)
+				}
+			case <-timerCh:
+				timer = nil
+				timerCh = nil
+				if dc := c.ActiveDnsController(); dc != nil {
+					if err := dc.ResetDnsForwarders(); err != nil && c.log != nil {
+						c.log.WithError(err).Debug("Failed to reset DNS forwarders after host address change")
+					} else if c.log != nil {
+						c.log.Debug("Reset DNS forwarders after host address change")
+					}
 				}
 			}
 		}

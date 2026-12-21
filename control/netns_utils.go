@@ -6,6 +6,7 @@
 package control
 
 import (
+	"bytes"
 	stderrors "errors"
 	"fmt"
 	"net"
@@ -506,6 +507,9 @@ func (ns *DaeNetns) setup() (err error) {
 		if setupErr = ns.setupSysctl(); setupErr != nil {
 			return
 		}
+		if setupErr = ns.refreshDae0Link(); setupErr != nil {
+			return
+		}
 		if setupErr = ns.setupIPv4Datapath(); setupErr != nil {
 			return
 		}
@@ -716,12 +720,85 @@ func (ns *DaeNetns) setupSysctl() (err error) {
 	_ = sysctl.Keyf("net.ipv4.tcp_early_demux").Set("1", false)
 	_ = sysctl.Keyf("net.ipv4.ip_early_demux").Set("1", false)
 
+	// (ip net e daens) sysctl net.ipv4.conf.dae0peer.rp_filter=0
+	// (ip net e daens) sysctl net.ipv4.conf.all.rp_filter=0
+	// Systems with net.ipv4.conf.default.rp_filter=1 (e.g. UFW) make dae0peer
+	// inherit strict reverse-path filtering and silently drop redirected TCP/UDP.
+	if err = sysctl.Keyf("net.ipv4.conf.%s.rp_filter", NsVethName).Set("0", false); err != nil {
+		return fmt.Errorf("failed to set rp_filter for dae0peer: %w", err)
+	}
+	if err = sysctl.Keyf("net.ipv4.conf.all.rp_filter").Set("0", false); err != nil {
+		return fmt.Errorf("failed to set rp_filter for all in daens: %w", err)
+	}
 	// (ip net e daens) sysctl net.ipv4.conf.dae0peer.accept_local=1
 	// This is to prevent kernel from dropping skb due to "martian source" check: https://elixir.bootlin.com/linux/v6.6/source/net/ipv4/fib_frontend.c#L381
 	if err = sysctl.Keyf("net.ipv4.conf.%s.accept_local", NsVethName).Set("1", false); err != nil {
 		return fmt.Errorf("failed to set accept_local for dae0peer: %w", err)
 	}
 	return
+}
+
+func (ns *DaeNetns) refreshDae0Link() error {
+	// Re-read dae0 right before writing permanent neighbor entries so a MAC
+	// rewrite by systemd-udevd (MACAddressPolicy=persistent) between link
+	// creation and neighbor setup cannot leave stale entries in daens.
+	dae0, err := netlink.LinkByName(HostVethName)
+	if err != nil {
+		return fmt.Errorf("failed to refresh link %s: %w", HostVethName, err)
+	}
+	ns.dae0 = dae0
+	return nil
+}
+
+func setDae0PeerNeighbor(ipStr string, mac net.HardwareAddr, peerIndex int) error {
+	return netlink.NeighSet(&netlink.Neigh{
+		IP:           net.ParseIP(ipStr),
+		HardwareAddr: mac,
+		LinkIndex:    peerIndex,
+		State:        netlink.NUD_PERMANENT,
+	})
+}
+
+// SyncDae0Neighbors refreshes the permanent IPv4 and IPv6 neighbor entries in
+// daens when dae0's MAC address changes at runtime (for example, when
+// systemd-udevd applies MACAddressPolicy=persistent after setup).
+func (ns *DaeNetns) SyncDae0Neighbors(link netlink.Link) (bool, error) {
+	if ns == nil || link == nil {
+		return false, nil
+	}
+	attrs := link.Attrs()
+	if attrs == nil || len(attrs.HardwareAddr) == 0 {
+		return false, nil
+	}
+	newMAC := bytes.Clone(attrs.HardwareAddr)
+
+	ns.mu.Lock()
+	if !ns.setupDone.Load() || ns.dae0peer == nil {
+		ns.mu.Unlock()
+		return false, nil
+	}
+	if ns.dae0 != nil && ns.dae0.Attrs() != nil && bytes.Equal(ns.dae0.Attrs().HardwareAddr, newMAC) {
+		ns.mu.Unlock()
+		return false, nil
+	}
+	ns.dae0 = link
+	peerIndex := ns.dae0peer.Attrs().Index
+	log := ns.log
+	ns.mu.Unlock()
+
+	err := ns.With(func() error {
+		if err := setDae0PeerNeighbor("169.254.0.1", newMAC, peerIndex); err != nil {
+			return fmt.Errorf("failed to refresh v4 neigh on dae0peer: %w", err)
+		}
+		if err := setDae0PeerNeighbor("fe80::ecee:eeff:feee:eeee", newMAC, peerIndex); err != nil && log != nil {
+			log.WithError(err).Debug("Failed to refresh v6 neigh on dae0peer (IPv6 may be disabled)")
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (ns *DaeNetns) setupIPv4Datapath() (err error) {
