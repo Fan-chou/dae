@@ -286,6 +286,9 @@ func TestLeaseLRURotationCooldownConflictFallbackAndEviction(t *testing.T) {
 	if _, ok := netproxy.UnwrapIntrinsicConn(c1).(*stubConn); !ok {
 		t.Fatal("UnwrapIntrinsicConn did not unwrap to *stubConn")
 	}
+	if _, ok := c1.(net.Conn); !ok {
+		t.Fatal("wrapped TCP conn must satisfy net.Conn for protocol layers such as anytls")
+	}
 	_ = c1.Close()
 
 	// Next dial must pick a different port because firstPort is in cooldown.

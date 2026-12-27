@@ -182,6 +182,7 @@ func probeQUIC(ctx context.Context, key TargetKey, cand Candidate, obfsPSK []byt
 	pkt := makeQUICVersionNegotiationTrigger()
 	dst := net.JoinHostPort(key.DstIP.Unmap().String(), strconv.Itoa(int(key.DstPort)))
 
+	dstAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(key.DstIP.Unmap(), key.DstPort))
 	var rawConn net.PacketConn
 	if cand.FlowLabel != 0 && key.IsIPv6() {
 		dd := direct.NewDirectDialerLaddr(key.SrcIP.Unmap(), direct.Option{})
@@ -194,12 +195,15 @@ func probeQUIC(ctx context.Context, key TargetKey, cand Candidate, obfsPSK []byt
 		if err != nil {
 			return 0, err
 		}
-		pc, ok := conn.(net.PacketConn)
-		if !ok {
-			_ = conn.Close()
-			return 0, errors.New("ecmp: quic probe dial did not return PacketConn")
+		var localAddr net.Addr
+		if lc, ok := conn.(interface{ LocalAddr() net.Addr }); ok {
+			localAddr = lc.LocalAddr()
 		}
-		rawConn = pc
+		rawConn = &connectedPacketConn{
+			Conn:   conn,
+			local:  localAddr,
+			remote: dstAddr,
+		}
 	} else {
 		lc := net.ListenConfig{
 			Control: func(_, _ string, c syscall.RawConn) error {
@@ -227,7 +231,6 @@ func probeQUIC(ctx context.Context, key TargetKey, cand Candidate, obfsPSK []byt
 	}
 	defer func() { _ = rawConn.Close() }()
 
-	dstAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(key.DstIP.Unmap(), key.DstPort))
 	wireConn := rawConn
 	if len(obfsPSK) > 0 {
 		wrapped, err := obfs.WrapPacketConnSalamander(rawConn, obfsPSK)
@@ -267,6 +270,28 @@ func makeQUICVersionNegotiationTrigger() []byte {
 	pkt[14] = 8
 	_, _ = rand.Read(pkt[15:23])
 	return pkt
+}
+
+// connectedPacketConn adapts a connected netproxy.Conn (such as direct's
+// UDP socket returned with an IPv6 flow label) to net.PacketConn so QUIC
+// probing and Salamander obfuscation work identically across IPv4 and IPv6.
+type connectedPacketConn struct {
+	netproxy.Conn
+	local  net.Addr
+	remote net.Addr
+}
+
+func (c *connectedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, err := c.Conn.Read(p)
+	return n, c.remote, err
+}
+
+func (c *connectedPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return c.Conn.Write(p)
+}
+
+func (c *connectedPacketConn) LocalAddr() net.Addr {
+	return c.local
 }
 
 func commonMagicNetwork(proto string, mark uint32) string {

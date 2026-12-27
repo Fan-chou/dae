@@ -377,6 +377,7 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 	}
 
 	samples := make([]probeSample, 0, len(cands))
+	var lastErr error
 	for i, cand := range cands {
 		if ctx.Err() != nil {
 			return
@@ -384,6 +385,8 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 		rtt, err := p.opts.Prober.Probe(ctx, p.key, cand, p.spec, p.opts.ProbeTimeout, p.opts.SoMark)
 		if err == nil && rtt > 0 {
 			samples = append(samples, probeSample{cand: cand, rtt: rtt})
+		} else if err != nil {
+			lastErr = err
 		}
 		if i+1 < len(cands) && p.opts.ProbeSpacing > 0 {
 			if !sleepWithContext(ctx, p.opts.ProbeSpacing) {
@@ -399,6 +402,18 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 		p.inactiveUntil = now.Add(p.opts.InactiveBackoff)
 		p.updatedAt = now
 		p.mu.Unlock()
+		if p.opts.Log != nil {
+			p.opts.Log.WithFields(map[string]any{
+				"node":       p.nodeName,
+				"proto":      p.key.Proto,
+				"dst":        p.key.DstIP.String(),
+				"dport":      p.key.DstPort,
+				"samples":    len(samples),
+				"attempted":  len(cands),
+				"last_err":   lastErr,
+				"flow_label": p.useFlow,
+			}).Info("ECMP source-port pool inactive (insufficient probe samples)")
+		}
 		return
 	}
 
@@ -497,6 +512,19 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 		p.state = StateInactive
 		p.inactiveUntil = now.Add(p.opts.InactiveBackoff)
 		p.entries = nil
+		if p.opts.Log != nil {
+			p.opts.Log.WithFields(map[string]any{
+				"node":       p.nodeName,
+				"proto":      p.key.Proto,
+				"dst":        p.key.DstIP.String(),
+				"dport":      p.key.DstPort,
+				"fast_med":   msFloat(fastMed),
+				"slow_med":   msFloat(slowMed),
+				"consistent": consistent,
+				"needed":     neededConsistent,
+				"flow_label": p.useFlow,
+			}).Info("ECMP source-port pool inactive (no significant repeatable gain)")
+		}
 		return
 	}
 

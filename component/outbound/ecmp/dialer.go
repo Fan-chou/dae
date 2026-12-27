@@ -231,6 +231,26 @@ func (c *leasedConn) UnderlyingConn() net.Conn {
 	return nil
 }
 
+func (c *leasedConn) LocalAddr() net.Addr {
+	if nc, ok := c.Conn.(net.Conn); ok {
+		return nc.LocalAddr()
+	}
+	if u := c.UnderlyingConn(); u != nil {
+		return u.LocalAddr()
+	}
+	return nil
+}
+
+func (c *leasedConn) RemoteAddr() net.Addr {
+	if nc, ok := c.Conn.(net.Conn); ok {
+		return nc.RemoteAddr()
+	}
+	if u := c.UnderlyingConn(); u != nil {
+		return u.RemoteAddr()
+	}
+	return nil
+}
+
 func (c *leasedConn) CloseWrite() error {
 	return netproxy.ForwardCloseWrite(c.Conn)
 }
@@ -289,6 +309,7 @@ func (c *leasedPacketConn) SetWriteDeadline(t time.Time) error {
 }
 
 var (
+	_ net.Conn                        = (*leasedConn)(nil)
 	_ netproxy.Dialer                 = (*nodeDialer)(nil)
 	_ netproxy.DialerUnwrapper        = (*nodeDialer)(nil)
 	_ netproxy.TransportResetter      = (*nodeDialer)(nil)

@@ -17,7 +17,7 @@ const (
 	DefaultPortMin uint16 = 20000
 	DefaultPortMax uint16 = 29999
 
-	defaultScanCount           = 32
+	defaultScanCount           = 48
 	defaultConfirmCount        = 3
 	defaultConfirmRepeats      = 2
 	defaultConfirmDelay        = 500 * time.Millisecond
@@ -27,8 +27,8 @@ const (
 	defaultTCPPoolTarget       = 24
 	defaultTCPPoolMax          = 32
 	defaultTCPCooldown         = 105 * time.Second
-	defaultUDPPoolTarget       = 6
-	defaultUDPPoolMax          = 8
+	defaultUDPPoolTarget       = 12
+	defaultUDPPoolMax          = 16
 	defaultUDPCooldown         = 3 * time.Second
 	defaultConflictCooldown    = 30 * time.Second
 	defaultRevalidateInterval  = 5 * time.Minute
