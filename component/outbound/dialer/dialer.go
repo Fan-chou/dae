@@ -372,6 +372,7 @@ func (d *Dialer) CloneWithGlobalOptionContext(ctx context.Context, option *Globa
 		if err == nil {
 			clone.load = d.load
 			clone.property = cloneProperty(d.property)
+			ecmp.SetNodeName(clone.Dialer, clone.property.Name)
 			clone.udpForwardMode = udpForwardModeFromProperty(clone.property)
 			clone.resolveDNS = d.resolveDNS
 			clone.resolveDNSPrefer = d.resolveDNSPrefer

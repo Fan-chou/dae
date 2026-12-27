@@ -545,7 +545,7 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 	})
 
 	best := samples[0].rtt
-	limit := p.toleranceLimit(best)
+	limit := min(p.toleranceLimit(best), best+max(time.Millisecond, delta/2))
 	maxEntries := p.poolMax()
 	minEntries := min(4, len(samples))
 

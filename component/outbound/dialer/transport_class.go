@@ -7,6 +7,7 @@ import (
 	"net/netip"
 
 	"github.com/daeuniverse/dae/common/netutils"
+	"github.com/daeuniverse/dae/component/outbound/ecmp"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 )
@@ -72,6 +73,7 @@ func (d *Dialer) transportForClass(class string) (*Dialer, error) {
 	}
 	transport.resolveDNS = d.resolveDNS
 	transport.resolveDNSPrefer = d.resolveDNSPrefer
+	ecmp.SetNodeName(transport.Dialer, d.Property().Name)
 	if d.transportClasses == nil {
 		d.transportClasses = make(map[string]*Dialer)
 	}

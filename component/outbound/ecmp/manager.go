@@ -286,6 +286,24 @@ func (m *Manager) Release(lease *Lease) {
 	lease.pool.release(lease, m.opts.Now(), false)
 }
 
+// UpdateNodeName backfills a pool's human-readable node name when empty.
+func (m *Manager) UpdateNodeName(key TargetKey, name string) {
+	if m == nil || name == "" {
+		return
+	}
+	m.mu.RLock()
+	p := m.pools[key]
+	m.mu.RUnlock()
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.nodeName == "" {
+		p.nodeName = name
+	}
+	p.mu.Unlock()
+}
+
 // DemoteTarget marks active leases on key for eviction so subsequent reconnects
 // rotate to another candidate.
 func (m *Manager) DemoteTarget(key TargetKey) {

@@ -334,12 +334,15 @@ func extractECMPNodeMeta(p Property, normalizedLink string) ecmp.NodeMeta {
 		Name:     p.Name,
 		Protocol: p.Protocol,
 	}
-	proto := strings.ToLower(strings.TrimSpace(p.Protocol))
-	if proto != "hysteria2" && proto != "hy2" {
-		return meta
-	}
 	u, err := url.Parse(normalizedLink)
 	if err != nil {
+		return meta
+	}
+	if meta.Name == "" && u.Fragment != "" {
+		meta.Name = u.Fragment
+	}
+	proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+	if proto != "hysteria2" && proto != "hy2" {
 		return meta
 	}
 	q := u.Query()

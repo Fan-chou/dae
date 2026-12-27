@@ -31,8 +31,9 @@ type nodeDialer struct {
 	mgr  *Manager
 	meta NodeMeta
 
-	keysMu sync.Mutex
-	keys   map[TargetKey]struct{}
+	nodeNameMu sync.RWMutex
+	keysMu     sync.Mutex
+	keys       map[TargetKey]struct{}
 }
 
 // WrapNodeDialer wraps base with transparent ECMP candidate selection when mgr
@@ -53,6 +54,45 @@ func WrapNodeDialer(base netproxy.Dialer, mgr *Manager, meta NodeMeta) netproxy.
 		mgr:  mgr,
 		meta: copiedMeta,
 		keys: make(map[TargetKey]struct{}),
+	}
+}
+
+func (d *nodeDialer) currentNodeName() string {
+	d.nodeNameMu.RLock()
+	name := d.meta.Name
+	d.nodeNameMu.RUnlock()
+	return name
+}
+
+// SetNodeName walks d's DialerUnwrapper chain and propagates name to any
+// wrapped ECMP node dialer and its already-registered target pools.
+func SetNodeName(d netproxy.Dialer, name string) {
+	if d == nil || name == "" {
+		return
+	}
+	for depth := 0; depth < 16 && d != nil; depth++ {
+		if nd, ok := d.(*nodeDialer); ok {
+			nd.nodeNameMu.Lock()
+			if nd.meta.Name == "" {
+				nd.meta.Name = name
+			}
+			nd.nodeNameMu.Unlock()
+
+			nd.keysMu.Lock()
+			keys := make([]TargetKey, 0, len(nd.keys))
+			for k := range nd.keys {
+				keys = append(keys, k)
+			}
+			nd.keysMu.Unlock()
+			for _, k := range keys {
+				nd.mgr.UpdateNodeName(k, name)
+			}
+		}
+		unwrapper, ok := d.(netproxy.DialerUnwrapper)
+		if !ok {
+			return
+		}
+		d = unwrapper.UnwrapDialer()
 	}
 }
 
@@ -127,7 +167,7 @@ func (d *nodeDialer) DialContext(ctx context.Context, network, addr string) (net
 	}
 	d.rememberKey(key)
 
-	cand, lease, acquired := d.mgr.Acquire(key, d.meta.Name, spec)
+	cand, lease, acquired := d.mgr.Acquire(key, d.currentNodeName(), spec)
 	if !acquired {
 		return d.base.DialContext(ctx, network, addr)
 	}

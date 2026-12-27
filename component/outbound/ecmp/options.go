@@ -22,7 +22,7 @@ const (
 	defaultConfirmRepeats      = 2
 	defaultConfirmDelay        = 500 * time.Millisecond
 	defaultMinGain             = 2 * time.Millisecond
-	defaultMinGainRatio        = 0.05
+	defaultMinGainRatio        = 0.025
 	defaultInactiveBackoff     = 45 * time.Minute
 	defaultTCPPoolTarget       = 24
 	defaultTCPPoolMax          = 32
@@ -39,7 +39,7 @@ const (
 	defaultMaxConcurrentProbes = 2
 	defaultStaleRTTThreshold   = 500 * time.Millisecond
 	defaultToleranceAbs        = 2 * time.Millisecond
-	defaultToleranceRatio      = 0.05
+	defaultToleranceRatio      = 0.02
 	defaultEvictAbs            = 5 * time.Millisecond
 	defaultEvictRatio          = 1.35
 	defaultRouteCacheTTL       = 10 * time.Second
