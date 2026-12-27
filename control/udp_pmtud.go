@@ -23,8 +23,10 @@ const (
 	icmp4FragNeededCode = 4
 	icmp6PacketTooBig   = 2
 
-	udpPmtudMinIPv4MTU   = 576
-	udpPmtudMinIPv6MTU   = 1280
+	// Never advertise a synthetic ICMP PTB below 1280 bytes: that poisons
+	// downstream IP route caches and breaks RFC 9000 / 1252B QUIC Initial
+	// handshakes while proxy fragmentation can carry the packet cleanly.
+	udpPmtudMinSafeMTU   = 1280
 	udpPmtudMaxMTU       = 1500
 	udpPmtudHintInterval = 10 * time.Second
 	udpPmtudMaxHintsFlow = 6
@@ -87,19 +89,13 @@ func effectiveUDPTunnelMTU(clientAddr netip.Addr, maxUnfragmentedPayload int) ui
 		return 0
 	}
 	addr := clientAddr.Unmap()
+	hdrLen := 40 + 8
 	if addr.Is4() {
-		mtu := maxUnfragmentedPayload + 20 + 8
-		if mtu < udpPmtudMinIPv4MTU {
-			mtu = udpPmtudMinIPv4MTU
-		}
-		if mtu > udpPmtudMaxMTU {
-			mtu = udpPmtudMaxMTU
-		}
-		return uint32(mtu)
+		hdrLen = 20 + 8
 	}
-	mtu := maxUnfragmentedPayload + 40 + 8
-	if mtu < udpPmtudMinIPv6MTU {
-		mtu = udpPmtudMinIPv6MTU
+	mtu := maxUnfragmentedPayload + hdrLen
+	if mtu < udpPmtudMinSafeMTU {
+		return 0
 	}
 	if mtu > udpPmtudMaxMTU {
 		mtu = udpPmtudMaxMTU

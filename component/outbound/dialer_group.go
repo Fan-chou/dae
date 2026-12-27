@@ -160,6 +160,11 @@ type DialerGroup struct {
 	// for each health domain. Flattened AliveDialerSet minima can be unused
 	// siblings inside a fixed/select child and must not steal hysteresis.
 	nestedIncumbent [8]atomic.Pointer[dialer.Dialer]
+
+	fallbackDirectGen       atomic.Uint64
+	degradedDirect          atomic.Bool
+	fallbackDirectRecoverMu sync.Mutex
+	onFallbackDirectRecover func(gen uint64)
 }
 
 type dialerGroupSelectionState struct {
@@ -240,6 +245,7 @@ func NewDialerGroupWithRuntimeOptions(
 		siteSticky:         newSiteStickyTable(),
 		siteStickyUDP:      newSiteStickyTable(),
 	}
+	group.fallbackDirectGen.Store(1)
 	groupWeak := weak.Make(group)
 	notifyKernelDirect := func() {
 		if owner := groupWeak.Value(); owner != nil {
@@ -1116,6 +1122,9 @@ func (g *DialerGroup) republishKernelAlive() {
 		g.userAliveCallback(g.KernelOutboundAlive(nt), nt, false)
 	}
 	g.kernelAliveMu.Unlock()
+	for _, nt := range standardSelectionNetworkTypes() {
+		g.checkFallbackDirectRecovery(nt)
+	}
 	g.notifyKernelAliveDependentsAll()
 }
 
@@ -1131,7 +1140,83 @@ func (g *DialerGroup) publishLiveKernelAlive(networkType *dialer.NetworkType) {
 	}
 	g.userAliveCallback(g.KernelOutboundAlive(networkType), networkType, false)
 	g.kernelAliveMu.Unlock()
+	g.checkFallbackDirectRecovery(networkType)
 	g.notifyKernelAliveDependents(networkType)
+}
+
+// SetFallbackDirectRecoverCallback registers a callback invoked with the new
+// generation when the group leaves degraded fallback-to-DIRECT state.
+func (g *DialerGroup) SetFallbackDirectRecoverCallback(cb func(gen uint64)) {
+	if g == nil {
+		return
+	}
+	g.fallbackDirectRecoverMu.Lock()
+	g.onFallbackDirectRecover = cb
+	g.fallbackDirectRecoverMu.Unlock()
+}
+
+// hasNonDirectMember reports whether this group includes any proxy leaf other
+// than the builtin DIRECT dialer.
+func (g *DialerGroup) hasNonDirectMember() bool {
+	if g == nil {
+		return false
+	}
+	for _, d := range g.Dialers {
+		if d != nil && !isBuiltinDirectDialer(d) {
+			return true
+		}
+	}
+	for _, m := range g.nestedMembers {
+		if m.dialer != nil && !isBuiltinDirectDialer(m.dialer) {
+			return true
+		}
+		if m.group != nil && m.group.hasNonDirectMember() {
+			return true
+		}
+	}
+	return false
+}
+
+// FallbackDirectLeaseGen returns a non-zero lease generation when selected is
+// a degraded fallback to builtin DIRECT (i.e., the group has proxy members and
+// DIRECT is not the unconditional rank-0 primary). Genuine direct selections
+// return 0 so they are never retired on proxy recovery.
+func (g *DialerGroup) FallbackDirectLeaseGen(selected *dialer.Dialer, networkType *dialer.NetworkType) uint64 {
+	if g == nil || selected == nil || !isBuiltinDirectDialer(selected) {
+		return 0
+	}
+	if !g.hasNonDirectMember() {
+		return 0
+	}
+	if g.fallbackDirectIsUnconditionalPrimary(selected, networkType) {
+		return 0
+	}
+	g.degradedDirect.Store(true)
+	gen := g.fallbackDirectGen.Load()
+	if gen == 0 {
+		gen = 1
+		g.fallbackDirectGen.CompareAndSwap(0, 1)
+	}
+	return gen
+}
+
+func (g *DialerGroup) checkFallbackDirectRecovery(networkType *dialer.NetworkType) {
+	if g == nil || networkType == nil || !g.degradedDirect.Load() {
+		return
+	}
+	if !g.hasAdmittedNonDirectLeaf(networkType) {
+		return
+	}
+	if !g.degradedDirect.CompareAndSwap(true, false) {
+		return
+	}
+	newGen := g.fallbackDirectGen.Add(1)
+	g.fallbackDirectRecoverMu.Lock()
+	cb := g.onFallbackDirectRecover
+	g.fallbackDirectRecoverMu.Unlock()
+	if cb != nil {
+		cb(newGen)
+	}
 }
 
 func (g *DialerGroup) addKernelAliveDependent(parent *DialerGroup) {

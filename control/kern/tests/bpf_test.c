@@ -719,7 +719,7 @@ int testsetup_tcp_non_syn_mark_restore(struct __sk_buff *skb)
 SEC("tc/check/tcp_non_syn_mark_restore")
 int testcheck_tcp_non_syn_mark_restore(struct __sk_buff *skb)
 {
-	return check_status_and_mark(skb, TC_ACT_OK, TPROXY_MARK);
+	return check_status_and_mark(skb, DAE_TC_CONTINUE, TPROXY_MARK);
 }
 
 SEC("tc/pktgen/tcp_non_syn_cached_proxy_redirect")
@@ -782,7 +782,7 @@ int testsetup_tcp_non_syn_stateless_passthrough(struct __sk_buff *skb)
 SEC("tc/check/tcp_non_syn_stateless_passthrough")
 int testcheck_tcp_non_syn_stateless_passthrough(struct __sk_buff *skb)
 {
-	return check_status_and_mark(skb, TC_ACT_OK, 0);
+	return check_status_and_mark(skb, DAE_TC_CONTINUE, 0);
 }
 
 SEC("tc/pktgen/wan_egress_tcp_non_syn_cached_proxy_redirect")
@@ -1255,7 +1255,7 @@ SEC("tc/check/lan_udp_kernel_direct_group_skips_userspace")
 int testcheck_lan_udp_kernel_direct_group_skips_userspace(
 	struct __sk_buff *skb)
 {
-	return check_status_and_mark(skb, TC_ACT_OK, 0);
+	return check_status_and_mark(skb, DAE_TC_CONTINUE, 0);
 }
 
 SEC("tc/pktgen/lan_udp_kernel_direct_group_keeps_dns_userspace")
@@ -1633,7 +1633,7 @@ int testcheck_sip_must_direct_domain_ambiguous(struct __sk_buff *skb)
 	struct conn_state *conn_state;
 
 	// Kernel direct does not publish routing_handoff; conn_state is enough.
-	if (check_tcp_conn_state_ipv4_tcp(skb, TC_ACT_OK,
+	if (check_tcp_conn_state_ipv4_tcp(skb, DAE_TC_CONTINUE,
 					  IPV4(192,168,124,222),
 					  IPV4(198,51,100,20), 19233, 80,
 					  OUTBOUND_DIRECT, 0, true))
@@ -1916,7 +1916,7 @@ int testsetup_lan_ingress_udp_non_initial_fragment_passthrough(struct __sk_buff 
 SEC("tc/check/lan_ingress_udp_non_initial_fragment_passthrough")
 int testcheck_lan_ingress_udp_non_initial_fragment_passthrough(struct __sk_buff *skb)
 {
-	return check_status_and_mark(skb, TC_ACT_OK, 0);
+	return check_status_and_mark(skb, DAE_TC_CONTINUE, 0);
 }
 
 SEC("tc/pktgen/wan_egress_udp_non_initial_fragment_passthrough")
@@ -3162,7 +3162,8 @@ int testsetup_egress_proof_tcp_new_direct(struct __sk_buff *skb)
 SEC("tc/check/egress_proof_tcp_new_direct")
 int testcheck_egress_proof_tcp_new_direct(struct __sk_buff *skb)
 {
-	return check_status_and_mark(skb, TC_ACT_OK, EGRESS_PROOF_TEST_MARK);
+	return check_status_and_mark(skb, DAE_TC_CONTINUE,
+				     EGRESS_PROOF_TEST_MARK);
 }
 
 SEC("tc/pktgen/egress_proof_tcp_cached_direct_keeps_route_mark")
@@ -3190,7 +3191,7 @@ SEC("tc/check/egress_proof_tcp_cached_direct_keeps_route_mark")
 int testcheck_egress_proof_tcp_cached_direct_keeps_route_mark(
 	struct __sk_buff *skb)
 {
-	return check_status_and_mark(skb, TC_ACT_OK,
+	return check_status_and_mark(skb, DAE_TC_CONTINUE,
 				     0x1234 | EGRESS_PROOF_TEST_MARK);
 }
 
@@ -3211,7 +3212,8 @@ int testsetup_egress_proof_udp_new_direct(struct __sk_buff *skb)
 SEC("tc/check/egress_proof_udp_new_direct")
 int testcheck_egress_proof_udp_new_direct(struct __sk_buff *skb)
 {
-	return check_status_and_mark(skb, TC_ACT_OK, EGRESS_PROOF_TEST_MARK);
+	return check_status_and_mark(skb, DAE_TC_CONTINUE,
+				     EGRESS_PROOF_TEST_MARK);
 }
 
 SEC("tc/pktgen/egress_proof_udp_wan_ingress_replay")
@@ -3236,7 +3238,8 @@ int testsetup_egress_proof_udp_wan_ingress_replay(struct __sk_buff *skb)
 SEC("tc/check/egress_proof_udp_wan_ingress_replay")
 int testcheck_egress_proof_udp_wan_ingress_replay(struct __sk_buff *skb)
 {
-	return check_status_and_mark(skb, TC_ACT_OK, EGRESS_PROOF_TEST_MARK);
+	return check_status_and_mark(skb, DAE_TC_CONTINUE,
+				     EGRESS_PROOF_TEST_MARK);
 }
 
 SEC("tc/pktgen/egress_proof_tcp_proxy_no_proof")
@@ -3280,7 +3283,7 @@ SEC("tc/check/egress_proof_tcp_stateless_passthrough_no_proof")
 int testcheck_egress_proof_tcp_stateless_passthrough_no_proof(
 	struct __sk_buff *skb)
 {
-	return check_status_and_mark(skb, TC_ACT_OK, 0);
+	return check_status_and_mark(skb, DAE_TC_CONTINUE, 0);
 }
 
 SEC("tc/pktgen/egress_proof_stale_bit_cleared_on_passthrough")
@@ -3309,7 +3312,7 @@ SEC("tc/check/egress_proof_stale_bit_cleared_on_passthrough")
 int testcheck_egress_proof_stale_bit_cleared_on_passthrough(
 	struct __sk_buff *skb)
 {
-	return check_status_and_mark(skb, TC_ACT_OK, 0);
+	return check_status_and_mark(skb, DAE_TC_CONTINUE, 0);
 }
 
 static __always_inline int
@@ -3853,7 +3856,7 @@ SEC("tc/check/lan_ingress_tcp_closing_syn_reuse_rebuilds")
 int testcheck_lan_ingress_tcp_closing_syn_reuse_rebuilds(
 	struct __sk_buff *skb)
 {
-	return check_status_and_mark(skb, TC_ACT_OK, 0);
+	return check_status_and_mark(skb, DAE_TC_CONTINUE, 0);
 }
 
 SEC("tc/pktgen/wan_egress_tcp_closing_syn_reuse_rebuilds")
@@ -3933,4 +3936,64 @@ int testcheck_tcp_closing_future_last_seen_not_expired(
 	struct __sk_buff *skb)
 {
 	return check_redirect_non_syn_tcp(skb);
+}
+
+SEC("tc/pktgen/crash_failsafe_direct_continues")
+int testpktgen_crash_failsafe_direct_continues(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192,168,40,1), IPV4(8,8,8,8), 41040, 443);
+}
+
+SEC("tc/setup/crash_failsafe_direct_continues")
+int testsetup_crash_failsafe_direct_continues(struct __sk_buff *skb)
+{
+	struct crash_failsafe_state st = {
+		.active_tgid = 1234,
+		.policy = CRASH_FAILSAFE_DIRECT,
+		.armed = 1,
+		.triggered = 1,
+	};
+	struct crash_failsafe_state zero_st = {};
+	int ret;
+
+	bpf_map_update_elem(&crash_failsafe_map, &zero_key, &st, BPF_ANY);
+	ret = do_tproxy_lan_ingress(skb, ETH_HLEN);
+	bpf_map_update_elem(&crash_failsafe_map, &zero_key, &zero_st, BPF_ANY);
+	return ret;
+}
+
+SEC("tc/check/crash_failsafe_direct_continues")
+int testcheck_crash_failsafe_direct_continues(struct __sk_buff *skb)
+{
+	return check_status_and_mark(skb, DAE_TC_CONTINUE, 0);
+}
+
+SEC("tc/pktgen/crash_failsafe_block_drops")
+int testpktgen_crash_failsafe_block_drops(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192,168,40,2), IPV4(8,8,8,8), 41041, 443);
+}
+
+SEC("tc/setup/crash_failsafe_block_drops")
+int testsetup_crash_failsafe_block_drops(struct __sk_buff *skb)
+{
+	struct crash_failsafe_state st = {
+		.active_tgid = 1234,
+		.policy = CRASH_FAILSAFE_BLOCK,
+		.armed = 1,
+		.triggered = 1,
+	};
+	struct crash_failsafe_state zero_st = {};
+	int ret;
+
+	bpf_map_update_elem(&crash_failsafe_map, &zero_key, &st, BPF_ANY);
+	ret = do_tproxy_lan_ingress(skb, ETH_HLEN);
+	bpf_map_update_elem(&crash_failsafe_map, &zero_key, &zero_st, BPF_ANY);
+	return ret;
+}
+
+SEC("tc/check/crash_failsafe_block_drops")
+int testcheck_crash_failsafe_block_drops(struct __sk_buff *skb)
+{
+	return check_status_and_mark(skb, TC_ACT_SHOT, 0);
 }

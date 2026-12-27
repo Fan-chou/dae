@@ -262,6 +262,7 @@ func newControlPlaneWithMode(ctx context.Context, log *logrus.Logger, bpf any, d
 			log.WithError(loadErr).Warn("Ignoring invalid Mihomo group selection state")
 		}
 		ctx = control.WithGroupSelectionStore(ctx, selectionStore)
+		ctx = control.WithDomainRegistryBaseDir(ctx, filepath.Dir(cfgFile))
 	}
 	ctx = withProcessFakeIPStore(ctx, conf)
 	processUDPCrossFamilyMu.Lock()

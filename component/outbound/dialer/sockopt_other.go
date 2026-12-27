@@ -15,4 +15,6 @@ import (
 // Never silently downgrade a transparent listener to an ordinary socket.
 func TproxyControl(syscall.RawConn) error { return errors.ErrUnsupported }
 
+func UDPTproxyControl(syscall.RawConn) error { return errors.ErrUnsupported }
+
 func TransparentControl(syscall.RawConn) error { return errors.ErrUnsupported }

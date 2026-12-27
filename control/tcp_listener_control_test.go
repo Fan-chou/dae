@@ -95,6 +95,12 @@ func TestUDPIPv4FallbackHasNoTCPOptions(t *testing.T) {
 	}
 	defer conn.Close()
 	udp := conn.(*net.UDPConn)
+	if ingressSocketOpt(t, udp, unix.SOL_SOCKET, unix.SO_REUSEADDR) != 1 {
+		t.Fatal("lost SO_REUSEADDR")
+	}
+	if ingressSocketOpt(t, udp, unix.SOL_SOCKET, unix.SO_REUSEPORT) != 0 {
+		t.Fatal("UDP TPROXY fallback must not enable SO_REUSEPORT")
+	}
 	if ingressSocketOpt(t, udp, unix.IPPROTO_IP, unix.IP_TRANSPARENT) != 1 {
 		t.Fatal("lost transparent UDP")
 	}
@@ -114,5 +120,36 @@ func TestUDPIPv4FallbackHasNoTCPOptions(t *testing.T) {
 	n, _, err := conn.ReadFrom(b[:])
 	if err != nil || string(b[:n]) != "udp-fallback" {
 		t.Fatalf("UDP fallback data = %q, %v", b[:n], err)
+	}
+}
+
+func TestUDPDualStackControlDisablesReusePort(t *testing.T) {
+	lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error { return udpDualStackListenControl(raw) }}
+	conn, err := lc.ListenPacket(context.Background(), "udp6", "[::]:0")
+	if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+		t.Skipf("TPROXY requires privilege: %v", err)
+	}
+	if errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EADDRNOTAVAIL) {
+		t.Skip("IPv6 unavailable")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	udp := conn.(*net.UDPConn)
+	if ingressSocketOpt(t, udp, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY) != 0 {
+		t.Fatal("expected dual-stack IPV6_V6ONLY=0")
+	}
+	if ingressSocketOpt(t, udp, unix.SOL_SOCKET, unix.SO_REUSEADDR) != 1 {
+		t.Fatal("lost SO_REUSEADDR")
+	}
+	if ingressSocketOpt(t, udp, unix.SOL_SOCKET, unix.SO_REUSEPORT) != 0 {
+		t.Fatal("UDP dual-stack TPROXY listener must not enable SO_REUSEPORT")
+	}
+	if ingressSocketOpt(t, udp, unix.IPPROTO_IPV6, unix.IPV6_TRANSPARENT) != 1 {
+		t.Fatal("lost IPV6_TRANSPARENT")
+	}
+	if ingressSocketOpt(t, udp, unix.IPPROTO_IPV6, unix.IPV6_RECVORIGDSTADDR) != 1 {
+		t.Fatal("lost IPV6_RECVORIGDSTADDR")
 	}
 }

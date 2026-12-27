@@ -1,9 +1,7 @@
-github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261221102500-ade14c5fc8f6 h1:gr8kXY19NUSdfZnygDJcLb0phUP/ArWPs+hqPEkAf9M=
-github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261221102500-ade14c5fc8f6/go.mod h1:ufN2XvQQaTEY0V2BtybtVScBBnyxS0y/egDJO3d06i0=
-github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261227012319-6b91032f5c0f h1:qz0qpkauMmDdEn9990IyVEdOPJ8iPjCUUMyWFwX1ouM=
-github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261227012319-6b91032f5c0f/go.mod h1:ufN2XvQQaTEY0V2BtybtVScBBnyxS0y/egDJO3d06i0=
-github.com/Fan-chou/quic-go v0.0.0-20261221094653-7921944c5bdf h1:R64VvhW1detrtCUew6vNfBb2Q8P9YM09EdVwUHaB2l4=
-github.com/Fan-chou/quic-go v0.0.0-20261221094653-7921944c5bdf/go.mod h1:SQhVTKPkAs94Gq2i/129OGfYy/X/j/6O7UHFc020PD8=
+github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261227061424-9da168fd3956 h1:dlyoE9Ks3/qwBe6DowKHFN5ej8b1R7GTV7sQOn6D8BA=
+github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261227061424-9da168fd3956/go.mod h1:RzkT1zM/FBrE57H2Jan8qhxstYmoA9CPeEBQqJBhm/k=
+github.com/Fan-chou/quic-go v0.0.0-20261227061036-f556cbc53335 h1:ZFMCu43UeJy+7asRsdDZCnaUOARcFZZRUAjodVBOn+U=
+github.com/Fan-chou/quic-go v0.0.0-20261227061036-f556cbc53335/go.mod h1:SQhVTKPkAs94Gq2i/129OGfYy/X/j/6O7UHFc020PD8=
 github.com/Masterminds/semver/v3 v3.4.0 h1:Zog+i5UMtVoCU8oKka5P7i9q9HgrJeGzI9SA1Xbatp0=
 github.com/Masterminds/semver/v3 v3.4.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
 github.com/adrg/xdg v0.5.3 h1:xRnxJXne7+oWDatRhR1JLnvuccuIeCoBu2rtuLqQB78=

@@ -10,7 +10,9 @@ import (
 )
 
 func TestTransparentSocketsUnsupported(t *testing.T) {
-	if !errors.Is(TproxyControl(nil), errors.ErrUnsupported) || !errors.Is(TransparentControl(nil), errors.ErrUnsupported) {
+	if !errors.Is(TproxyControl(nil), errors.ErrUnsupported) ||
+		!errors.Is(UDPTproxyControl(nil), errors.ErrUnsupported) ||
+		!errors.Is(TransparentControl(nil), errors.ErrUnsupported) {
 		t.Fatal("transparent socket options require Linux")
 	}
 }

@@ -42,6 +42,14 @@ type bpfDaeParam struct {
 	DirectProofMark      uint32 // fwmark bit OR'd into skb->mark on final-direct LAN packets (0=off)
 }
 
+type bpfCrashFailsafeState struct {
+	_          structs.HostLayout
+	ActiveTgid uint32
+	Policy     uint32
+	Armed      uint32
+	Triggered  uint32
+}
+
 type bpfDomainRouting struct {
 	_         structs.HostLayout
 	Bitmap    [32]uint32
@@ -241,6 +249,7 @@ type bpfSpecs struct {
 
 type bpfProgramSpecs struct {
 	TproxyTcpListener           *ebpf.ProgramSpec `ebpf:"tproxy_tcp_listener"`
+	TproxySchedProcessExit      *ebpf.ProgramSpec `ebpf:"tproxy_sched_process_exit"`
 	TproxyDae0Ingress           *ebpf.ProgramSpec `ebpf:"tproxy_dae0_ingress"`
 	TproxyDae0peerIngress       *ebpf.ProgramSpec `ebpf:"tproxy_dae0peer_ingress"`
 	TproxyLanEgressL2           *ebpf.ProgramSpec `ebpf:"tproxy_lan_egress_l2"`
@@ -272,6 +281,7 @@ type bpfMapSpecs struct {
 	BpfStatsMap              *ebpf.MapSpec `ebpf:"bpf_stats_map"`
 	ConntrackArgsMap         *ebpf.MapSpec `ebpf:"conntrack_args_map"`
 	CookiePidMap             *ebpf.MapSpec `ebpf:"cookie_pid_map"`
+	CrashFailsafeMap         *ebpf.MapSpec `ebpf:"crash_failsafe_map"`
 	DaeIfindexMap            *ebpf.MapSpec `ebpf:"dae_ifindex_map"`
 	DomainRoutingMap         *ebpf.MapSpec `ebpf:"domain_routing_map"`
 	EventRingbuf             *ebpf.MapSpec `ebpf:"event_ringbuf"`
@@ -327,6 +337,7 @@ type bpfMaps struct {
 	BpfStatsMap              *ebpf.Map `ebpf:"bpf_stats_map"`
 	ConntrackArgsMap         *ebpf.Map `ebpf:"conntrack_args_map"`
 	CookiePidMap             *ebpf.Map `ebpf:"cookie_pid_map"`
+	CrashFailsafeMap         *ebpf.Map `ebpf:"crash_failsafe_map"`
 	DaeIfindexMap            *ebpf.Map `ebpf:"dae_ifindex_map"`
 	DomainRoutingMap         *ebpf.Map `ebpf:"domain_routing_map"`
 	EventRingbuf             *ebpf.Map `ebpf:"event_ringbuf"`
@@ -365,6 +376,7 @@ func (m *bpfMaps) Close() error {
 		m.BpfStatsMap,
 		m.ConntrackArgsMap,
 		m.CookiePidMap,
+		m.CrashFailsafeMap,
 		m.DaeIfindexMap,
 		m.DomainRoutingMap,
 		m.EventRingbuf,
@@ -404,6 +416,7 @@ type bpfVariables struct {
 
 type bpfPrograms struct {
 	TproxyTcpListener           *ebpf.Program `ebpf:"tproxy_tcp_listener"`
+	TproxySchedProcessExit      *ebpf.Program `ebpf:"tproxy_sched_process_exit"`
 	TproxyDae0Ingress           *ebpf.Program `ebpf:"tproxy_dae0_ingress"`
 	TproxyDae0peerIngress       *ebpf.Program `ebpf:"tproxy_dae0peer_ingress"`
 	TproxyLanEgressL2           *ebpf.Program `ebpf:"tproxy_lan_egress_l2"`
@@ -432,6 +445,7 @@ type bpfPrograms struct {
 func (p *bpfPrograms) Close() error {
 	return _BpfClose(
 		p.TproxyTcpListener,
+		p.TproxySchedProcessExit,
 		p.TproxyDae0Ingress,
 		p.TproxyDae0peerIngress,
 		p.TproxyLanEgressL2,

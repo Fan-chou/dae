@@ -130,10 +130,11 @@ func tcpOffloadAccountABICompatible(fn *btf.Func, nargs int) bool {
 }
 
 func resolveTCPOffloadAccountHook() (tcpOffloadAccountHook, error) {
-	spec, err := btf.LoadKernelSpec()
+	spec, err := sharedBPFSpecCache.kernelBTF()
 	if err != nil {
 		return tcpOffloadAccountHook{}, fmt.Errorf("load accounting BTF: %w", err)
 	}
+	defer sharedBPFSpecCache.flushNow()
 	symbols, err := os.Open("/proc/kallsyms")
 	if err != nil {
 		return tcpOffloadAccountHook{}, fmt.Errorf("open accounting symbols: %w", err)

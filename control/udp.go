@@ -220,8 +220,10 @@ type DialOption struct {
 	// creation; it can differ from a sniffed domain.
 	FakeIPName     string
 	FakeIPStore    *FakeIPStore
-	RuleMatchIndex uint16
-	Rule           *RoutingRuleMeta
+	RuleMatchIndex   uint16
+	Rule             *RoutingRuleMeta
+	FallbackGroup    string
+	FallbackLeaseGen uint64
 }
 
 // dnsFastPathPermitted reports whether port-53 traffic may be absorbed into
@@ -347,13 +349,15 @@ func sendPktWithReplyObservation(log *logrus.Logger, data []byte, from netip.Add
 	// Try cached socket first (for Symmetric NAT sessions)
 	if slot != nil {
 		if cached := slot.Load(); cached != nil {
-			if cached.soMark != soMark {
+			if cached.soMark != soMark || cached.bindAddr != bindAddr {
 				slot.CompareAndSwap(cached, nil)
 				if debugEnabled {
 					log.WithFields(logrus.Fields{
 						"cached_mark": cached.soMark,
 						"reply_mark":  soMark,
-					}).Debug("sendPkt: discarded cached socket with mismatched mark")
+						"cached_bind": cached.bindAddr.String(),
+						"reply_bind":  bindAddr.String(),
+					}).Debug("sendPkt: discarded cached socket with mismatched mark or bind address")
 				}
 			} else {
 				ue.observeReplyStage(udpReplySocketWrite)
@@ -1262,6 +1266,12 @@ getNew:
 					option.Binding = newUdpFlowBinding(c.PolicyEpoch(), res.OutboundIndex, res.Mark, res.Must, option)
 					option.Binding.Mac = routingResult.Mac
 					option.Binding.Process = pnameString(routingResult.Pname)
+					if res.Outbound != nil && res.Dialer != nil {
+						if leaseGen := res.Outbound.FallbackDirectLeaseGen(res.Dialer, res.SelectionNetworkTypeObj); leaseGen > 0 {
+							option.FallbackGroup = res.Outbound.Name
+							option.FallbackLeaseGen = leaseGen
+						}
+					}
 					return option, nil
 				}
 			}(domain, excludedDialer),

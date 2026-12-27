@@ -379,6 +379,11 @@ func (c *ControlPlane) prepareConnWithRoutingResultOwned(
 		return nil, fmt.Errorf("adopt TCP flow runtime: %w", err)
 	}
 	prepared.flow = flow
+	if res != nil && res.Outbound != nil && res.Dialer != nil {
+		if leaseGen := res.Outbound.FallbackDirectLeaseGen(res.Dialer, res.SelectionNetworkTypeObj); leaseGen > 0 {
+			flow.setFallbackDirectLease(res.Outbound.Name, leaseGen)
+		}
+	}
 	prepared.right = c.maybeWrapTLSReplay(flow, rConn, dialParam, res, tlsPrecheckNonTLS)
 	task = prepared
 	return task, nil

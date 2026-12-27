@@ -114,7 +114,7 @@ func TestControlPlaneMarkIPv6AHAndLanIngressUDP(t *testing.T) {
 		}
 		copy(data[14+16:14+20], local.AsSlice())
 		status, _, _, err = runBpfProgram(obj.TestLanIngressUdpHostListener, data, ctx)
-		if err != nil || status != 0 {
+		if err != nil || status != ^uint32(0) {
 			t.Fatalf("local UDP listener was not passed through: status=%d err=%v", status, err)
 		}
 	})

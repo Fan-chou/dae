@@ -18,5 +18,5 @@ func tcpIngressListenControl(c syscall.RawConn, mss int) error {
 }
 
 func udpIPv4ListenControl(c syscall.RawConn) error {
-	return dialer.TproxyControl(c)
+	return dialer.UDPTproxyControl(c)
 }

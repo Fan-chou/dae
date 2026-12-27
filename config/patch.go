@@ -23,6 +23,8 @@ var patches = []patch{
 	patchQuality,
 	patchUDPReplyDrought,
 	patchEcmp,
+	patchCrashFailsafePolicy,
+	patchDomainRegistryPath,
 	patchCheckInterval,
 	patchTcpCheckHttpMethod,
 	patchEmptyDns,
@@ -96,5 +98,36 @@ func patchMustOutbound(params *Config) error {
 		})
 		params.Routing.Fallback = f
 	}
+	return nil
+}
+
+func patchCrashFailsafePolicy(params *Config) error {
+	p := strings.ToLower(strings.TrimSpace(params.Global.CrashFailsafePolicy))
+	switch p {
+	case "", "direct":
+		params.Global.CrashFailsafePolicy = "direct"
+		return nil
+	case "block":
+		params.Global.CrashFailsafePolicy = "block"
+		return nil
+	default:
+		return fmt.Errorf("invalid crash_failsafe_policy %q: must be \"direct\" or \"block\"", params.Global.CrashFailsafePolicy)
+	}
+}
+
+func patchDomainRegistryPath(params *Config) error {
+	trimmed := strings.TrimSpace(params.Dns.DomainRegistryPath)
+	if trimmed == "" {
+		params.Dns.DomainRegistryPath = ""
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "..") {
+		return fmt.Errorf("invalid domain_registry_path %q: must be a relative path under persist.d/", trimmed)
+	}
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	if !strings.HasPrefix(normalized, "persist.d/") || len(normalized) == len("persist.d/") {
+		return fmt.Errorf("invalid domain_registry_path %q: must reside under persist.d/", trimmed)
+	}
+	params.Dns.DomainRegistryPath = normalized
 	return nil
 }

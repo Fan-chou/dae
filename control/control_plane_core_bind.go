@@ -55,7 +55,7 @@ func getIfParamsFromLink(link netlink.Link) (ifParams bpfIfParams, err error) {
 func (c *controlPlaneCore) linkHdrLen(link netlink.Link) uint32 {
 	var linkHdrLen uint32
 	switch link.Attrs().EncapType {
-	case "none", "ipip", "ppp", "tun":
+	case "none", "ipip", "ppp", "tun", "rawip", "unknown519":
 		linkHdrLen = consts.LinkHdrLen_None
 	case "ether":
 		linkHdrLen = consts.LinkHdrLen_Ethernet
@@ -610,10 +610,11 @@ func (c *controlPlaneCore) bindDaens() (err error) {
 	bpf := c.bpf.Load()
 	daens := GetDaeNetns()
 
-	// Install TCP socket lookup before admitting redirected SYNs.
+	// Install TCP/UDP socket lookup before admitting redirected packets.
 	if err = c.bindTCPListenerLookup(daens, bpf); err != nil {
 		return err
 	}
+	c.bindCrashFailsafeHook(bpf)
 
 	// tproxy_dae0peer_ingress@eth0 at dae netns
 	// Best effort: qdisc may already exist and tx queue tuning is non-critical.

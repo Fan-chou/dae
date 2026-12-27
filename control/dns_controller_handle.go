@@ -264,7 +264,11 @@ func (c *DnsController) HandleWithResponseWriter_(ctx context.Context, dnsMessag
 		// Optimization: Try to get pre-packed response from cache after singleflight.
 		// This avoids another Pack() call which is common in high-concurrency scenarios.
 		if responseCacheKey != "" {
-			if resp, _ := c.LookupDnsRespCache_(dnsMessage, responseCacheKey, false); resp != nil {
+			if resp, needRefresh := c.LookupDnsRespCache_(dnsMessage, responseCacheKey, false); resp != nil {
+				c.captureDNSCache(resp, req, needRefresh)
+				if needRefresh {
+					go c.backgroundRefresh(responseCacheKey, dnsMessage, req, upstreamIndex, upstream)
+				}
 				if err = c.writeCachedResponse(resp, dnsMessage.Id, req, responseWriter, dnsMessage); err != nil {
 					return err
 				}

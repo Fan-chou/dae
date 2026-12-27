@@ -89,7 +89,7 @@ require (
 // sliding CRYPTO buffer limits, strict old-key phase checks, flow-control-aware stream scheduling,
 // zero-window DATA_BLOCKED signaling, peer max_datagram_frame_size enforcement, and
 // CongestionControlFactory + detailed congestion/ECN/neutered-packet ackhandler signaling.
-replace github.com/olicesx/quic-go => github.com/Fan-chou/quic-go v0.0.0-20261221094653-7921944c5bdf
+replace github.com/olicesx/quic-go => github.com/Fan-chou/quic-go v0.0.0-20261227061036-f556cbc53335
 
 //replace github.com/cilium/ebpf v0.22.0
 //replace github.com/daeuniverse/dae-config-dist/go/dae_config => /path/to/antlrProjects/dae-config/build/go/dae_config
@@ -98,4 +98,4 @@ replace github.com/olicesx/quic-go => github.com/Fan-chou/quic-go v0.0.0-2026122
 // explicit BBR supply state, opt-in TCP MSS, verified UDP recovery capabilities,
 // Vision/simple-obfs/SS2022/VMess/REALITY/hysteria2 fixes, and the shared
 // pkg/congestion package with adaptive BBRv3 default across QUIC protocols.
-replace github.com/daeuniverse/outbound => github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261227012319-6b91032f5c0f
+replace github.com/daeuniverse/outbound => github.com/Fan-chou/outbound v0.0.0-sticky-ip.0.20261227061424-9da168fd3956

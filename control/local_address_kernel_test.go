@@ -131,18 +131,19 @@ func TestLocalUDPServiceKernel(t *testing.T) {
 				t.Fatal(err)
 			}
 			if got != want {
-				t.Fatalf("LAN action = %d, want %d (0=local/direct, 7=DNS redirect)", got, want)
+				t.Fatalf("LAN action = %d, want %d (^uint32(0)=continue/local/direct, 7=DNS redirect)", got, want)
 			}
 		}()
 	}
+	const tcContinue = ^uint32(0)
 	check("public_ipv4_dns", "119.29.29.29", 7)
 	check("public_ipv6_dns", "2001:4860:4860::8888", 7)
-	check("local_ipv4_service", "192.168.124.223", 0)
-	check("local_ipv6_service", "fd00::223", 0)
+	check("local_ipv4_service", "192.168.124.223", tcContinue)
+	check("local_ipv6_service", "fd00::223", tcContinue)
 	rule.Must = 1
 	update("routing_map", uint32(0), rule)
-	check("must_direct_ipv4", "119.29.29.29", 0)
-	check("must_direct_ipv6", "2001:4860:4860::8888", 0)
+	check("must_direct_ipv4", "119.29.29.29", tcContinue)
+	check("must_direct_ipv6", "2001:4860:4860::8888", tcContinue)
 	rule.Must = 0
 	update("routing_map", uint32(0), rule)
 	// The bug is not specific to DNS: a wildcard listener must not bypass a
@@ -152,8 +153,8 @@ func TestLocalUDPServiceKernel(t *testing.T) {
 	update("routing_map", uint32(0), rule)
 	check("remote_ipv4_udp_block", "119.29.29.29", 2)
 	check("remote_ipv6_udp_block", "2001:4860:4860::8888", 2)
-	check("local_ipv4_udp_service", "192.168.124.223", 0)
-	check("local_ipv6_udp_service", "fd00::223", 0)
+	check("local_ipv4_udp_service", "192.168.124.223", tcContinue)
+	check("local_ipv6_udp_service", "fd00::223", tcContinue)
 	port = 53
 	rule.Outbound = uint8(consts.OutboundDirect)
 	update("routing_map", uint32(0), rule)
@@ -173,7 +174,7 @@ func TestLocalUDPServiceKernel(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitLocalAddressMap(t, bpf.LocalAddrMap, key, true)
-		check("restored_"+ip, addr.IP.String(), 0)
+		check("restored_"+ip, addr.IP.String(), tcContinue)
 	}
 	// Last release joins the writer and clears an ejected object's old state;
 	// reacquiring that same object initializes a fresh authoritative snapshot.
@@ -186,7 +187,7 @@ func TestLocalUDPServiceKernel(t *testing.T) {
 	}
 	defer reacquiredRelease()
 	waitLocalAddressMap(t, bpf.LocalAddrMap, key, true)
-	check("reacquired_local_service", "192.168.124.223", 0)
+	check("reacquired_local_service", "192.168.124.223", tcContinue)
 }
 
 func waitLocalAddressMap(t *testing.T, m *ebpf.Map, key [16]byte, present bool) {

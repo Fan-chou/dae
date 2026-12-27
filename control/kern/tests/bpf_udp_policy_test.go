@@ -68,17 +68,17 @@ func TestLANUDPPolicyReload(t *testing.T) {
 		}
 	}
 	publishUDPFallback(t, obj, 0, 1, consts.OutboundDirect)
-	check(0, consts.OutboundDirect, 0)
+	check(^uint32(0), consts.OutboundDirect, 0)
 	publishUDPFallback(t, obj, 1, 2, consts.OutboundBlock)
 	check(2, consts.OutboundBlock, 1)
 	publishUDPFallback(t, obj, 0, 3, consts.OutboundDirect)
-	check(0, consts.OutboundDirect, 0)
+	check(^uint32(0), consts.OutboundDirect, 0)
 	// No packet while slot 1 is active. The cached slot now matches again.
 	publishUDPFallback(t, obj, 1, 4, consts.OutboundDirect)
 	publishUDPFallback(t, obj, 0, 5, consts.OutboundBlock)
 	check(2, consts.OutboundBlock, 0)
 	publishUDPFallback(t, obj, 1, 6, consts.OutboundDirect)
-	check(0, consts.OutboundDirect, 1)
+	check(^uint32(0), consts.OutboundDirect, 1)
 	publishUDPFallback(t, obj, 0, 7, consts.OutboundUserDefinedMin)
 	check(7, consts.OutboundUserDefinedMin, 0)
 	publishUDPFallback(t, obj, 1, 8, consts.OutboundBlock)
@@ -95,12 +95,12 @@ func BenchmarkLANUDPDirect(b *testing.B) {
 			if err := obj.MacAssocEnabled.Set(flag); err != nil {
 				b.Fatal(err)
 			}
-			if got, _, err := obj.TproxyLanIngressL2.Test(pkt); err != nil || got != 0 {
+			if got, _, err := obj.TproxyLanIngressL2.Test(pkt); err != nil || got != ^uint32(0) {
 				b.Fatalf("warmup %d: %v", got, err)
 			}
 			b.ResetTimer()
 			got, duration, err := obj.TproxyLanIngressL2.Benchmark(pkt, b.N, b.ResetTimer)
-			if err != nil || got != 0 {
+			if err != nil || got != ^uint32(0) {
 				b.Fatalf("run %d: %v", got, err)
 			}
 			b.ReportMetric(float64(duration.Nanoseconds()), "kernel-ns/op")
@@ -130,7 +130,7 @@ func TestUDPReverseHintAdmission(t *testing.T) {
 	if err := obj.UdpReplyHints.Lookup(&key, &stamp); err != nil || stamp == 0 {
 		t.Fatalf("missing UDP hint: %d %v", stamp, err)
 	}
-	if got, _, err := obj.TproxyLanIngressL2.Test(reply); err != nil || got != 0 {
+	if got, _, err := obj.TproxyLanIngressL2.Test(reply); err != nil || got != ^uint32(0) {
 		t.Fatalf("reply action=%d err=%v", got, err)
 	}
 	if err := obj.ConnStateMap.Lookup(&key, &state); err != nil || !state.IsWanIngressDirection {

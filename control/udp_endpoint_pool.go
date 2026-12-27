@@ -302,6 +302,7 @@ type UdpEndpointPool struct {
 	janitorDone         chan struct{}
 	dialerIndex         sync.Map // map[udpEndpointDialerNetworkKey]*udpEndpointDialerBucket
 	dialerEpoch         sync.Map // map[udpEndpointDialerNetworkKey]*atomic.Uint64
+	fallbackLeases      sync.Map // map[*UdpEndpoint]udpFallbackDirectLease
 	transportIndex      sync.Map // map[<-chan struct{}]*udpEndpointTransportBucket
 	transportWatchMu    sync.RWMutex
 }
@@ -511,7 +512,20 @@ func (p *UdpEndpointPool) registerEndpoint(ue *UdpEndpoint) {
 	p.registerTransportEndpoint(ue)
 }
 
+type udpFallbackDirectLease struct {
+	group string
+	gen   uint64
+}
+
+func (p *UdpEndpointPool) setFallbackDirectLease(ue *UdpEndpoint, group string, gen uint64) {
+	if p == nil || ue == nil || group == "" || gen == 0 {
+		return
+	}
+	p.fallbackLeases.Store(ue, udpFallbackDirectLease{group: group, gen: gen})
+}
+
 func (p *UdpEndpointPool) unregisterEndpoint(ue *UdpEndpoint) {
+	p.fallbackLeases.Delete(ue)
 	key, ok := p.endpointDialerNetworkKey(ue)
 	if ok {
 		actual, ok := p.dialerIndex.Load(key)
@@ -613,6 +627,36 @@ func (p *UdpEndpointPool) AbortEndpointsOwnedBy(owner udpConnStateOwner) error {
 		}
 	}
 	return stderrors.Join(errs...)
+}
+
+// RetireFallbackDirectEndpoints closes cached UDP endpoints opened under a
+// degraded fallback-to-DIRECT lease older than minValidGen for groupName.
+// Genuine direct endpoints (no fallback lease) are untouched.
+func (p *UdpEndpointPool) RetireFallbackDirectEndpoints(groupName string, minValidGen uint64) int {
+	if p == nil || groupName == "" || minValidGen == 0 {
+		return 0
+	}
+	var endpoints []*UdpEndpoint
+	p.fallbackLeases.Range(func(k, v any) bool {
+		ue, ok := k.(*UdpEndpoint)
+		lease, lok := v.(udpFallbackDirectLease)
+		if !ok || !lok || lease.gen == 0 || lease.gen >= minValidGen || lease.group != groupName {
+			return true
+		}
+		p.fallbackLeases.Delete(ue)
+		shard := p.shardFor(ue.poolKey)
+		shard.mu.Lock()
+		if cur, exists := shard.pool[ue.poolKey]; exists && cur == ue {
+			p.deleteShardEntryLocked(shard, ue.poolKey)
+		}
+		shard.mu.Unlock()
+		endpoints = append(endpoints, ue)
+		return true
+	})
+	for _, ue := range endpoints {
+		_ = ue.Close()
+	}
+	return len(endpoints)
 }
 
 // Reset clears all cached UDP endpoints.
@@ -890,11 +934,22 @@ dialSuccess:
 		return ue, nil
 	}
 
+	// Register reverse indexes before publishing into the shard map so a
+	// concurrent Reset/Close/Invalidate cannot unregister an endpoint before its
+	// index insertion lands and leave a stale bucket entry behind.
+	if dialOption.FallbackLeaseGen > 0 {
+		p.setFallbackDirectLease(ue, dialOption.FallbackGroup, dialOption.FallbackLeaseGen)
+	}
+	p.registerEndpoint(ue)
 	shard := p.shardFor(key)
 	shard.mu.Lock()
+	if ue.dead.Load() {
+		shard.mu.Unlock()
+		p.unregisterEndpoint(ue)
+		return nil, errUdpEndpointAdmissionClosed
+	}
 	p.setShardEntryLocked(shard, key, ue)
 	shard.mu.Unlock()
-	p.registerEndpoint(ue)
 
 	// Receive UDP messages. Transports that own a packet receiver register
 	// synchronously and reuse the protocol's existing reader; everything else

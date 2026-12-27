@@ -311,8 +311,25 @@ func parseDNSListenerAddrPort(raw string, preferV6 bool) (netip.AddrPort, error)
 
 // dnsHandler implements the dns.Handler interface
 type dnsHandler struct {
-	listener *DNSListener
-	log      *logrus.Logger
+	listener           *DNSListener
+	log                *logrus.Logger
+	lastHandleErrLog   atomic.Int64
+	suppressedErrCount atomic.Uint64
+}
+
+const dnsHandleErrorLogInterval = int64(10 * time.Second)
+
+func (h *dnsHandler) allowHandleErrorLog(nowNano int64) (bool, uint64) {
+	last := h.lastHandleErrLog.Load()
+	if last != 0 && nowNano-last < dnsHandleErrorLogInterval {
+		h.suppressedErrCount.Add(1)
+		return false, 0
+	}
+	if !h.lastHandleErrLog.CompareAndSwap(last, nowNano) {
+		h.suppressedErrCount.Add(1)
+		return false, 0
+	}
+	return true, h.suppressedErrCount.Swap(0)
 }
 
 func isDNSClientWriteGoneError(err error) bool {
@@ -417,8 +434,10 @@ func (h *dnsHandler) ServeDNS(w dnsmessage.ResponseWriter, r *dnsmessage.Msg) {
 	clientIPPort = netip.AddrPortFrom(clientIP, uint16(port))
 	preferV6 := clientIP.Is6() && !clientIP.Is4In6()
 	listenerAddr := ":53"
-	if controller != nil && controller.dnsListener != nil && controller.dnsListener.Addr() != "" {
-		listenerAddr = controller.dnsListener.Addr()
+	if controller != nil {
+		if addr := controller.DNSListenerAddr(); addr != "" {
+			listenerAddr = addr
+		}
 	}
 	realDst, err := parseDNSListenerAddrPort(listenerAddr, preferV6)
 	if err != nil {
@@ -470,8 +489,12 @@ func (h *dnsHandler) ServeDNS(w dnsmessage.ResponseWriter, r *dnsmessage.Msg) {
 		}
 		if isDNSTimeoutError(err) {
 			h.log.WithError(err).Debug("DNS request handling timed out")
-		} else {
-			h.log.WithError(err).Error("Failed to handle DNS request")
+		} else if allowed, suppressed := h.allowHandleErrorLog(time.Now().UnixNano()); allowed {
+			entry := h.log.WithError(err)
+			if suppressed > 0 {
+				entry = entry.WithField("suppressed", suppressed)
+			}
+			entry.Error("Failed to handle DNS request")
 		}
 		// Send error response
 		m := new(dnsmessage.Msg)

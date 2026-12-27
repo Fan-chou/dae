@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TproxyControl(c syscall.RawConn) error {
+func tproxyControl(c syscall.RawConn, reusePort bool) error {
 	var sockOptErr error
 	controlErr := c.Control(func(fd uintptr) {
 		// - https://www.kernel.org/doc/Documentation/networking/tproxy.txt
@@ -26,9 +26,11 @@ func TproxyControl(c syscall.RawConn) error {
 			return
 		}
 
-		if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
-			sockOptErr = fmt.Errorf("error setting SO_REUSEPORT socket option: %w", err)
-			return
+		if reusePort {
+			if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
+				sockOptErr = fmt.Errorf("error setting SO_REUSEPORT socket option: %w", err)
+				return
+			}
 		}
 
 		e4 := unix.SetsockoptInt(int(fd), syscall.SOL_IP, unix.IP_RECVORIGDSTADDR, 1)
@@ -44,6 +46,17 @@ func TproxyControl(c syscall.RawConn) error {
 		return fmt.Errorf("error invoking socket control function: %w", controlErr)
 	}
 	return sockOptErr
+}
+
+func TproxyControl(c syscall.RawConn) error {
+	return tproxyControl(c, true)
+}
+
+// UDPTproxyControl configures a transparent UDP listener without SO_REUSEPORT
+// so TC bpf_sk_assign succeeds on Linux 6.1+ while bypassing bound AnyfromPool
+// sockets inside daens and preserving dual-stack IPv4/IPv6 delivery.
+func UDPTproxyControl(c syscall.RawConn) error {
+	return tproxyControl(c, false)
 }
 
 func setTransparentSocketOptions(fd int) error {

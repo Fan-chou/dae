@@ -77,12 +77,27 @@ func TestEffectiveUDPTunnelMTUClamping(t *testing.T) {
 	if got := effectiveUDPTunnelMTU(v4, 1350); got != 1378 {
 		t.Fatalf("v4 mtu = %d, want 1378", got)
 	}
-	if got := effectiveUDPTunnelMTU(v4, 200); got != udpPmtudMinIPv4MTU {
-		t.Fatalf("v4 clamped mtu = %d, want %d", got, udpPmtudMinIPv4MTU)
+	if got := effectiveUDPTunnelMTU(v4, 1252); got != udpPmtudMinSafeMTU {
+		t.Fatalf("v4 exact boundary mtu = %d, want %d", got, udpPmtudMinSafeMTU)
+	}
+	if got := effectiveUDPTunnelMTU(v4, 1251); got != 0 {
+		t.Fatalf("v4 below boundary mtu = %d, want 0", got)
+	}
+	if got := effectiveUDPTunnelMTU(v4, 1144); got != 0 {
+		t.Fatalf("v4 cold-start Hysteria2 mtu = %d, want 0", got)
+	}
+	if got := effectiveUDPTunnelMTU(v4, 200); got != 0 {
+		t.Fatalf("v4 narrow mtu = %d, want 0", got)
 	}
 	v6 := netip.MustParseAddr("2001:db8::10")
-	if got := effectiveUDPTunnelMTU(v6, 1000); got != udpPmtudMinIPv6MTU {
-		t.Fatalf("v6 clamped mtu = %d, want %d", got, udpPmtudMinIPv6MTU)
+	if got := effectiveUDPTunnelMTU(v6, 1232); got != udpPmtudMinSafeMTU {
+		t.Fatalf("v6 exact boundary mtu = %d, want %d", got, udpPmtudMinSafeMTU)
+	}
+	if got := effectiveUDPTunnelMTU(v6, 1231); got != 0 {
+		t.Fatalf("v6 below boundary mtu = %d, want 0", got)
+	}
+	if got := effectiveUDPTunnelMTU(v6, 1000); got != 0 {
+		t.Fatalf("v6 narrow mtu = %d, want 0", got)
 	}
 	if got := effectiveUDPTunnelMTU(v6, 1350); got != 1398 {
 		t.Fatalf("v6 mtu = %d, want 1398", got)
@@ -278,7 +293,7 @@ func TestUDPPmtudFullConeBudgets(t *testing.T) {
 		}
 		return nil
 	}
-	ue := &UdpEndpoint{conn: &sizedPacketConnStub{maxPayload: 1200}}
+	ue := &UdpEndpoint{conn: &sizedPacketConnStub{maxPayload: 1280}}
 	cp := &ControlPlane{}
 	src := netip.MustParseAddrPort("192.0.2.1:51234")
 	hint := func(i int, dst string) {
@@ -310,7 +325,7 @@ func TestUDPPmtudHintRunsOnFastPathAndRetainedEndpoint(t *testing.T) {
 	oversizedPkt := make([]byte, 1400)
 
 	t.Run("fast path sniffed endpoint", func(t *testing.T) {
-		conn := &sizedPacketConnStub{maxPayload: 1200}
+		conn := &sizedPacketConnStub{maxPayload: 1280}
 		key := UdpEndpointKey{Src: src, Dst: dst}
 		ue := &UdpEndpoint{
 			conn:          conn,
@@ -360,7 +375,7 @@ func TestUDPPmtudHintRunsOnFastPathAndRetainedEndpoint(t *testing.T) {
 		t.Cleanup(func() { _ = m.Close() })
 		cp.sessionManager = m
 
-		conn := &sizedPacketConnStub{maxPayload: 1200}
+		conn := &sizedPacketConnStub{maxPayload: 1280}
 		ue := &UdpEndpoint{
 			conn:          conn,
 			Dialer:        d,
@@ -400,4 +415,35 @@ func TestUDPPmtudHintRunsOnFastPathAndRetainedEndpoint(t *testing.T) {
 			t.Fatalf("retained conn writes = %d, want 2", got)
 		}
 	})
+}
+
+func TestUDPPmtudSuppressesBelowSafeFloor(t *testing.T) {
+	original := sendUDPPmtudHint
+	defer func() { sendUDPPmtudHint = original }()
+	calls := 0
+	sendUDPPmtudHint = func([]byte, netip.AddrPort, netip.AddrPort, uint32, uint32) error {
+		calls++
+		return nil
+	}
+	cp := &ControlPlane{}
+	for _, tc := range []struct {
+		name       string
+		maxPayload int
+		client     string
+		dest       string
+	}{
+		{"ipv4_below_safe_mtu", 1144, "192.0.2.10:51234", "198.51.100.10:443"},
+		{"ipv6_below_safe_mtu", 1180, "[2001:db8::10]:51234", "[2001:db8::20]:443"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ue := &UdpEndpoint{conn: &sizedPacketConnStub{maxPayload: tc.maxPayload}}
+			cp.maybeSendUDPPmtudHint(ue, make([]byte, 1400), netip.MustParseAddrPort(tc.client), netip.MustParseAddrPort(tc.dest), "", time.Now().UnixNano())
+			if got := ue.pmtudHintsSent.Load(); got != 0 {
+				t.Fatalf("pmtudHintsSent = %d, want 0", got)
+			}
+		})
+	}
+	if calls != 0 {
+		t.Fatalf("sendUDPPmtudHint calls = %d, want 0", calls)
+	}
 }

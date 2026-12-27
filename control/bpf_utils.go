@@ -308,6 +308,7 @@ const (
 // are loaded in a separate, fault-tolerant pass (see loadOffloadBpfObjects).
 type bpfDataplanePrograms struct {
 	TproxyTcpListener      *ebpf.Program `ebpf:"tproxy_tcp_listener"`
+	TproxySchedProcessExit *ebpf.Program `ebpf:"tproxy_sched_process_exit"`
 	TproxyDae0Ingress      *ebpf.Program `ebpf:"tproxy_dae0_ingress"`
 	TproxyDae0peerIngress  *ebpf.Program `ebpf:"tproxy_dae0peer_ingress"`
 	TproxyLanEgressL2      *ebpf.Program `ebpf:"tproxy_lan_egress_l2"`
@@ -341,6 +342,7 @@ type bpfDataplaneMaps struct {
 	ConnStateMap             *ebpf.Map `ebpf:"conn_state_map"`
 	ConntrackArgsMap         *ebpf.Map `ebpf:"conntrack_args_map"`
 	CookiePidMap             *ebpf.Map `ebpf:"cookie_pid_map"`
+	CrashFailsafeMap         *ebpf.Map `ebpf:"crash_failsafe_map"`
 	DaeIfindexMap            *ebpf.Map `ebpf:"dae_ifindex_map"`
 	DomainRoutingMap         *ebpf.Map `ebpf:"domain_routing_map"`
 	EventRingbuf             *ebpf.Map `ebpf:"event_ringbuf"`
@@ -380,7 +382,7 @@ func loadBpfObjectsWithConstantsAndCustomizer(
 	constants map[string]interface{},
 	customize func(spec *ebpf.CollectionSpec) error,
 ) error {
-	spec, err := loadBpf()
+	spec, err := sharedBPFSpecCache.load()
 	if err != nil {
 		return err
 	}
@@ -501,6 +503,9 @@ func fullLoadBpfObjects(
 	// load would spin forever.
 	const incompatibleMapRetries = 3
 	retries := 0
+	// The caller retains loaded BPF objects across reloads; release cached
+	// ELF specs and kernel BTF immediately once loading completes.
+	defer sharedBPFSpecCache.flushNow()
 retryLoadBpf:
 	netnsID, err := GetDaeNetns().NetnsID()
 	if err != nil {
@@ -661,6 +666,7 @@ func assignDataplaneToBpf(bpf *bpfObjects, dp *bpfDataplane) {
 		return
 	}
 	bpf.TproxyTcpListener = dp.TproxyTcpListener
+	bpf.TproxySchedProcessExit = dp.TproxySchedProcessExit
 	bpf.TproxyDae0Ingress = dp.TproxyDae0Ingress
 	bpf.TproxyDae0peerIngress = dp.TproxyDae0peerIngress
 	bpf.TproxyLanEgressL2 = dp.TproxyLanEgressL2
@@ -688,6 +694,7 @@ func assignDataplaneToBpf(bpf *bpfObjects, dp *bpfDataplane) {
 	bpf.ConnStateMap = dp.ConnStateMap
 	bpf.ConntrackArgsMap = dp.ConntrackArgsMap
 	bpf.CookiePidMap = dp.CookiePidMap
+	bpf.CrashFailsafeMap = dp.CrashFailsafeMap
 	bpf.DaeIfindexMap = dp.DaeIfindexMap
 	bpf.DomainRoutingMap = dp.DomainRoutingMap
 	bpf.EventRingbuf = dp.EventRingbuf
@@ -735,7 +742,7 @@ func assignDataplaneToBpf(bpf *bpfObjects, dp *bpfDataplane) {
 func loadOffloadBpfObjects(bpf *bpfObjects) error {
 	// The offload objects were not bound by the mandatory LoadAndAssign pass
 	// (bpfDataplane has no offload fields), so load them separately.
-	spec, err := loadBpf()
+	spec, err := sharedBPFSpecCache.load()
 	if err != nil {
 		return fmt.Errorf("load spec for offload: %w", err)
 	}

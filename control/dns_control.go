@@ -119,9 +119,10 @@ type dnsControllerStore struct {
 
 	janitorStop  chan struct{}
 	janitorDone  chan struct{}
-	lruScratchMu sync.Mutex
-	lruScratch   []cacheEntry
-	closeOnce    sync.Once
+	lruScratchMu        sync.Mutex
+	lruScratch          []cacheEntry
+	domainRegistryDirty atomic.Pointer[func()]
+	closeOnce           sync.Once
 
 	// Async BPF update uses one worker and a durable, deduplicated retry intent
 	// set. A full primary queue must not discard a projection for a cache entry

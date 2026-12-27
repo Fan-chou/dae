@@ -788,13 +788,16 @@ func (d *Dialer) aliveBackground() {
 	// concurrently when a reload retires this dialer.
 	tickerC := d.ticker.C
 	d.tickerMu.Unlock()
+	deactivated := false
 	defer func() {
 		d.tickerMu.Lock()
 		if d.ticker != nil {
 			d.ticker.Stop()
 			d.ticker = nil
 		}
-		d.checkActivated = false
+		if !deactivated {
+			d.checkActivated = false
+		}
 		d.tickerMu.Unlock()
 		releaseConnectivityCheckDialer()
 		d.Log.WithField("dialer", d.Property().Name).
@@ -807,10 +810,20 @@ func (d *Dialer) aliveBackground() {
 	isFirstCheck := true
 
 	for {
-		// Check if the dialer is still useful. If not, exit the goroutine.
+		// Check if the dialer is still useful under tickerMu so ActivateCheck
+		// cannot observe checkActivated==true and return into an exiting loop.
+		d.tickerMu.Lock()
 		if checkUnused() {
+			if d.ticker != nil {
+				d.ticker.Stop()
+				d.ticker = nil
+			}
+			d.checkActivated = false
+			deactivated = true
+			d.tickerMu.Unlock()
 			return
 		}
+		d.tickerMu.Unlock()
 
 		// checkFamily is non-empty when triggered by NotifyCheckDnsUdp/NotifyCheckTcp:
 		// only the matching check opts are run (both IPv4 and IPv6), and the

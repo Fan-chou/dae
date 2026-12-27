@@ -74,6 +74,7 @@ type ControlPlane struct {
 
 	controlPlaneRoutingEpochRuntime
 	controlPlaneDNSRuntime
+	domainRegistry       *domainRegistryPersister
 	dnsHandoffMu         sync.Mutex
 	dnsHandoffController atomic.Pointer[DnsController]
 	dnsHandoffOwned      bool
@@ -469,6 +470,7 @@ func NewControlPlaneWithContextOptions(
 		buildOpts.IsReload,
 		!sharedBpfReload,
 	)
+	core.setCrashFailsafePolicy(global.CrashFailsafePolicy)
 	pendingBPF = nil // core now owns newly loaded objects
 	// A prepared shared-BPF routing-epoch generation must not overwrite the
 	// active generation's health map while it is still only a candidate. The
@@ -1154,12 +1156,32 @@ func NewControlPlaneWithContextOptions(
 	}
 	plane.deferFuncs = append(plane.deferFuncs, plane.closeOwnedDNSController)
 
+	if dnsConfig.DomainRegistryPath != "" {
+		regPath, pathErr := resolveDomainRegistryPath(domainRegistryBaseDirFromContext(ctx), dnsConfig.DomainRegistryPath)
+		if pathErr != nil {
+			return nil, pathErr
+		}
+		persister := newDomainRegistryPersister(regPath, log)
+		plane.domainRegistry = persister
+		plane.dnsController.SetDomainRegistryDirtyCallback(persister.markDirty)
+		if restored, restoreErr := persister.restoreIntoController(plane.dnsController, plane.destIsFakeIP); restoreErr != nil {
+			log.WithError(restoreErr).Warnf("Failed to restore domain registry snapshot from %s", regPath)
+		} else if restored > 0 {
+			log.Infof("Restored %d domain registry entries from %s", restored, regPath)
+		}
+		persister.start(plane.dnsController)
+		plane.deferFuncs = append(plane.deferFuncs, func() error {
+			return persister.stopAndFlush(plane.dnsController)
+		})
+	}
+
 	// Create and start DNS listener if configured
 	if dnsConfig.Bind != "" {
-		plane.dnsListener, err = NewDNSListener(log, dnsConfig.Bind, plane)
-		if err != nil {
-			return nil, err
+		listener, listenerErr := NewDNSListener(log, dnsConfig.Bind, plane)
+		if listenerErr != nil {
+			return nil, listenerErr
 		}
+		plane.setDNSListener(listener)
 		if !buildOpts.DelayDNSListenerStart {
 			if err = plane.dnsListener.Start(); err != nil {
 				log.Errorf("Failed to start DNS listener: %v", err)
@@ -1212,6 +1234,22 @@ func NewControlPlaneWithContextOptions(
 		plane.startConnStateJanitor()
 		plane.releaseCommittedDNSReloadState()
 		plane.markReady()
+	}
+	for _, group := range plane.outbounds {
+		if group == nil || group.Name == consts.OutboundDirect.String() || group.Name == consts.OutboundBlock.String() {
+			continue
+		}
+		groupName := group.Name
+		group.SetFallbackDirectRecoverCallback(func(newGen uint64) {
+			if manager, _ := plane.controlPlaneSessionManager(); manager != nil {
+				if n := manager.RetireFallbackDirectSessions(groupName, newGen); n > 0 && plane.log != nil {
+					plane.log.Infof("Retired %d degraded fallback-direct TCP session(s) for group %q (gen<%d)", n, groupName, newGen)
+				}
+			}
+			if n := DefaultUdpEndpointPool.RetireFallbackDirectEndpoints(groupName, newGen); n > 0 && plane.log != nil {
+				plane.log.Infof("Retired %d degraded fallback-direct UDP endpoint(s) for group %q (gen<%d)", n, groupName, newGen)
+			}
+		})
 	}
 	return plane, nil
 }
@@ -2383,7 +2421,7 @@ func enableUDPDualStackSocket(c syscall.RawConn) error {
 }
 
 func udpDualStackListenControl(c syscall.RawConn) error {
-	if err := dialer.TproxyControl(c); err != nil {
+	if err := dialer.UDPTproxyControl(c); err != nil {
 		return err
 	}
 	return enableUDPDualStackSocket(c)
@@ -3145,6 +3183,9 @@ func (c *ControlPlane) abortConnections(abortManagedTCP bool) (err error) {
 func (c *ControlPlane) DetachBpfHooks() error {
 	if c == nil || c.core == nil {
 		return nil
+	}
+	if err := c.FlushDomainRegistry(); err != nil && c.log != nil {
+		c.log.WithError(err).Warn("Failed to flush domain registry snapshot during detach")
 	}
 	return c.core.DetachBpfHooks()
 }

@@ -285,6 +285,10 @@ type FlowRuntime struct {
 	closeReason         atomic.Int32
 	closedAccounted     atomic.Bool
 
+	fallbackLeaseMu    sync.RWMutex
+	fallbackGroup      string
+	fallbackLeaseGen   uint64
+
 	ingress            net.Conn
 	egressMu           sync.Mutex
 	egressClosed       atomic.Bool
@@ -1916,4 +1920,45 @@ func (c *ControlPlane) AdminCloseGroupOtherConnections(groupName, keepMember str
 	}
 	closed += activeInboundManager.Load().CloseUDPConnectionsWhere(shouldClose)
 	return closed
+}
+
+func (f *FlowRuntime) setFallbackDirectLease(groupName string, gen uint64) {
+	if f == nil || gen == 0 {
+		return
+	}
+	f.fallbackLeaseMu.Lock()
+	f.fallbackGroup = groupName
+	f.fallbackLeaseGen = gen
+	f.fallbackLeaseMu.Unlock()
+}
+
+func (f *FlowRuntime) matchesFallbackDirectLease(groupName string, minValidGen uint64) bool {
+	if f == nil || minValidGen == 0 {
+		return false
+	}
+	f.fallbackLeaseMu.RLock()
+	match := f.fallbackLeaseGen > 0 && f.fallbackLeaseGen < minValidGen && f.fallbackGroup == groupName
+	f.fallbackLeaseMu.RUnlock()
+	return match
+}
+
+// RetireFallbackDirectSessions closes active TCP sessions that were opened
+// under a degraded fallback-to-DIRECT lease older than minValidGen for
+// groupName. Genuine direct sessions (fallbackLeaseGen == 0) are untouched.
+func (m *SessionManager) RetireFallbackDirectSessions(groupName string, minValidGen uint64) int {
+	if m == nil || groupName == "" || minValidGen == 0 {
+		return 0
+	}
+	var targets []*FlowRuntime
+	m.flows.Range(func(_, v any) bool {
+		flow, ok := v.(*FlowRuntime)
+		if ok && flow.matchesFallbackDirectLease(groupName, minValidGen) {
+			targets = append(targets, flow)
+		}
+		return true
+	})
+	for _, flow := range targets {
+		_ = flow.abort()
+	}
+	return len(targets)
 }

@@ -777,13 +777,11 @@ func (d *Dialer) NotifyHealthCheckResult(typ *NetworkType, success bool, isReviv
 		if d.property.Address != "" {
 			recordProxySuccess(d.property.Address)
 		}
-		// Clear failed QUIC DCID cache
-		notifyQuicDcidCacheClearImpl.Load().(func())()
-
-		// Trigger recovery detection with exponential backoff ONLY on TRUE transition from Dead to Alive
-		// isRevival parameter comes from markAvailable and currently includes isResuscitation.
-		// We no longer trigger detection for emergency probes on already-healthy nodes.
+		// Trigger recovery detection with exponential backoff and clear failed
+		// QUIC DCID cache ONLY on a TRUE transition from Dead to Alive.
+		// isRevival comes from markAvailable and includes isResuscitation.
 		if isRevival {
+			notifyQuicDcidCacheClearImpl.Load().(func())()
 			d.triggerRecoveryDetection(typ)
 		}
 	} else {

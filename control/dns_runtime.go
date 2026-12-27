@@ -31,6 +31,7 @@ type controlPlaneDNSRuntime struct {
 	dnsIpVersionPrefer    int
 
 	dnsListener               *DNSListener
+	dnsListenerAddr           atomic.Pointer[string]
 	dnsListenerStopRegistered bool
 	delayDNSListenerStart     bool
 	preparedDNSControllerHook func() error
@@ -66,6 +67,29 @@ func (r *controlPlaneDNSRuntime) activeController(handoff *atomic.Pointer[DnsCon
 		}
 	}
 	return r.dnsController
+}
+
+func (r *controlPlaneDNSRuntime) setDNSListener(listener *DNSListener) {
+	if r == nil {
+		return
+	}
+	r.dnsListener = listener
+	if listener == nil {
+		r.dnsListenerAddr.Store(nil)
+		return
+	}
+	addr := listener.Addr()
+	r.dnsListenerAddr.Store(&addr)
+}
+
+func (r *controlPlaneDNSRuntime) DNSListenerAddr() string {
+	if r == nil {
+		return ""
+	}
+	if addr := r.dnsListenerAddr.Load(); addr != nil {
+		return *addr
+	}
+	return ""
 }
 
 func (r *controlPlaneDNSRuntime) registerListenerStop(deferFuncs *[]func() error, stop func() error) {
@@ -112,9 +136,9 @@ func (r *controlPlaneDNSRuntime) reuseDNSListenerFrom(previous *controlPlaneDNSR
 	}
 
 	listener := previous.dnsListener
-	previous.dnsListener = nil
+	previous.setDNSListener(nil)
 	listener.SwapController(owner)
-	r.dnsListener = listener
+	r.setDNSListener(listener)
 	r.delayDNSListenerStart = false
 	r.registerListenerStop(deferFuncs, stop)
 	return true
@@ -336,9 +360,9 @@ func (c *ControlPlane) RestorePreparedDNSRuntimeForRollback(
 
 	if restoreListener {
 		listener := c.dnsListener
-		c.dnsListener = nil
+		c.setDNSListener(nil)
 		c.dnsListenerStopRegistered = false
-		previous.dnsListener = listener
+		previous.setDNSListener(listener)
 		listener.SwapController(previous)
 		listenerRestoredActive = true
 	}

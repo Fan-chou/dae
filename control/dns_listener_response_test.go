@@ -69,7 +69,7 @@ func TestDNSListenerResponseSize(t *testing.T) {
 				}
 				listener, err := NewDNSListener(logger, "127.0.0.1:5353", plane)
 				require.NoError(t, err)
-				plane.dnsListener = listener
+				plane.setDNSListener(listener)
 				handler := &dnsHandler{listener: listener, log: logger}
 
 				for i, path := range []string{"udp_first", "udp_repeat", "tcp"} {

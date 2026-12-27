@@ -144,6 +144,36 @@ struct {
 	__uint(max_entries, 3);
 } listen_socket_map SEC(".maps");
 
+#define CRASH_FAILSAFE_DIRECT 0u
+#define CRASH_FAILSAFE_BLOCK 1u
+
+struct crash_failsafe_state {
+	__u32 active_tgid;
+	__u32 policy;
+	__u32 armed;
+	__u32 triggered;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, __u32);
+	__type(value, struct crash_failsafe_state);
+	__uint(max_entries, 1);
+} crash_failsafe_map SEC(".maps");
+
+static __always_inline bool crash_failsafe_action(int *action)
+{
+	struct crash_failsafe_state *st =
+		bpf_map_lookup_elem(&crash_failsafe_map, &zero_key);
+
+	if (unlikely(st && st->triggered)) {
+		*action = st->policy == CRASH_FAILSAFE_BLOCK ?
+			  TC_ACT_SHOT : DAE_TC_CONTINUE;
+		return true;
+	}
+	return false;
+}
+
 union ip6 {
 	__u8 u6_addr8[16];
 	__be16 u6_addr16[8];
@@ -2356,26 +2386,9 @@ static __noinline __s64 route(const __u32 *flag, const void *l4hdr,
 #undef _dscp
 }
 
-static __always_inline int assign_udp_listener(struct __sk_buff *skb)
-{
-	struct bpf_sock *sk;
-
-	sk = bpf_map_lookup_elem(&listen_socket_map, &one_key);
-
-	if (!sk)
-		return -1;
-
-	int ret = bpf_sk_assign(skb, sk, 0);
-
-	bpf_sk_release(sk);
-	return ret;
-}
-
-/* TCP must reach the established/TIME_WAIT lookup before selecting a listener.
- * Assigning a listening socket at TC ingress bypasses that lookup, so a reused
- * four-tuple can collide with the old TIME_WAIT and silently lose every SYN.
- * This hook is attached only to our private daens, whose ingress TC hook admits
- * control-plane redirects. UDP continues to use the TC assignment above.
+/* TCP uses sk_lookup inside daens so SO_REUSEPORT listeners are matched
+ * reliably on Linux 6.1+ while retaining established/TIME_WAIT lookup before
+ * selecting a listener.
  */
 SEC("sk_lookup/tcp_listener")
 int tproxy_tcp_listener(struct bpf_sk_lookup *ctx)
@@ -3144,6 +3157,11 @@ static __always_inline void stamp_udp_route(struct conn_state *state,
 
 static __noinline int do_tproxy_lan_ingress(struct __sk_buff *skb, __u32 link_h_len)
 {
+	int failsafe_act;
+
+	if (crash_failsafe_action(&failsafe_act))
+		return failsafe_act;
+
 	// Per-CPU scratch to stay under 512-byte stack limit.
 	__u32 scratch_key = 0;
 	struct parsed_packet *pkt =
@@ -3178,7 +3196,7 @@ static __noinline int do_tproxy_lan_ingress(struct __sk_buff *skb, __u32 link_h_
 					tctx->iph.protocol, tctx->l4proto, tctx->icmp6_off);
 			return TC_ACT_SHOT;
 		}
-		return TC_ACT_OK;
+		return DAE_TC_CONTINUE;
 	}
 
 	bool dest_is_fakeip = fakeip_hit_dest(&pkt->tuples, pkt->ethh.h_proto);
@@ -3216,7 +3234,7 @@ static __noinline int do_tproxy_lan_ingress(struct __sk_buff *skb, __u32 link_h_
 		if (!tcp_state) {
 			if (dest_is_fakeip)
 				goto lan_new_flow_route;
-			return TC_ACT_OK;
+			return DAE_TC_CONTINUE;
 		}
 
 		/* Compatibility restore for 030902f behavior and align with WAN
@@ -3229,7 +3247,7 @@ static __noinline int do_tproxy_lan_ingress(struct __sk_buff *skb, __u32 link_h_
 			/* No cache: keep historical direct-pass semantics (e.g.
 			 * single-arm / reply-path traffic).
 			 */
-			return TC_ACT_OK;
+			return DAE_TC_CONTINUE;
 		}
 
 		// Load routing from the conn_state we already looked up
@@ -3240,7 +3258,7 @@ static __noinline int do_tproxy_lan_ingress(struct __sk_buff *skb, __u32 link_h_
 
 		if (outbound == OUTBOUND_DIRECT && !dest_is_fakeip) {
 			skb->mark = direct_proof_skb_mark(mark);
-			return TC_ACT_OK;
+			return DAE_TC_CONTINUE;
 		}
 		if (dest_is_fakeip)
 			outbound = OUTBOUND_CONTROL_PLANE_ROUTING;
@@ -3279,7 +3297,7 @@ lan_new_flow_route:;
 			    !dest_is_fakeip) {
 				// Replay (outbound) of an inbound flow => direct.
 				skb->mark |= PARAM.direct_proof_mark;
-				return TC_ACT_OK;
+				return DAE_TC_CONTINUE;
 			}
 
 			// Fast path: Use cached routing if available
@@ -3361,7 +3379,7 @@ lan_new_flow_route:;
 #if defined(__DEBUG_ROUTING) || defined(__PRINT_ROUTING_RESULT)
 				bpf_printk("udp(lan): local socket found, pass through");
 #endif
-				return TC_ACT_OK;
+				return DAE_TC_CONTINUE;
 			}
 			bpf_sk_release(sk);
 		}
@@ -3481,7 +3499,7 @@ lan_new_flow_route:;
 		routing_epoch_slot);
 
 direct:
-	return TC_ACT_OK;
+	return DAE_TC_CONTINUE;
 
 block:
 	return TC_ACT_SHOT;
@@ -3997,6 +4015,11 @@ fast_path_skip_routing:
 // the packet under both classic cls_bpf and TCX multiprogram attachment.
 static __noinline int do_tproxy_wan_egress(struct __sk_buff *skb, __u32 link_h_len)
 {
+	int failsafe_act;
+
+	if (crash_failsafe_action(&failsafe_act))
+		return failsafe_act;
+
 	/* Forwarded LAN→WAN frames have ingress_ifindex != 0 and used to skip
 	 * this hook entirely. If LAN ingress missed the FakeIP trap, 28.x
 	 * leaked onto PPPoE (real DoD space) and TLS died with unexpected EOF.
@@ -4069,6 +4092,19 @@ int tproxy_lan_wan_egress_l3(struct __sk_buff *skb)
 	return do_tproxy_lan_wan_egress(skb, 0);
 }
 
+static __always_inline int assign_udp_listener(struct __sk_buff *skb)
+{
+	struct bpf_sock *sk = bpf_map_lookup_elem(&listen_socket_map, &one_key);
+
+	if (!sk)
+		return -1;
+
+	int ret = bpf_sk_assign(skb, sk, 0);
+
+	bpf_sk_release(sk);
+	return ret;
+}
+
 SEC("tc/dae0peer_ingress")
 int tproxy_dae0peer_ingress(struct __sk_buff *skb)
 {
@@ -4083,8 +4119,12 @@ int tproxy_dae0peer_ingress(struct __sk_buff *skb)
 	skb->mark = TPROXY_MARK;
 	bpf_skb_change_type(skb, PACKET_HOST);
 
-	/* TCP, including SYN, must retain the kernel's established/TIME_WAIT
-	 * lookup. tproxy_tcp_listener selects its listener later in the stack.
+	/* TCP, including SYN, retains the kernel's established/TIME_WAIT lookup
+	 * so tproxy_tcp_listener selects its listener later in the stack.
+	 * UDP uses TC bpf_sk_assign so skb_steal_sock bypasses bound
+	 * AnyfromPool sockets inside daens and natively delivers dual-stack
+	 * IPv4/IPv6 packets; the UDP TPROXY listener omits SO_REUSEPORT so
+	 * Linux 6.1+ accepts bpf_sk_assign without rejecting the socket.
 	 */
 	__u8 l4proto = skb->cb[1];
 
@@ -4709,5 +4749,23 @@ int BPF_KPROBE(tcp_offload_sent_account_kprobe, struct sock *sk,
 	       struct sk_buff *skb, int offset, int len)
 {
 	tcp_offload_sent_account_body(skb, len);
+	return 0;
+}
+
+SEC("tracepoint/sched/sched_process_exit")
+int tproxy_sched_process_exit(void *ctx)
+{
+	struct crash_failsafe_state *st =
+		bpf_map_lookup_elem(&crash_failsafe_map, &zero_key);
+
+	if (!st || !st->armed)
+		return 0;
+
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	__u32 tgid = (__u32)(pid_tgid >> 32);
+	__u32 pid = (__u32)pid_tgid;
+
+	if (pid == tgid && tgid == st->active_tgid)
+		st->triggered = 1;
 	return 0;
 }

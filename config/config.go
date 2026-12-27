@@ -112,6 +112,11 @@ type Global struct {
 	EcmpSourcePortOpt   bool   `mapstructure:"ecmp_source_port_opt" default:"false"`
 	EcmpSourcePortRange string `mapstructure:"ecmp_source_port_range" default:"20000-29999"`
 	EcmpIPv6FlowLabel   bool   `mapstructure:"ecmp_ipv6_flow_label" default:"true"`
+
+	// CrashFailsafePolicy controls kernel datapath behavior when the control
+	// plane dies abruptly (SIGKILL/OOM): "direct" (default) continues traffic
+	// directly; "block" drops traffic to prevent leaks.
+	CrashFailsafePolicy string `mapstructure:"crash_failsafe_policy" default:"direct"`
 }
 
 type Utls struct {
@@ -256,6 +261,7 @@ type Dns struct {
 	OptimisticCache    bool            `mapstructure:"optimistic_cache" default:"true"`
 	OptimisticCacheTtl int             `mapstructure:"optimistic_cache_ttl" default:"60"`
 	MaxCacheSize       int             `mapstructure:"max_cache_size" default:"65536"`
+	DomainRegistryPath string          `mapstructure:"domain_registry_path"`
 	FakeIP             FakeIP          `mapstructure:"fakeip"`
 }
 

@@ -19,6 +19,7 @@ import (
 
 	"github.com/daeuniverse/dae/common/consts"
 	internal "github.com/daeuniverse/dae/pkg/ebpf_internal"
+	"github.com/safchain/ethtool"
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -670,6 +671,10 @@ func (ns *DaeNetns) setupNetns() (err error) {
 	if ns.dae0peer, err = netlink.LinkByName(NsVethName); err != nil {
 		return fmt.Errorf("failed to get link dae0peer: %w", err)
 	}
+	// Disable TX checksum offload on dae0peer so redirected/re-injected traffic
+	// from L3 WANs (PPPoE, WireGuard, TUN) never carries CHECKSUM_PARTIAL out
+	// of daens with a stale pseudo-header checksum.
+	disableDae0PeerTxChecksumOffload(ns.log, NsVethName)
 	lo, err := netlink.LinkByName("lo")
 	if err != nil {
 		return fmt.Errorf("failed to get link lo: %w", err)
@@ -922,4 +927,48 @@ func DeleteLink(name string) error {
 		return netlink.LinkDel(link)
 	}
 	return err
+}
+
+var dae0PeerTxChecksumFeatures = []string{
+	"tx-checksumming",
+	"tx-checksum-ip-generic",
+	"tx-checksum-ipv4",
+	"tx-checksum-ipv6",
+	"tx-checksum-sctp",
+}
+
+func txChecksumFeaturesToDisable(features map[string]bool) map[string]bool {
+	changes := make(map[string]bool)
+	for _, name := range dae0PeerTxChecksumFeatures {
+		if features[name] {
+			changes[name] = false
+		}
+	}
+	return changes
+}
+
+func disableDae0PeerTxChecksumOffload(log *logrus.Logger, ifName string) {
+	et, err := ethtool.NewEthtool()
+	if err != nil {
+		if log != nil {
+			log.WithError(err).Warnf("Failed to initialize ethtool to disable TX checksum offload on %s", ifName)
+		}
+		return
+	}
+	defer et.Close()
+
+	features, err := et.Features(ifName)
+	if err != nil {
+		if log != nil {
+			log.WithError(err).Warnf("Failed to read ethtool features on %s", ifName)
+		}
+		return
+	}
+	changes := txChecksumFeaturesToDisable(features)
+	if len(changes) == 0 {
+		return
+	}
+	if err := et.Change(ifName, changes); err != nil && log != nil {
+		log.WithError(err).Warnf("Failed to disable TX checksum offload features %v on %s", changes, ifName)
+	}
 }

@@ -32,6 +32,7 @@ type Anyfrom struct {
 	*net.UDPConn
 	ttl           time.Duration
 	soMark        uint32
+	bindAddr      netip.AddrPort
 	expiresAtNano atomic.Int64
 	// lastRefreshNano tracks the last TTL refresh time for throttling.
 	// Reduces atomic store frequency under high QPS from every I/O to ~5/sec max.
@@ -422,8 +423,9 @@ func (p *AnyfromPool) getOrCreateWithMark(lAddr netip.AddrPort, soMark uint32, t
 	if err != nil {
 		// Negative cache the failure to prevent bind storms under load.
 		failedAf := &Anyfrom{
-			ttl:    2 * time.Second,
-			soMark: soMark,
+			ttl:      2 * time.Second,
+			soMark:   soMark,
+			bindAddr: lAddr,
 		}
 		failedAf.failed.Store(true)
 		failedAf.expiresAtNano.Store(time.Now().Add(2 * time.Second).UnixNano())
@@ -463,10 +465,11 @@ func (p *AnyfromPool) createAnyfromSocket(lAddr netip.AddrPort, soMark uint32, t
 	}
 	uConn := pc.(*net.UDPConn)
 	af := &Anyfrom{
-		UDPConn: uConn,
-		ttl:     ttl,
-		soMark:  soMark,
-		gso:     isGSOSupported(uConn),
+		UDPConn:  uConn,
+		ttl:      ttl,
+		soMark:   soMark,
+		bindAddr: lAddr,
+		gso:      isGSOSupported(uConn),
 		// gotGSOError zero-value (false) is correct; set atomically on first error.
 	}
 

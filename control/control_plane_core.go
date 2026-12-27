@@ -196,6 +196,7 @@ type controlPlaneCore struct {
 	// same lock so map rollback and slot cleanup cannot interleave.
 	lpmTrieIndices             []uint32
 	bpfOwned                   bool
+	crashFailsafePolicy        atomic.Uint32
 	domainRoutingFingerprinter func(dest netip.Addr, domainBitmap []uint32) domainRoutingFingerprint
 }
 

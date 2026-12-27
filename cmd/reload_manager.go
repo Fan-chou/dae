@@ -729,6 +729,9 @@ func dnsConfigFingerprint(dns config.Dns) string {
 	b.WriteString("fakeip=")
 	b.WriteString(fakeIPFingerprint(dns.FakeIP))
 	b.WriteByte(';')
+	b.WriteString("domain_registry_path=")
+	b.WriteString(strconv.Quote(dns.DomainRegistryPath))
+	b.WriteByte(';')
 	return b.String()
 }
 

@@ -204,8 +204,7 @@ func (t *udpIngressTask) Run() {
 		// short-circuited here. External LAN clients targeting a LAN-bound
 		// listener have already entered the ingress/TProxy userspace path
 		// and still need fast-path DNS handling.
-		if c.dnsListener != nil {
-			listenAddr := c.dnsListener.Addr()
+		if listenAddr := c.DNSListenerAddr(); listenAddr != "" {
 			if shouldSkipDNSFastPathForLocalListenerTraffic(listenAddr, convergeSrc, realDst) {
 				if c.log.IsLevelEnabled(logrus.TraceLevel) {
 					c.log.WithFields(logrus.Fields{

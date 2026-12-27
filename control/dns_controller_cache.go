@@ -36,12 +36,28 @@ func parseDnsKnowledgeEntry(value any) (dnsKnowledgeEntry, bool) {
 	}
 }
 
+// SetDomainRegistryDirtyCallback registers an optional callback invoked whenever
+// an entry is stored into dnsCache so persistence can flush changes lazily.
+func (c *DnsController) SetDomainRegistryDirtyCallback(cb func()) {
+	if c == nil || c.dnsControllerStore == nil {
+		return
+	}
+	if cb == nil {
+		c.domainRegistryDirty.Store(nil)
+		return
+	}
+	c.domainRegistryDirty.Store(&cb)
+}
+
 func (c *DnsController) storeDnsCache(cacheKey string, cache *DnsCache) (previous any, loaded bool) {
 	previous, loaded = c.dnsCache.Swap(cacheKey, cache)
 	if !loaded {
 		c.dnsCacheSize.Add(1)
 	}
 	c.indexDnsCacheKey(cacheKey)
+	if cb := c.domainRegistryDirty.Load(); cb != nil && *cb != nil {
+		(*cb)()
+	}
 	return previous, loaded
 }
 
@@ -1075,6 +1091,27 @@ func (c *DnsController) updateDnsCacheDeadline(cacheKey string, host string, dns
 		if c.runtime() != rt {
 			c.runtimeMu.RUnlock()
 			continue
+		}
+		if fixedTtl, ok := rt.fixedDomainTtl[host]; ok && fixedTtl <= 0 {
+			// Explicit zero fixed_domain_ttl disables response caching while
+			// still allowing BPF domain-routing projection for the answer IPs.
+			c.cacheProjectionMu.Lock()
+			if c.runtime() != rt {
+				c.cacheProjectionMu.Unlock()
+				c.runtimeMu.RUnlock()
+				continue
+			}
+			newCache.RouteOwnerKey = cacheKey
+			projectionErr := error(nil)
+			if rt.cacheAccessCallback != nil {
+				projectionErr = rt.cacheAccessCallback(newCache)
+			}
+			if projectionErr == nil {
+				newCache.MarkBpfUpdated(now)
+			}
+			c.cacheProjectionMu.Unlock()
+			c.runtimeMu.RUnlock()
+			return projectionErr
 		}
 		c.cacheProjectionMu.Lock()
 		if c.runtime() != rt {

@@ -21,12 +21,13 @@ func TestDNSConfigFingerprintCoversAllDnsFields(t *testing.T) {
 		"MaxCacheSize":       {},
 	}
 	covered := map[string]struct{}{
-		"IpVersionPrefer": {},
-		"FixedDomainTtl":  {},
-		"Upstream":        {},
-		"Routing":         {},
-		"Bind":            {},
-		"FakeIP":          {},
+		"IpVersionPrefer":    {},
+		"FixedDomainTtl":     {},
+		"Upstream":           {},
+		"Routing":            {},
+		"Bind":               {},
+		"DomainRegistryPath": {},
+		"FakeIP":             {},
 	}
 	typ := reflect.TypeFor[config.Dns]()
 	for i := 0; i < typ.NumField(); i++ {
