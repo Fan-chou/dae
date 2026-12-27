@@ -77,6 +77,7 @@ type targetPool struct {
 	evictions       uint64
 	bindConflicts   uint64
 	updatedAt       time.Time
+	onActivated     map[*nodeDialer]func()
 }
 
 func newTargetPool(key TargetKey, nodeName string, spec ProbeSpec, opts Options, portMin, portMax uint16) *targetPool {
@@ -364,7 +365,7 @@ type probeSample struct {
 	rtt  time.Duration
 }
 
-func (p *targetPool) runAdmission(ctx context.Context) {
+func (p *targetPool) runAdmission(ctx context.Context) []func() {
 	now := p.opts.Now()
 	cands := p.sampleCandidates(p.opts.ScanCount, nil)
 	if len(cands) < 4 {
@@ -373,14 +374,14 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 		p.inactiveUntil = now.Add(p.opts.InactiveBackoff)
 		p.updatedAt = now
 		p.mu.Unlock()
-		return
+		return nil
 	}
 
 	samples := make([]probeSample, 0, len(cands))
 	var lastErr error
 	for i, cand := range cands {
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 		rtt, err := p.opts.Prober.Probe(ctx, p.key, cand, p.spec, p.opts.ProbeTimeout, p.opts.SoMark)
 		if err == nil && rtt > 0 {
@@ -390,7 +391,7 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 		}
 		if i+1 < len(cands) && p.opts.ProbeSpacing > 0 {
 			if !sleepWithContext(ctx, p.opts.ProbeSpacing) {
-				return
+				return nil
 			}
 		}
 	}
@@ -414,7 +415,7 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 				"flow_label": p.useFlow,
 			}).Info("ECMP source-port pool inactive (insufficient probe samples)")
 		}
-		return
+		return nil
 	}
 
 	slices.SortFunc(samples, func(a, b probeSample) int {
@@ -440,7 +441,7 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 
 	if p.opts.ConfirmDelay > 0 {
 		if !sleepWithContext(ctx, p.opts.ConfirmDelay) {
-			return
+			return nil
 		}
 	}
 
@@ -453,7 +454,7 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 			}
 			for _, cand := range pair {
 				if ctx.Err() != nil {
-					return
+					return nil
 				}
 				rtt, err := p.opts.Prober.Probe(ctx, p.key, cand, p.spec, p.opts.ProbeTimeout, p.opts.SoMark)
 				if err == nil && rtt > 0 {
@@ -461,7 +462,7 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 				}
 				if p.opts.ProbeSpacing > 0 {
 					if !sleepWithContext(ctx, p.opts.ProbeSpacing) {
-						return
+						return nil
 					}
 				}
 			}
@@ -483,7 +484,6 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 
 	now = p.opts.Now()
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.baselineP10 = p10
 	p.baselineP50 = p50
 	p.baselineP90 = p90
@@ -493,7 +493,8 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 		p.state = StateInactive
 		p.inactiveUntil = now.Add(p.opts.InactiveBackoff)
 		p.entries = nil
-		return
+		p.mu.Unlock()
+		return nil
 	}
 
 	fastMed := medianDuration(fastMeds)
@@ -512,6 +513,7 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 		p.state = StateInactive
 		p.inactiveUntil = now.Add(p.opts.InactiveBackoff)
 		p.entries = nil
+		p.mu.Unlock()
 		if p.opts.Log != nil {
 			p.opts.Log.WithFields(map[string]any{
 				"node":       p.nodeName,
@@ -525,7 +527,7 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 				"flow_label": p.useFlow,
 			}).Info("ECMP source-port pool inactive (no significant repeatable gain)")
 		}
-		return
+		return nil
 	}
 
 	// Replace confirmed candidate RTTs with their confirmation median where available.
@@ -569,6 +571,15 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 	p.nextRevalidate = now.Add(p.opts.RevalidateInterval)
 	p.inactiveUntil = time.Time{}
 
+	var callbacks []func()
+	if p.spec.Mode == ProbeModeQUIC && !p.hasLeasedLocked() && len(p.onActivated) > 0 {
+		callbacks = make([]func(), 0, len(p.onActivated))
+		for _, fn := range p.onActivated {
+			callbacks = append(callbacks, fn)
+		}
+	}
+	p.mu.Unlock()
+
 	if p.opts.Log != nil {
 		p.opts.Log.WithFields(map[string]any{
 			"node":         p.nodeName,
@@ -582,6 +593,16 @@ func (p *targetPool) runAdmission(ctx context.Context) {
 			"flow_label":   p.useFlow,
 		}).Info("ECMP source-port pool activated")
 	}
+	return callbacks
+}
+
+func (p *targetPool) hasLeasedLocked() bool {
+	for _, e := range p.entries {
+		if e.state == entryLeased {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *targetPool) runRevalidate(ctx context.Context) {

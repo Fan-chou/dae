@@ -16,6 +16,7 @@ import (
 	"github.com/daeuniverse/dae/component/outbound/ecmp"
 	D "github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/dialer/stickyip"
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol/direct"
 	"github.com/sirupsen/logrus"
 )
@@ -146,6 +147,17 @@ func NewFromLinkWithProxyCacheContext(ctx context.Context, gOption *GlobalOption
 		// Proxy is an IP address, no caching needed
 		if gOption.Log != nil && gOption.Log.IsLevelEnabled(logrus.DebugLevel) {
 			gOption.Log.WithField("proxy_address", p.Address).Debug("[DialerRegister] Proxy is IP address - no sticky IP caching needed")
+		}
+	}
+
+	if ecmpWrapped && isLongLivedUDPProtocol(p.Protocol) {
+		// Call only the protocol dialer's own ResetTransport, never
+		// netproxy.ResetTransport, so we do not walk into ecmp.nodeDialer
+		// and demote the freshly activated ECMP pool.
+		if protoResetter, ok := d.(netproxy.TransportResetter); ok {
+			ecmp.SetOnUDPActivated(d, func() {
+				protoResetter.ResetTransport()
+			})
 		}
 	}
 
@@ -327,6 +339,15 @@ func normalizeShadowTLSSIP003Plugin(plugin string) (string, bool) {
 		return plugin, false
 	}
 	return strings.Join(fields, ";"), true
+}
+
+func isLongLivedUDPProtocol(protocol string) bool {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "hysteria2", "hy2", "tuic":
+		return true
+	default:
+		return false
+	}
 }
 
 func extractECMPNodeMeta(p Property, normalizedLink string) ecmp.NodeMeta {

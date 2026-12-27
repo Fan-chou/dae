@@ -31,9 +31,11 @@ type nodeDialer struct {
 	mgr  *Manager
 	meta NodeMeta
 
-	nodeNameMu sync.RWMutex
-	keysMu     sync.Mutex
-	keys       map[TargetKey]struct{}
+	nodeNameMu       sync.RWMutex
+	onUDPActivatedMu sync.RWMutex
+	onUDPActivated   func()
+	keysMu           sync.Mutex
+	keys             map[TargetKey]struct{}
 }
 
 // WrapNodeDialer wraps base with transparent ECMP candidate selection when mgr
@@ -94,6 +96,46 @@ func SetNodeName(d netproxy.Dialer, name string) {
 		}
 		d = unwrapper.UnwrapDialer()
 	}
+}
+
+// SetOnUDPActivated walks d's DialerUnwrapper chain and registers fn on any
+// wrapped ECMP node dialer so long-lived UDP/QUIC transports can migrate once
+// their pool transitions from warming/inactive to active with no leased slots.
+func SetOnUDPActivated(d netproxy.Dialer, fn func()) {
+	if d == nil || fn == nil {
+		return
+	}
+	for depth := 0; depth < 16 && d != nil; depth++ {
+		if nd, ok := d.(*nodeDialer); ok {
+			nd.onUDPActivatedMu.Lock()
+			nd.onUDPActivated = fn
+			nd.onUDPActivatedMu.Unlock()
+
+			nd.keysMu.Lock()
+			keys := make([]TargetKey, 0, len(nd.keys))
+			for k := range nd.keys {
+				if !k.IsTCP() {
+					keys = append(keys, k)
+				}
+			}
+			nd.keysMu.Unlock()
+			for _, k := range keys {
+				nd.mgr.RegisterOnActivated(k, nd, fn)
+			}
+		}
+		unwrapper, ok := d.(netproxy.DialerUnwrapper)
+		if !ok {
+			return
+		}
+		d = unwrapper.UnwrapDialer()
+	}
+}
+
+func (d *nodeDialer) currentOnUDPActivated() func() {
+	d.onUDPActivatedMu.RLock()
+	fn := d.onUDPActivated
+	d.onUDPActivatedMu.RUnlock()
+	return fn
 }
 
 func (d *nodeDialer) UnwrapDialer() netproxy.Dialer {
@@ -166,8 +208,12 @@ func (d *nodeDialer) DialContext(ctx context.Context, network, addr string) (net
 		Proto:   proto,
 	}
 	d.rememberKey(key)
+	var onActivated func()
+	if isUDP {
+		onActivated = d.currentOnUDPActivated()
+	}
 
-	cand, lease, acquired := d.mgr.Acquire(key, d.currentNodeName(), spec)
+	cand, lease, acquired := d.mgr.acquireWithOwner(key, d.currentNodeName(), spec, d, onActivated)
 	if !acquired {
 		return d.base.DialContext(ctx, network, addr)
 	}

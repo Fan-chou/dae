@@ -512,3 +512,88 @@ func TestHighRTTBimodalAdmissionAndNodeNameBackfill(t *testing.T) {
 		t.Fatalf("expected SetNodeName to backfill pool NodeName, got %+v", snap.Pools)
 	}
 }
+
+func TestUDPActivationCallbackTriggersOnceWithoutDemoting(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	clock := newFakeClock()
+	src := netip.MustParseAddr("2409:8a55::1")
+	mgr := NewManager(context.Background(), Options{
+		Enabled:            true,
+		PortMin:            20000,
+		PortMax:            21000,
+		ScanCount:          24,
+		ConfirmCount:       3,
+		ConfirmRepeats:     2,
+		ConfirmDelay:       -1,
+		ProbeSpacing:       -1,
+		RevalidateInterval: 10 * time.Minute,
+		Now:                clock.Now,
+		Prober: fakeProber{fn: func(_ TargetKey, cand Candidate) (time.Duration, error) {
+			if cand.Port%2 == 0 {
+				return 160 * time.Millisecond, nil
+			}
+			return 166 * time.Millisecond, nil
+		}},
+		RouteResolver: fakeRouteResolver{srcIP: src},
+	})
+	defer mgr.Close()
+
+	base := stubBaseDialer{dial: func(context.Context, string, string) (netproxy.Conn, error) {
+		return &stubConn{}, nil
+	}}
+	wrapped := WrapNodeDialer(base, mgr, NodeMeta{Name: "hy2", Protocol: "hysteria2"})
+	var activations atomic.Int32
+	SetOnUDPActivated(wrapped, func() {
+		activations.Add(1)
+	})
+
+	c0, err := wrapped.DialContext(context.Background(), "udp", "[2605:52c0:2:13c0::1]:58523")
+	if err != nil {
+		t.Fatalf("cold dial: %v", err)
+	}
+	_ = c0.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mgr.Snapshot().ActivePools == 1 && activations.Load() == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := activations.Load(); got != 1 {
+		t.Fatalf("activations = %d, want 1", got)
+	}
+
+	c1, err := wrapped.DialContext(context.Background(), "udp", "[2605:52c0:2:13c0::1]:58523")
+	if err != nil {
+		t.Fatalf("warm dial: %v", err)
+	}
+	snap := mgr.Snapshot()
+	if snap.TotalHits != 1 || snap.Pools[0].Leased != 1 || snap.TotalEvictions != 0 {
+		t.Fatalf("expected hit=1 leased=1 evictions=0 after migration, got %+v", snap)
+	}
+	_ = c1.Close()
+
+	// TCP pool must never fire onUDPActivated.
+	tcpWrapped := WrapNodeDialer(base, mgr, NodeMeta{Name: "anytls", Protocol: "anytls"})
+	var tcpActivations atomic.Int32
+	SetOnUDPActivated(tcpWrapped, func() {
+		tcpActivations.Add(1)
+	})
+	tc, err := tcpWrapped.DialContext(context.Background(), "tcp", "91.110.231.224:45676")
+	if err != nil {
+		t.Fatalf("tcp cold dial: %v", err)
+	}
+	_ = tc.Close()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mgr.Snapshot().ActivePools == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := tcpActivations.Load(); got != 0 {
+		t.Fatalf("tcp activations = %d, want 0", got)
+	}
+}

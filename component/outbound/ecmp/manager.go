@@ -172,11 +172,15 @@ func (m *Manager) ResolveSrcIP(ctx context.Context, proto string, dstIP netip.Ad
 // eligible ready entry. On first observation of key it lazily schedules an
 // asynchronous admission scan without blocking the caller.
 func (m *Manager) Acquire(key TargetKey, nodeName string, spec ProbeSpec) (Candidate, *Lease, bool) {
+	return m.acquireWithOwner(key, nodeName, spec, nil, nil)
+}
+
+func (m *Manager) acquireWithOwner(key TargetKey, nodeName string, spec ProbeSpec, owner *nodeDialer, onActivated func()) (Candidate, *Lease, bool) {
 	if m == nil || !m.opts.Enabled || spec.Mode == ProbeModeNone {
 		return Candidate{}, nil, false
 	}
 	now := m.opts.Now()
-	pool, startAdmission := m.getOrCreatePool(key, nodeName, spec, now)
+	pool, startAdmission := m.getOrCreatePool(key, nodeName, spec, owner, onActivated, now)
 	if pool == nil {
 		return Candidate{}, nil, false
 	}
@@ -186,7 +190,7 @@ func (m *Manager) Acquire(key TargetKey, nodeName string, spec ProbeSpec) (Candi
 	return pool.acquire(now)
 }
 
-func (m *Manager) getOrCreatePool(key TargetKey, nodeName string, spec ProbeSpec, now time.Time) (*targetPool, bool) {
+func (m *Manager) getOrCreatePool(key TargetKey, nodeName string, spec ProbeSpec, owner *nodeDialer, onActivated func(), now time.Time) (*targetPool, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -199,6 +203,12 @@ func (m *Manager) getOrCreatePool(key TargetKey, nodeName string, spec ProbeSpec
 		}
 		if len(p.spec.ObfsPSK) == 0 && len(spec.ObfsPSK) > 0 {
 			p.spec.ObfsPSK = append([]byte(nil), spec.ObfsPSK...)
+		}
+		if owner != nil && onActivated != nil {
+			if p.onActivated == nil {
+				p.onActivated = make(map[*nodeDialer]func())
+			}
+			p.onActivated[owner] = onActivated
 		}
 		start := false
 		if !p.probing {
@@ -215,6 +225,9 @@ func (m *Manager) getOrCreatePool(key TargetKey, nodeName string, spec ProbeSpec
 		return p, start
 	}
 	p := newTargetPool(key, nodeName, spec, m.opts, m.portMin, m.portMax)
+	if owner != nil && onActivated != nil {
+		p.onActivated = map[*nodeDialer]func(){owner: onActivated}
+	}
 	p.probing = true
 	m.pools[key] = p
 	return p, true
@@ -224,34 +237,64 @@ func (m *Manager) launchProbe(pool *targetPool, admission bool) {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		defer func() {
-			pool.mu.Lock()
-			pool.probing = false
-			pool.mu.Unlock()
+		var callbacks []func()
+		func() {
+			defer func() {
+				pool.mu.Lock()
+				pool.probing = false
+				pool.mu.Unlock()
+			}()
+
+			select {
+			case m.probeSem <- struct{}{}:
+				defer func() { <-m.probeSem }()
+			case <-m.ctx.Done():
+				return
+			}
+
+			// Re-check pool ownership in case OnGlobalAddrChange flushed it while queued.
+			m.mu.RLock()
+			current := m.pools[pool.key]
+			closed := m.closed
+			m.mu.RUnlock()
+			if closed || current != pool {
+				return
+			}
+
+			if admission {
+				callbacks = pool.runAdmission(m.ctx)
+			} else {
+				pool.runRevalidate(m.ctx)
+			}
 		}()
 
-		select {
-		case m.probeSem <- struct{}{}:
-			defer func() { <-m.probeSem }()
-		case <-m.ctx.Done():
+		if m.ctx.Err() != nil {
 			return
 		}
-
-		// Re-check pool ownership in case OnGlobalAddrChange flushed it while queued.
-		m.mu.RLock()
-		current := m.pools[pool.key]
-		closed := m.closed
-		m.mu.RUnlock()
-		if closed || current != pool {
-			return
-		}
-
-		if admission {
-			pool.runAdmission(m.ctx)
-		} else {
-			pool.runRevalidate(m.ctx)
+		for _, fn := range callbacks {
+			fn()
 		}
 	}()
+}
+
+// RegisterOnActivated stores a deduplicated callback invoked when a QUIC/UDP
+// target pool transitions into StateActive with zero leased entries.
+func (m *Manager) RegisterOnActivated(key TargetKey, owner *nodeDialer, fn func()) {
+	if m == nil || owner == nil || fn == nil {
+		return
+	}
+	m.mu.RLock()
+	p := m.pools[key]
+	m.mu.RUnlock()
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.onActivated == nil {
+		p.onActivated = make(map[*nodeDialer]func())
+	}
+	p.onActivated[owner] = fn
+	p.mu.Unlock()
 }
 
 // ReportBindConflict cools down the leased candidate and records a fallback.
