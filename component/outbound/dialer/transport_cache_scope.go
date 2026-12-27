@@ -41,6 +41,13 @@ func scopeTransportCacheDialer(d netproxy.Dialer, namespace string) netproxy.Dia
 	return &transportCacheScopedDialer{Dialer: d, namespace: namespace}
 }
 
+func (d *transportCacheScopedDialer) UnwrapDialer() netproxy.Dialer {
+	if d == nil {
+		return nil
+	}
+	return d.Dialer
+}
+
 func (d *transportCacheScopedDialer) DialContext(ctx context.Context, network, addr string) (netproxy.Conn, error) {
 	return d.Dialer.DialContext(ctx, network, addr)
 }

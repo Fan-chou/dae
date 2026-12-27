@@ -24,6 +24,7 @@ import (
 	"github.com/daeuniverse/dae/component/observation"
 	"github.com/daeuniverse/dae/component/outbound"
 	outbounddialer "github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/component/outbound/ecmp"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
 	"github.com/sirupsen/logrus"
@@ -624,6 +625,7 @@ func (s *adminServer) buildMux() *http.ServeMux {
 	mux.HandleFunc("/api/v1/debug/capture", s.withAdminAuth(s.handleCapture))
 	mux.HandleFunc("/api/v1/debug/evidence", s.withAdminAuth(s.handleEvidence))
 	mux.HandleFunc("/api/v1/debug/udp-recovery", s.withAdminAuth(s.handleUDPRecovery))
+	mux.HandleFunc("/api/v1/debug/ecmp", s.withAdminAuth(s.handleECMP))
 	if s.wsHub != nil {
 		mux.HandleFunc("/api/v1/ws", s.wsHub.handleWS)
 	}
@@ -1786,6 +1788,21 @@ func (s *adminServer) handleUDPRecovery(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeAdminJSON(w, http.StatusOK, plane.AdminUDPRecovery(after, process))
+}
+
+func (s *adminServer) handleECMP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAdminAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	plane, ok := s.currentPlane().(interface {
+		AdminECMP() ecmp.Snapshot
+	})
+	if !ok {
+		writeAdminAPIError(w, http.StatusServiceUnavailable, "ecmp_unavailable", "ECMP diagnostics unavailable")
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, plane.AdminECMP())
 }
 
 func (s *adminServer) handleEvidence(w http.ResponseWriter, r *http.Request) {

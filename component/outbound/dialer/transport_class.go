@@ -114,6 +114,6 @@ func (o *GlobalOption) cloneForTransportClass() *GlobalOption {
 		TcpCheckOptionRaw: TcpCheckOptionRaw{Log: tcp.Log, Raw: append([]string(nil), tcp.Raw...), ResolverNetwork: tcp.ResolverNetwork, Method: tcp.Method, DirectDialer: tcp.DirectDialer, SystemDNSResolver: tcp.SystemDNSResolver},
 		CheckDnsOptionRaw: CheckDnsOptionRaw{Raw: append([]string(nil), dns.Raw...), ResolverNetwork: dns.ResolverNetwork, Somark: dns.Somark, DirectDialer: dns.DirectDialer, SystemDNSResolver: dns.SystemDNSResolver},
 		CheckInterval:     o.CheckInterval, CheckTolerance: o.CheckTolerance, CheckDnsTcp: o.CheckDnsTcp,
-		SoMarkFromDae: o.SoMarkFromDae, Mptcp: o.Mptcp, TransportCacheNamespace: newTransportCacheNamespace(),
+		SoMarkFromDae: o.SoMarkFromDae, Mptcp: o.Mptcp, ECMPManager: o.ECMPManager, TransportCacheNamespace: newTransportCacheNamespace(),
 	}
 }

@@ -22,6 +22,7 @@ var patches = []patch{
 	patchBootstrapResolver,
 	patchQuality,
 	patchUDPReplyDrought,
+	patchEcmp,
 	patchCheckInterval,
 	patchTcpCheckHttpMethod,
 	patchEmptyDns,

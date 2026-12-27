@@ -97,6 +97,7 @@ func inheritGroupOptionRuntime(dst, src *dialer.GlobalOption) {
 		return
 	}
 	dst.DaeDNS = src.DaeDNS
+	dst.ECMPManager = src.ECMPManager
 	dst.TransportCacheNamespace = src.TransportCacheNamespace
 	dst.SetRuntimeDependencies(src.DirectDialer, src.FullconeDirectDialer, src.SystemDNSResolver)
 }

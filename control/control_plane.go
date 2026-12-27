@@ -34,6 +34,7 @@ import (
 	"github.com/daeuniverse/dae/component/observation"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/component/outbound/ecmp"
 	"github.com/daeuniverse/dae/component/outbound/quality"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/config"
@@ -50,6 +51,7 @@ import (
 type ControlPlane struct {
 	capture        *observation.Collector
 	captureGroup   string
+	ecmpManager    *ecmp.Manager
 	udpCrossFamily *UDPCrossFamilyStore
 	log            *logrus.Logger
 	directDialer   netproxy.Dialer
@@ -541,6 +543,26 @@ func NewControlPlaneWithContextOptions(
 	datReader := &routing.DatReaderOptimizer{Logger: log, LocationFinder: locationFinder}
 	option := dialer.NewGlobalOption(global, log)
 	option.SetRuntimeDependencies(directDialer, fullconeDirectDialer, systemDNSResolver)
+	ecmpPolicy, err := global.EcmpPolicy()
+	if err != nil {
+		return nil, err
+	}
+	var ecmpManager *ecmp.Manager
+	if ecmpPolicy.Enabled {
+		ecmpManager = ecmp.NewManager(context.Background(), ecmp.Options{
+			Enabled:             true,
+			PortMin:             ecmpPolicy.PortMin,
+			PortMax:             ecmpPolicy.PortMax,
+			EnableIPv6FlowLabel: ecmpPolicy.IPv6FlowLabel,
+			SoMark:              option.SoMarkFromDae,
+			Log:                 log,
+		})
+		option.SetECMPManager(ecmpManager)
+		deferFuncs = append(deferFuncs, func() error {
+			ecmpManager.Close()
+			return nil
+		})
+	}
 	option.DaeDNS, err = daedns.NewWithOption(log, global, dnsConfig, &daedns.NewOption{
 		DatReader:      datReader,
 		LocationFinder: locationFinder,
@@ -809,6 +831,9 @@ func NewControlPlaneWithContextOptions(
 	}
 	if len(uniqueProxyDialers) > 0 {
 		handleGlobalAddrChange := func() {
+			if ecmpManager != nil {
+				ecmpManager.OnGlobalAddrChange()
+			}
 			resetCount := 0
 			for _, d := range uniqueProxyDialers {
 				if d.ResetTransport() {
@@ -966,6 +991,12 @@ func NewControlPlaneWithContextOptions(
 	if option.DaeDNS != nil {
 		planeDeferFuncs = append(planeDeferFuncs, option.DaeDNS.Close)
 	}
+	if ecmpManager != nil {
+		planeDeferFuncs = append(planeDeferFuncs, func() error {
+			ecmpManager.Close()
+			return nil
+		})
+	}
 	deferFuncs = nil
 
 	var capture *observation.Collector
@@ -991,6 +1022,7 @@ func NewControlPlaneWithContextOptions(
 	plane = &ControlPlane{
 		capture:       capture,
 		captureGroup:  global.CaptureGroup,
+		ecmpManager:   ecmpManager,
 		log:           log,
 		directDialer:  directDialer,
 		runtimeStats:  newRuntimeStats(),

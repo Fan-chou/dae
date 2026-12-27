@@ -118,6 +118,29 @@ dae.@inbound[0].password=a'b"c
 UCI
 if run; then fail "a password with both quote kinds was accepted"; fi
 
+# --- ECMP options emitted only when enabled, and malformed ranges are rejected
+reset
+cat > "$tmp/uci" <<'UCI'
+dae.config.ecmp_source_port_opt=1
+dae.config.ecmp_source_port_range=21000-25000
+dae.config.ecmp_ipv6_flow_label=0
+UCI
+run || fail "valid ecmp options refused: $(cat "$tmp/err")"
+out=$(cat "$tmp/local.dae")
+for want in "ecmp_source_port_opt: true" "ecmp_source_port_range: '21000-25000'" "ecmp_ipv6_flow_label: false"; do
+	printf '%s\n' "$out" | grep -q -e "$want" || fail "missing /$want/ in:
+$out"
+done
+
+reset
+printf 'old\n' > "$tmp/local.dae"
+cat > "$tmp/uci" <<'UCI'
+dae.config.ecmp_source_port_opt=1
+dae.config.ecmp_source_port_range=bad
+UCI
+if run; then fail "malformed ecmp_source_port_range was accepted"; fi
+[ "$(cat "$tmp/local.dae")" = old ] || fail "local.dae was replaced on bad ecmp range"
+
 # --- admin_cors_origins rendering and validation
 reset
 cat > "$tmp/uci" <<'UCI'

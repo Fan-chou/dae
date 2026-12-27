@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/dae/component/daedns"
+	"github.com/daeuniverse/dae/component/outbound/ecmp"
 	D "github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/dialer/stickyip"
 	"github.com/daeuniverse/outbound/protocol/direct"
@@ -41,6 +42,7 @@ func NewFromLinkWithProxyCacheContext(ctx context.Context, gOption *GlobalOption
 		baseDirectDialer = direct.SymmetricDirect
 	}
 	baseDialer := newDefaultNetworkDialer(baseDirectDialer, gOption.SoMarkFromDae, gOption.Mptcp)
+	var ecmpWrapped bool
 	scopedBaseDialer := scopeTransportCacheDialer(baseDialer, gOption.TransportCacheNamespace)
 
 	// First, create the protocol dialer with direct dialer to get the property
@@ -64,6 +66,12 @@ func NewFromLinkWithProxyCacheContext(ctx context.Context, gOption *GlobalOption
 	proxyHost := controlPlaneAddressHost(p.Address)
 	var metadataRetirer establishedFlowMetadataRetirer
 
+	if gOption.ECMPManager != nil && gOption.ECMPManager.Enabled() {
+		baseDialer = ecmp.WrapNodeDialer(baseDialer, gOption.ECMPManager, extractECMPNodeMeta(p, normalizedLink))
+		ecmpWrapped = true
+		scopedBaseDialer = scopeTransportCacheDialer(baseDialer, gOption.TransportCacheNamespace)
+	}
+
 	if gOption.DaeDNS != nil {
 		baseDialer, err = gOption.DaeDNS.WrapNodeDialer(baseDialer, daedns.NodeMeta{
 			SubscriptionTag: subscriptionTag,
@@ -76,6 +84,16 @@ func NewFromLinkWithProxyCacheContext(ctx context.Context, gOption *GlobalOption
 		}
 		metadataRetirer, _ = baseDialer.(establishedFlowMetadataRetirer)
 		scopedBaseDialer = scopeTransportCacheDialer(baseDialer, gOption.TransportCacheNamespace)
+		releaseDialer()
+		d, _p, err = D.NewNetproxyDialerFromLink(scopedBaseDialer, &gOption.ExtraOption, normalizedLink)
+		if err != nil {
+			return nil, err
+		}
+		p = Property{
+			Property:        *_p,
+			SubscriptionTag: subscriptionTag,
+		}
+	} else if ecmpWrapped {
 		releaseDialer()
 		d, _p, err = D.NewNetproxyDialerFromLink(scopedBaseDialer, &gOption.ExtraOption, normalizedLink)
 		if err != nil {
@@ -309,6 +327,28 @@ func normalizeShadowTLSSIP003Plugin(plugin string) (string, bool) {
 		return plugin, false
 	}
 	return strings.Join(fields, ";"), true
+}
+
+func extractECMPNodeMeta(p Property, normalizedLink string) ecmp.NodeMeta {
+	meta := ecmp.NodeMeta{
+		Name:     p.Name,
+		Protocol: p.Protocol,
+	}
+	proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+	if proto != "hysteria2" && proto != "hy2" {
+		return meta
+	}
+	u, err := url.Parse(normalizedLink)
+	if err != nil {
+		return meta
+	}
+	q := u.Query()
+	if strings.EqualFold(q.Get("obfs"), "salamander") {
+		if psk := q.Get("obfs-password"); psk != "" {
+			meta.ObfsPSK = []byte(psk)
+		}
+	}
+	return meta
 }
 
 func NewFromLink(gOption *GlobalOption, iOption InstanceOption, link string, subscriptionTag string) (*Dialer, error) {

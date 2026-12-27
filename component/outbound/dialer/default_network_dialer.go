@@ -53,6 +53,13 @@ func newDefaultNetworkDialer(dialer netproxy.Dialer, mark uint32, mptcp bool) ne
 	}
 }
 
+func (d *defaultNetworkDialer) UnwrapDialer() netproxy.Dialer {
+	if d == nil {
+		return nil
+	}
+	return d.Dialer
+}
+
 func (d *defaultNetworkDialer) DialContext(ctx context.Context, network, addr string) (netproxy.Conn, error) {
 	conn, err := d.Dialer.DialContext(ctx, d.mergeNetwork(network), addr)
 	if err != nil {

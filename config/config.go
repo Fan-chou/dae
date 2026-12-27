@@ -106,6 +106,12 @@ type Global struct {
 	BandwidthMaxRx      string        `mapstructure:"bandwidth_max_rx" default:"0"`
 	UDPHopInterval      time.Duration `mapstructure:"udphop_interval" default:"30s"`
 	BpfConnStateMapSize uint32        `mapstructure:"bpf_conn_state_map_size" default:"65536"`
+
+	// Optional ECMP source-port and IPv6 flow-label optimization for public
+	// proxy landing nodes. Disabled by default so operators can opt in.
+	EcmpSourcePortOpt   bool   `mapstructure:"ecmp_source_port_opt" default:"false"`
+	EcmpSourcePortRange string `mapstructure:"ecmp_source_port_range" default:"20000-29999"`
+	EcmpIPv6FlowLabel   bool   `mapstructure:"ecmp_ipv6_flow_label" default:"true"`
 }
 
 type Utls struct {

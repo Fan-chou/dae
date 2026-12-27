@@ -31,6 +31,9 @@ isolate_groups=$(uci -q get dae.config.isolate_transport_groups || true)
 geoip_url=$(uci -q get dae.config.geoip_url || true)
 geosite_url=$(uci -q get dae.config.geosite_url || true)
 geodata_interval=$(uci -q get dae.config.geodata_interval || true)
+ecmp_opt=$(uci -q get dae.config.ecmp_source_port_opt || true)
+ecmp_range=$(uci -q get dae.config.ecmp_source_port_range || true)
+ecmp_flow_label=$(uci -q get dae.config.ecmp_ipv6_flow_label || true)
 
 # dae does not interpret escapes inside a quoted string, so pick the quote
 # that does not occur in the value.
@@ -222,6 +225,28 @@ umask 077
 		IFS=$old_ifs
 		[ -z "$list" ] || echo "    admin_cors_origins: ${list}"
 	fi
+	case $ecmp_opt in
+	1 | true | yes)
+		echo "    ecmp_source_port_opt: true"
+		if [ -n "$ecmp_range" ]; then
+			single_line "$ecmp_range" "ecmp_source_port_range" || exit 1
+			case $ecmp_range in
+			[0-9]*-[0-9]*)
+				echo "    ecmp_source_port_range: $(quote_dae "$ecmp_range")"
+				;;
+			*)
+				echo "dae.config.ecmp_source_port_range must have form low-high" >&2
+				exit 1
+				;;
+			esac
+		fi
+		case $ecmp_flow_label in
+		0 | false | no)
+			echo "    ecmp_ipv6_flow_label: false"
+			;;
+		esac
+		;;
+	esac
 	echo "}"
 
 	index=0

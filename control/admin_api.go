@@ -16,6 +16,7 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/component/outbound/ecmp"
 )
 
 var processStartedAt = time.Now().UTC()
@@ -98,6 +99,21 @@ type AdminMetricsSnapshot struct {
 	BpfOverflow       AdminBpfOverflow             `json:"bpf_overflow"`
 	TCPConnPanicCount uint64                       `json:"tcp_conn_panic_count"`
 	UDPReplyDrought   *AdminUDPReplyDroughtSummary `json:"udp_reply_drought,omitempty"`
+	ECMPOpt           *AdminECMPOptStats           `json:"ecmp_opt,omitempty"`
+}
+
+// AdminECMPOptStats exposes generation-scoped ECMP source-port and IPv6
+// flow-label optimization counters for GET /api/v1/metrics.
+type AdminECMPOptStats struct {
+	Enabled       bool   `json:"enabled"`
+	ActivePools   int    `json:"active_pools"`
+	WarmingPools  int    `json:"warming_pools"`
+	InactivePools int    `json:"inactive_pools"`
+	Hits          uint64 `json:"hits"`
+	Misses        uint64 `json:"misses"`
+	Fallbacks     uint64 `json:"fallbacks"`
+	Evictions     uint64 `json:"evictions"`
+	BindConflicts uint64 `json:"bind_conflicts"`
 }
 
 // AdminResolveDNSStats exposes per-generation node resolve_dns cache, fallback,
@@ -365,7 +381,30 @@ func (c *ControlPlane) AdminMetricsSnapshot() AdminMetricsSnapshot {
 			Excluded:   drought.Excluded,
 		}
 	}
+	if c.ecmpManager != nil && c.ecmpManager.Enabled() {
+		es := c.ecmpManager.Snapshot()
+		snap.ECMPOpt = &AdminECMPOptStats{
+			Enabled:       es.Enabled,
+			ActivePools:   es.ActivePools,
+			WarmingPools:  es.WarmingPools,
+			InactivePools: es.InactivePools,
+			Hits:          es.TotalHits,
+			Misses:        es.TotalMisses,
+			Fallbacks:     es.TotalFallbacks,
+			Evictions:     es.TotalEvictions,
+			BindConflicts: es.TotalBindConflicts,
+		}
+	}
 	return snap
+}
+
+// AdminECMP returns a secret-free snapshot of ECMP source-port and IPv6
+// flow-label optimization state for GET /api/v1/debug/ecmp.
+func (c *ControlPlane) AdminECMP() ecmp.Snapshot {
+	if c == nil || c.ecmpManager == nil {
+		return ecmp.Snapshot{Enabled: false}
+	}
+	return c.ecmpManager.Snapshot()
 }
 
 // AdminMetricsHistory returns downsampled rate history buckets for GET /api/v1/metrics/history.

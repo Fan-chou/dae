@@ -332,6 +332,15 @@ return view.extend({
 		o = s.option(form.Value, 'panel_url', _('面板地址'), _('独立前端面板 URL（可选，用于在顶部显示“打开面板”按钮）'));
 		o.placeholder = 'https://panel.example.com';
 
+		o = s.option(form.Flag, 'ecmp_source_port_opt', _('ECMP 源端口优选'), _('对公网代理落地节点自动探测并复用低延迟源端口（默认关闭）'));
+		o.default = '0';
+		o = s.option(form.Value, 'ecmp_source_port_range', _('ECMP 源端口段'), _('需避开系统临时端口段（如 32768-60999），至少 256 个端口'));
+		o.placeholder = '20000-29999';
+		o.depends('ecmp_source_port_opt', '1');
+		o = s.option(form.Flag, 'ecmp_ipv6_flow_label', _('IPv6 Flow Label 优选'), _('对 IPv6 代理节点同时采样 20-bit Flow Label'));
+		o.default = '1';
+		o.depends('ecmp_source_port_opt', '1');
+
 		s = m.section(form.NamedSection, 'config', 'dae', _('路由源'),
 			_('完整的 Mihomo 配置由 dae 自己读取、转换并合并，保留上一份有效副本。'));
 		o = s.option(form.Value, 'mihomo_config', _('本地 YAML'), _('填写则覆盖下面的“完整配置”订阅'));

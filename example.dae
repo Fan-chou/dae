@@ -65,6 +65,13 @@ global {
     # systems.
     disable_thp: false
 
+    # Optional ECMP source-port and IPv6 flow-label optimization for public proxy
+    # landing nodes. Disabled by default; lazily probes only active public nodes
+    # and falls back to kernel-selected ports if unavailable or on bind conflict.
+    # ecmp_source_port_opt: false
+    # ecmp_source_port_range: '20000-29999'
+    # ecmp_ipv6_flow_label: true
+
     ##### Interface and kernel options.
 
     # The LAN interface to bind. Use it if you want to proxy LAN.

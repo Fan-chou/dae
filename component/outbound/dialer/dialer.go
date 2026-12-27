@@ -21,6 +21,7 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/component/daedns"
+	"github.com/daeuniverse/dae/component/outbound/ecmp"
 	"github.com/daeuniverse/dae/config"
 	D "github.com/daeuniverse/outbound/dialer"
 	stickyip "github.com/daeuniverse/outbound/dialer/stickyip"
@@ -224,6 +225,9 @@ type GlobalOption struct {
 	CheckDnsTcp          bool
 	SoMarkFromDae        uint32
 	Mptcp                bool
+	// ECMPManager optionally selects low-latency source ports and IPv6 flow
+	// labels for public proxy landing nodes across the generation.
+	ECMPManager *ecmp.Manager
 	// TransportCacheNamespace isolates process-global transport caches
 	// across reload generations so a replacement control plane never reuses
 	// transports bound to the previous generation's dialer lifecycle.
@@ -290,6 +294,14 @@ func NewGlobalOption(global *config.Global, log *logrus.Logger) *GlobalOption {
 		Mptcp:                   global.Mptcp,
 		TransportCacheNamespace: newTransportCacheNamespace(),
 	}
+}
+
+// SetECMPManager installs the generation-scoped ECMP source-port optimizer.
+func (o *GlobalOption) SetECMPManager(mgr *ecmp.Manager) {
+	if o == nil {
+		return
+	}
+	o.ECMPManager = mgr
 }
 
 // SetRuntimeDependencies installs generation-scoped direct and DNS dependencies.
