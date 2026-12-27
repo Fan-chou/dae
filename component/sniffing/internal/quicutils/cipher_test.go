@@ -100,3 +100,39 @@ func TestKeys_PayloadDecrypt_(t *testing.T) {
 	}
 	t.Log(hex.EncodeToString(plaintext))
 }
+
+func TestParseVersionMvfstAndDrafts(t *testing.T) {
+	cases := []struct {
+		version uint32
+		want    Version
+		wantErr bool
+	}{
+		{0x00000001, Version_V1, false},
+		{0x6b3343cf, Version_V2, false},
+		{0xfaceb003, Version_V1, false},
+		{0xfaceb004, Version_V1, false},
+		{0xfaceb002, Version_Draft23_28, false},
+		{0xfaceb00e, Version_Draft23_28, false},
+		{0xfaceb010, Version_Draft23_28, false},
+		{0xfaceb011, Version_Draft23_28, false},
+		{0xfaceb012, Version_Draft23_28, false},
+		{0xfaceb013, Version_Draft23_28, false},
+		{0xfaceb00f, 0, true},
+		{0xff000017, Version_Draft23_28, false},
+		{0xff00001b, Version_Draft23_28, false},
+		{0xff00001c, Version_Draft23_28, false},
+		{0xff00001d, Version_Draft, false},
+	}
+	for _, tc := range cases {
+		got, err := ParseVersion(tc.version)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("ParseVersion(%#08x) succeeded (%v), want error", tc.version, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("ParseVersion(%#08x) = (%v, %v), want (%v, nil)", tc.version, got, err, tc.want)
+		}
+	}
+}

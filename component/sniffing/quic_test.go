@@ -6,12 +6,18 @@
 package sniffing
 
 import (
+	"crypto/aes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"math/rand"
 	"testing"
 	"time"
 
+	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/component/sniffing/internal/quicutils"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/crypto/hkdf"
 )
 
 var QuicStream2_2, _ = hex.DecodeString("cc0000000108e8da6ed9f385c987000044d026f109c2764c22f0ea2656550ea03e832d0ed5113eff115f2a057f77655cf5bbbb69fc98f7f70a3f407e0d94f37960c5ba5bd95a2df75f6f25020c2f2f21ddf9db5266bb4293991d58efec945468a820c61b743ca4b73663c3adcda58dee75607c5465e255b58477069a928687789c18c2ccb53911a47d64b83d5b58398ee4fd58f4f88f78788d5594218730cab9db3bac2fbfb947f2cb4eafb5e2964fce361042c622dfa7130afaf0e9d391ffc3aba2f5ee2f5c4d0dfaae0d71db2b3d7fab6dbccbb63d7961ddab55711d5a1beacf00ce5a82030a2c79c4ea65a2762f3b8e5f8fec8f6963b1a42c0f8a8d863225b2d6e7a15e9758e43095459e3d7ff88dc276605452b10de95a8795fe9952eb0b1eb200465ca9b00f98e2c4ad6a2a2e2bff2e2430438241525e1d16d5423c2262134a97056b7e86d5eb7eb2ac546086a3b8d7a97bc2263fa9a8b46f4b7d31cad63762c17a653b89593434aecf7a5e8fc169cfb5aa4a47e78ee817e115feceb9b68b29da6e15c647b7528980fb7cdc7c9ca660871228d0367f030f658d19ddddefe55908a2ec4ef5f5d89ec5aebee33f88a116c2857f7d1a2fd98321f28468a93938da406a68e4e660f0668fe49118812d5264073f28a8aa800c5970ef3f6fb4f0e9e4e48510700a5465c92886c50f2c6af570075f29f6a80636171f73d91864583d2d199e39b18623ee0cb489b449838bd9f7cd67ccc3e38f1b5a3ce08814f979f94db45cdcfa39a475e3efc4847def8e8e4c707a88d2f486fc85e10910ab0f1bbeb40468af777ff2bb0e655f1a006cde0d2e2ae036dafe60f110e859543699e0c9aa47eefa53d792b3cbcfa11ea1d3b55d3629de0345517d47f4e4c801104b81710ad28cd8611e150a1fc32160cb784cfcfdd908052cd43969b27929013edd2b0f3cd914590a32b2f99d4fc88873838b6fa0ec1450adb95f395988998801e85319fa448925ba767e3191df2b5b0983990beb4127216c93291a94463b453a4972c9a974742b0b22c935f4235c350120b6cf8296fc6d3c2812f74a17acf334e3c34ff9988f980e0cfff737a8b1a03508f47d8bf3748fbb5bd5ad7f1f47120c3a33822612f3a614aae7fe536b73db814aa4aac4b685aa1e7357309cf921b931113624881ce764feeff3292d2d794c6fa76529f3da8e6327e8f28aafe8b675a80ae3f478c65f1bf8fd7f2b140fea130dfa55982f0b0fcd61b42c8b2ea27a2b8bb44511eb44c1416ac16698f0ddb739e3d773f2afdd35bcfed0ffd7966aa3e727f8f08d02cab8d034a7ae363e42c9089901ddee147c98a856df4e5dcfeeb2f72e9edb12da513f32d99e1c653f4503e9a7f7fee1f4724ce9d6d530485362d993cb3bc4faff683327a02aee6f004bd9f98a8a4841091d48f5cd27af46431c66e68007750be57361e293650a0ae9fc9fa82ddf4483663c9805dc6e4a9b43529c0b2267cc3c0fb9084378acbda4962150a73e0c1b5aef6e40538d2630d8dbc2b084f9a53079cc73484906b7ad4a5021f280baf276a01b0fcea57d5c4284364f4d795645fc7bd8bb7d00021af924b75829e8a936e153676a182803537a23c76fee7c881e8063751ca0f5a585481b9077e9593734f9997e78b79ba38f6e13a1b631106a2ceddafdf51110b8bf07ec9337024355088d0bb3de2d46a03d3e3e7362b8b815613e36d746e5a9992f8e62ad5257e5798bd49b1a62717f02151b75a18e051df1292191d4")
@@ -495,5 +501,99 @@ func TestSniffQuicHugeLengthsRejected(t *testing.T) {
 		if err != ErrNotApplicable {
 			t.Fatalf("token=%v err=%v", token, err)
 		}
+	}
+}
+
+func encryptTestQuicInitial(t *testing.T, version uint32, dcid []byte, sni string) []byte {
+	t.Helper()
+	ver, err := quicutils.ParseVersion(version)
+	if err != nil {
+		t.Fatalf("ParseVersion(%#08x): %v", version, err)
+	}
+	hello := minimalClientHello(sni)
+	// CRYPTO frame: type=0x06, offset=0x00, len(varint 2-byte), payload.
+	payload := make([]byte, 0, 128)
+	payload = append(payload, 0x06, 0x00)
+	payload = append(payload, 0x40|byte(len(hello)>>8), byte(len(hello)))
+	payload = append(payload, hello...)
+	for len(payload) < 64 {
+		payload = append(payload, 0x00) // PADDING
+	}
+
+	const pnLen = 1
+	const aeadTagLen = 16
+	header := make([]byte, 0, 64)
+	header = append(header, 0xc0) // Long header, Initial, 1-byte PN
+	var vbuf [4]byte
+	binary.BigEndian.PutUint32(vbuf[:], version)
+	header = append(header, vbuf[:]...)
+	header = append(header, byte(len(dcid)))
+	header = append(header, dcid...)
+	header = append(header, 0x00) // SCID len = 0
+	header = append(header, 0x00) // Token len = 0
+	pktLen := pnLen + len(payload) + aeadTagLen
+	header = append(header, 0x40|byte(pktLen>>8), byte(pktLen))
+	pnOffset := len(header)
+	header = append(header, 0x01) // PN = 1
+
+	initialSecret := hkdf.Extract(sha256.New, dcid, ver.InitialSalt())
+	clientSecret, err := quicutils.HkdfExpandLabelFromPool(sha256.New, initialSecret, ver.InitialSecretLabel(), nil, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := quicutils.HkdfExpandLabelFromPool(sha256.New, clientSecret, ver.KeyLabel(), nil, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iv, err := quicutils.HkdfExpandLabelFromPool(sha256.New, clientSecret, ver.IvLabel(), nil, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hpKey, err := quicutils.HkdfExpandLabelFromPool(sha256.New, clientSecret, ver.HpLabel(), nil, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aead, err := common.NewGcm(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := append([]byte(nil), iv...)
+	nonce[len(nonce)-1] ^= 0x01
+	ciphertext := aead.Seal(nil, nonce, payload, header)
+
+	pkt := append(append([]byte(nil), header...), ciphertext...)
+	sampleOffset := pnOffset + quicutils.MaxPacketNumberLength
+	sample := pkt[sampleOffset : sampleOffset+quicutils.SampleSize]
+	hpBlock, err := aes.NewCipher(hpKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mask := make([]byte, hpBlock.BlockSize())
+	hpBlock.Encrypt(mask, sample)
+	pkt[0] ^= mask[0] & 0x0f
+	pkt[pnOffset] ^= mask[1]
+	return pkt
+}
+
+func TestSniffQuicMvfstVersions(t *testing.T) {
+	dcid := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	for _, tc := range []struct {
+		name    string
+		version uint32
+		sni     string
+	}{
+		{"mvfst draft-27", 0xfaceb002, "i.instagram.com"},
+		{"mvfst experimental", 0xfaceb00e, "graph.instagram.com"},
+		{"mvfst v1 alias", 0xfaceb003, "scontent.cdninstagram.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkt := encryptTestQuicInitial(t, tc.version, dcid, tc.sni)
+			sniffer := NewPacketSniffer(pkt, 50*time.Millisecond)
+			got, err := sniffer.SniffQuic()
+			if err != nil || got != tc.sni {
+				t.Fatalf("SniffQuic(%#08x) = (%q, %v), want (%q, nil)", tc.version, got, err, tc.sni)
+			}
+		})
 	}
 }

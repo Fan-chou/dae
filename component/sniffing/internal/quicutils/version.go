@@ -11,6 +11,7 @@ type Version int
 
 const (
 	Version_Draft = iota
+	Version_Draft23_28
 	Version_V1
 	Version_V2
 )
@@ -19,11 +20,18 @@ func ParseVersion(version uint32) (Version, error) {
 	switch version {
 	case 0x6b3343cf:
 		return Version_V2, nil
-	case 1, 0x51303530:
+	case 1, 0x51303530, 0xfaceb003, 0xfaceb004:
 		return Version_V1, nil
+	case 0xfaceb002, 0xfaceb00e, 0xfaceb010, 0xfaceb011, 0xfaceb012, 0xfaceb013:
+		return Version_Draft23_28, nil
+	case 0xfaceb00f:
+		return 0, fmt.Errorf("invalid mvfst version")
 	default:
 		if (version & 0x0f0f0f0f) == 0x0a0a0a0a {
 			return Version_V1, nil
+		}
+		if version >= 0xff000017 && version <= 0xff00001c {
+			return Version_Draft23_28, nil
 		}
 		if (version & 0xff000000) == 0xff000000 {
 			return Version_Draft, nil
@@ -36,6 +44,8 @@ func (v Version) InitialSalt() []byte {
 	switch v {
 	case Version_Draft:
 		return []byte{0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61, 0x11, 0xe0, 0x43, 0x90, 0xa8, 0x99}
+	case Version_Draft23_28:
+		return []byte{0xc3, 0xee, 0xf7, 0x12, 0xc7, 0x2e, 0xbb, 0x5a, 0x11, 0xa7, 0xd2, 0x43, 0x2b, 0xb4, 0x63, 0x65, 0xbe, 0xf9, 0xf5, 0x02}
 	case Version_V1:
 		return []byte{0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a}
 	case Version_V2:
@@ -47,9 +57,7 @@ func (v Version) InitialSalt() []byte {
 
 func (v Version) HpLabel() []byte {
 	switch v {
-	case Version_Draft:
-		fallthrough
-	case Version_V1:
+	case Version_Draft, Version_Draft23_28, Version_V1:
 		return []byte("quic hp")
 	case Version_V2:
 		return []byte("quicv2 hp")
@@ -59,9 +67,7 @@ func (v Version) HpLabel() []byte {
 }
 func (v Version) KeyLabel() []byte {
 	switch v {
-	case Version_Draft:
-		fallthrough
-	case Version_V1:
+	case Version_Draft, Version_Draft23_28, Version_V1:
 		return []byte("quic key")
 	case Version_V2:
 		return []byte("quicv2 key")
@@ -71,9 +77,7 @@ func (v Version) KeyLabel() []byte {
 }
 func (v Version) IvLabel() []byte {
 	switch v {
-	case Version_Draft:
-		fallthrough
-	case Version_V1:
+	case Version_Draft, Version_Draft23_28, Version_V1:
 		return []byte("quic iv")
 	case Version_V2:
 		return []byte("quicv2 iv")
