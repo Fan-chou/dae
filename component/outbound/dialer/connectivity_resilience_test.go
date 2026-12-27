@@ -9,7 +9,9 @@ import (
 	"net/netip"
 	"net/url"
 	"testing"
+	"time"
 
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/sirupsen/logrus"
@@ -134,5 +136,74 @@ func TestDialerResetTransportWalksChainAndClasses(t *testing.T) {
 	}
 	if outer.resets != 1 || inner.resets != 1 || childInner.resets != 1 {
 		t.Fatalf("resets = (outer=%d, inner=%d, child=%d), want (1, 1, 1)", outer.resets, inner.resets, childInner.resets)
+	}
+}
+
+func TestDnsRevivalRevivesMatchingDataUDPOnly(t *testing.T) {
+	d := newNamedTestDialer(t, "hy2-revival")
+	dns4 := &NetworkType{L4Proto: consts.L4ProtoStr_UDP, IpVersion: consts.IpVersionStr_4, IsDns: true, UdpHealthDomain: UdpHealthDomainDns}
+	dns6 := &NetworkType{L4Proto: consts.L4ProtoStr_UDP, IpVersion: consts.IpVersionStr_6, IsDns: true, UdpHealthDomain: UdpHealthDomainDns}
+	udp4 := &NetworkType{L4Proto: consts.L4ProtoStr_UDP, IpVersion: consts.IpVersionStr_4, UdpHealthDomain: UdpHealthDomainData}
+	udp6 := &NetworkType{L4Proto: consts.L4ProtoStr_UDP, IpVersion: consts.IpVersionStr_6, UdpHealthDomain: UdpHealthDomainData}
+
+	d.markUnavailableFromProxyFailure()
+	if d.MustGetAlive(dns4) || d.MustGetAlive(dns6) || d.MustGetAlive(udp4) || d.MustGetAlive(udp6) {
+		t.Fatal("expected all UDP slots dead after markUnavailableFromProxyFailure")
+	}
+
+	d.markAvailable(dns4, 25*time.Millisecond)
+	if !d.MustGetAlive(dns4) || !d.MustGetAlive(udp4) {
+		t.Fatalf("expected dns4 revival to revive udp4 (dns4=%v udp4=%v)", d.MustGetAlive(dns4), d.MustGetAlive(udp4))
+	}
+	if d.MustGetAlive(dns6) || d.MustGetAlive(udp6) {
+		t.Fatalf("dns4 revival must not revive v6 slots (dns6=%v udp6=%v)", d.MustGetAlive(dns6), d.MustGetAlive(udp6))
+	}
+	if got := d.AdmissionState(udp4); got == AdmissionDead {
+		t.Fatalf("udp4 admission = %v, want non-dead", got)
+	}
+}
+
+func TestHealthyDnsProbeRevivesIndependentlyDeadDataUDPAndWashesBackoff(t *testing.T) {
+	d := newNamedTestDialer(t, "hy2-periodic")
+	udp4 := &NetworkType{L4Proto: consts.L4ProtoStr_UDP, IpVersion: consts.IpVersionStr_4, UdpHealthDomain: UdpHealthDomainData}
+	d.ReportUnavailableForced(udp4, errors.New("data udp dead"))
+	d.incrementBackoffLevelByIndex(idxDataUdp)
+	if d.MustGetAlive(udp4) {
+		t.Fatal("expected udp4 dead after forced unavailable")
+	}
+	if d.getBackoffPenaltyByIndex(idxDataUdp) <= 0 {
+		t.Fatal("expected positive data-UDP backoff penalty")
+	}
+
+	d.reviveDataUDPFromHealthyDnsProbe(udp4)
+	if !d.MustGetAlive(udp4) {
+		t.Fatal("expected healthy DNS probe helper to revive udp4")
+	}
+	d.NotifyPeriodicCheckResultForType(udp4, true, false)
+	d.NotifyPeriodicCheckResultForType(udp4, true, false)
+	if d.getBackoffPenaltyByIndex(idxDataUdp) != 0 {
+		t.Fatalf("expected data-UDP backoff washed white to 0, got %v", d.getBackoffPenaltyByIndex(idxDataUdp))
+	}
+}
+
+func TestFailedDnsProbeDoesNotReviveDeadDataUDP(t *testing.T) {
+	d := newNamedTestDialer(t, "hy2-dns-fail")
+	dns4 := &NetworkType{L4Proto: consts.L4ProtoStr_UDP, IpVersion: consts.IpVersionStr_4, IsDns: true, UdpHealthDomain: UdpHealthDomainDns}
+	udp4 := &NetworkType{L4Proto: consts.L4ProtoStr_UDP, IpVersion: consts.IpVersionStr_4, UdpHealthDomain: UdpHealthDomainData}
+
+	d.ReportUnavailableForced(dns4, errors.New("dns fail"))
+	d.ReportUnavailableForced(udp4, errors.New("udp fail"))
+	cycle := &cycleResult{}
+	d.check(&CheckOption{
+		networkType: dns4,
+		CheckFunc: func(context.Context, *NetworkType) (bool, error) {
+			return false, errors.New("probe timeout")
+		},
+	}, false, cycle)
+	if cycle.udp4Success || !cycle.udp4Failure {
+		t.Fatalf("unexpected cycleResult: %+v", cycle)
+	}
+	if d.MustGetAlive(udp4) {
+		t.Fatal("failed dns4 probe must not revive dead udp4")
 	}
 }

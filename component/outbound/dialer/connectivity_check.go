@@ -862,6 +862,23 @@ func (d *Dialer) aliveBackground() {
 			// nodes (e.g. V4 OK, V6 broken) to eventually wash white their penalty.
 			d.NotifyPeriodicCheckResult(consts.L4ProtoStr_TCP, cycleRes.tcpSuccess, cycleRes.tcpFailure && !cycleRes.tcpSuccess)
 			d.NotifyPeriodicCheckResultForType(udp4CheckDnsOpt.networkType, cycleRes.udpSuccess, cycleRes.udpFailure && !cycleRes.udpSuccess)
+			dataUdpV4Typ := &NetworkType{
+				L4Proto:         consts.L4ProtoStr_UDP,
+				IpVersion:       consts.IpVersionStr_4,
+				UdpHealthDomain: UdpHealthDomainData,
+			}
+			dataUdpV6Typ := &NetworkType{
+				L4Proto:         consts.L4ProtoStr_UDP,
+				IpVersion:       consts.IpVersionStr_6,
+				UdpHealthDomain: UdpHealthDomainData,
+			}
+			d.NotifyPeriodicCheckResultForType(dataUdpV4Typ, cycleRes.udpSuccess, cycleRes.udpFailure && !cycleRes.udpSuccess)
+			if cycleRes.udp4Success && !cycleRes.udp4Failure && !d.MustGetAlive(dataUdpV4Typ) {
+				d.reviveDataUDPFromHealthyDnsProbe(dataUdpV4Typ)
+			}
+			if cycleRes.udp6Success && !cycleRes.udp6Failure && !d.MustGetAlive(dataUdpV6Typ) {
+				d.reviveDataUDPFromHealthyDnsProbe(dataUdpV6Typ)
+			}
 		}
 
 		// Targeted checks don't disturb the periodic timer — only full checks do.
@@ -1249,9 +1266,48 @@ func (d *Dialer) markAvailable(typ *NetworkType, latency time.Duration) (collect
 	d.NotifyHealthCheckResult(typ, true, isRevival)
 	if isRevival {
 		d.notifyAliveTransition(typ, true)
+		if typ.L4Proto == consts.L4ProtoStr_UDP && typ.EffectiveUdpHealthDomain() == UdpHealthDomainDns {
+			dataTyp := &NetworkType{
+				L4Proto:         consts.L4ProtoStr_UDP,
+				IpVersion:       typ.IpVersion,
+				UdpHealthDomain: UdpHealthDomainData,
+			}
+			if !d.MustGetAlive(dataTyp) {
+				d.reviveDataUDPFromHealthyDnsProbe(dataTyp)
+			}
+		}
 	}
 
 	return update, avg
+}
+
+func (d *Dialer) reviveDataUDPFromHealthyDnsProbe(dataTyp *NetworkType) {
+	if d == nil || dataTyp == nil || dataTyp.L4Proto != consts.L4ProtoStr_UDP || dataTyp.EffectiveUdpHealthDomain() != UdpHealthDomainData {
+		return
+	}
+	if d.MustGetAlive(dataTyp) {
+		return
+	}
+	d.collectionFineMu.Lock()
+	idx := dataTyp.Index()
+	collection := d.collections[idx]
+	d.failCount[idx] = 0
+	d.trafficFailCount[idx].Store(0)
+	wasAlive := collection.Alive.Swap(true)
+	update := collectionUpdate{
+		alive:             true,
+		revived:           !wasAlive,
+		movingAverage:     collection.MovingAverage,
+		aliveDialerGroups: d.snapshotAliveDialerGroupsLocked(collection),
+	}
+	d.collectionFineMu.Unlock()
+	if !wasAlive {
+		d.health.observeTrafficSuccess(idx, time.Now())
+		d.NotifyHealthCheckResult(dataTyp, true, true)
+		d.notifyAliveTransition(dataTyp, true)
+		d.maybeLogAdmission(dataTyp)
+		d.informDialerGroupUpdate(update)
+	}
 }
 
 func (d *Dialer) markAvailableTraffic(typ *NetworkType) collectionUpdate {
@@ -1415,6 +1471,13 @@ func (d *Dialer) check(opts *CheckOption, isResuscitation bool, cycle *cycleResu
 				cycle.tcpSuccess = true
 			} else {
 				cycle.udpSuccess = true
+				if opts.networkType.EffectiveUdpHealthDomain() == UdpHealthDomainDns {
+					if opts.networkType.IpVersion == consts.IpVersionStr_6 {
+						cycle.udp6Success = true
+					} else {
+						cycle.udp4Success = true
+					}
+				}
 			}
 			cycle.Unlock()
 		}
@@ -1473,6 +1536,13 @@ func (d *Dialer) check(opts *CheckOption, isResuscitation bool, cycle *cycleResu
 				cycle.tcpFailure = true
 			} else {
 				cycle.udpFailure = true
+				if opts.networkType.EffectiveUdpHealthDomain() == UdpHealthDomainDns {
+					if opts.networkType.IpVersion == consts.IpVersionStr_6 {
+						cycle.udp6Failure = true
+					} else {
+						cycle.udp4Failure = true
+					}
+				}
 			}
 			cycle.Unlock()
 		}
@@ -1556,8 +1626,12 @@ func (d *Dialer) DnsCheck(ctx context.Context, dns netip.AddrPort, network strin
 
 type cycleResult struct {
 	sync.Mutex
-	tcpSuccess bool
-	tcpFailure bool
-	udpSuccess bool
-	udpFailure bool
+	tcpSuccess  bool
+	tcpFailure  bool
+	udpSuccess  bool
+	udpFailure  bool
+	udp4Success bool
+	udp4Failure bool
+	udp6Success bool
+	udp6Failure bool
 }
