@@ -168,3 +168,78 @@ func TestSendHTTPDNSHardening(t *testing.T) {
 		t.Fatalf("unexpected unpacked DNS reply: %+v", msg)
 	}
 }
+
+func TestSendHTTPDNSIPv6HostHeader(t *testing.T) {
+	reply := new(dnsmessage.Msg)
+	reply.SetQuestion("example.com.", dnsmessage.TypeA)
+	reply.SetReply(reply)
+	replyWire, err := reply.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		upstream dns.Upstream
+		wantHost string
+	}{
+		{
+			name:     "ipv6 default port 443",
+			upstream: dns.Upstream{Hostname: "2606:4700:4700::1111", Port: 443, Path: "/dns-query"},
+			wantHost: "[2606:4700:4700::1111]",
+		},
+		{
+			name:     "ipv6 unset port",
+			upstream: dns.Upstream{Hostname: "2606:4700:4700::1111", Port: 0, Path: "/dns-query"},
+			wantHost: "[2606:4700:4700::1111]",
+		},
+		{
+			name:     "ipv6 custom port",
+			upstream: dns.Upstream{Hostname: "2606:4700:4700::1111", Port: 8443, Path: "/dns-query"},
+			wantHost: "[2606:4700:4700::1111]:8443",
+		},
+		{
+			name:     "ipv4 default port 443",
+			upstream: dns.Upstream{Hostname: "1.1.1.1", Port: 443, Path: "/dns-query"},
+			wantHost: "1.1.1.1",
+		},
+		{
+			name:     "domain default port 443",
+			upstream: dns.Upstream{Hostname: "dns.example", Port: 443, Path: "/dns-query"},
+			wantHost: "dns.example",
+		},
+		{
+			name:     "domain custom port",
+			upstream: dns.Upstream{Hostname: "dns.example", Port: 8443, Path: "/dns-query"},
+			wantHost: "dns.example:8443",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotHost string
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				gotHost = r.Host
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/dns-message"}},
+					Body:       io.NopCloser(bytes.NewReader(replyWire)),
+					Request:    r,
+				}, nil
+			})}
+			target := "127.0.0.1:443"
+			if tc.upstream.Port != 0 {
+				target = net.JoinHostPort(tc.upstream.Hostname, "443")
+				if tc.upstream.Port == 8443 {
+					target = net.JoinHostPort(tc.upstream.Hostname, "8443")
+				}
+			}
+			if _, err := SendHTTPDNS(context.Background(), client, target, &tc.upstream, replyWire); err != nil {
+				t.Fatalf("SendHTTPDNS() error = %v", err)
+			}
+			if gotHost != tc.wantHost {
+				t.Fatalf("req.Host = %q, want %q", gotHost, tc.wantHost)
+			}
+		})
+	}
+}

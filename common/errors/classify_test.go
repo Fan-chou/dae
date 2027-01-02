@@ -35,6 +35,8 @@ func TestClassifyForwardError(t *testing.T) {
 
 		{"bare short buffer", io.ErrShortBuffer, ClassDatagramDropped},
 		{"typed drop with other cause", netproxy.DatagramDropped(stderrors.New("unattributable source")), ClassDatagramDropped},
+		{"typed drop short SS packet", netproxy.DatagramDropped(stderrors.New("short length to decrypt")), ClassDatagramDropped},
+		{"typed drop bad SS metadata", netproxy.DatagramDropped(stderrors.New("bad metadata type: 3; should be ip")), ClassDatagramDropped},
 		{"wrapped short buffer", fmt.Errorf("read udp: %w", io.ErrShortBuffer), ClassDatagramDropped},
 		{"domain resolution", protocol.ErrDomainResolution, ClassDatagramDropped},
 		{"wrapped domain resolution", fmt.Errorf("recv: %w: host.example: no address", protocol.ErrDomainResolution), ClassDatagramDropped},

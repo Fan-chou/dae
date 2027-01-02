@@ -12,8 +12,12 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,7 +65,7 @@ func SendHTTPDNS(ctx context.Context, client *http.Client, target string, upstre
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/dns-message")
-	req.Host = upstream.Hostname
+	req.Host = httpHostHeader(upstream)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -94,6 +98,23 @@ func SendHTTPDNS(ctx context.Context, client *http.Client, target string, upstre
 		return nil, err
 	}
 	return &msg, nil
+}
+
+// httpHostHeader formats the HTTP Host header for a DoH upstream.
+// url.URL.Hostname() strips brackets from IPv6 literals (needed for TLS
+// ServerName), so IPv6 hosts must be re-bracketed for RFC 9110 Host headers.
+func httpHostHeader(upstream *dns.Upstream) string {
+	host := upstream.Hostname
+	if upstream.Port != 0 && upstream.Port != 443 {
+		return net.JoinHostPort(host, strconv.Itoa(int(upstream.Port)))
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() {
+		return "[" + host + "]"
+	}
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		return "[" + host + "]"
+	}
+	return host
 }
 
 // SendStreamDNS writes data with its two-byte big-endian length prefix to
