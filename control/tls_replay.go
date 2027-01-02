@@ -371,7 +371,7 @@ func (r *tlsReplayConn) replayLocked(failedStream netproxy.Conn, triggerErr erro
 			if newRes.Dialer != nil {
 				r.excluded[newRes.Dialer] = struct{}{}
 			}
-			newRes.SelectPath.RecoveryFinish()
+			newRes.SelectPath.RecoveryFail("early_replay_failed")
 			newRes.Quality.Fail()
 			if newRes.Outbound != nil {
 				newRes.Outbound.FailSitePath(pinSiteSubject(newRes.StickySite, newRes.SniffedDomain), newRes.Dialer, newRes.SelectPath)
@@ -417,7 +417,7 @@ func (r *tlsReplayConn) replayLocked(failedStream netproxy.Conn, triggerErr erro
 }
 
 func failEarlyReplayBinding(binding TcpFlowBinding, err error) {
-	binding.Egress.SelectPath.RecoveryFinish()
+	binding.Egress.SelectPath.RecoveryFail("early_replay_failed")
 	binding.Egress.Quality.Fail()
 	if binding.Egress.Outbound != nil && binding.Egress.Dialer != nil {
 		binding.Egress.Outbound.FailSitePath(

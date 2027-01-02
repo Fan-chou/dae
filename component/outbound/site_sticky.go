@@ -7,9 +7,11 @@ package outbound
 
 import (
 	"container/list"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
@@ -17,66 +19,166 @@ import (
 )
 
 const (
-	siteStickyTTL        = time.Hour
-	siteStickyMaxEntries = 4096
-	siteStickyMinDwell   = 30 * time.Second
-	siteStickyHoldDown   = 60 * time.Second
-	// siteStickyReclaimAfter is the legacy UDP reclaim age (unchanged); TCP
-	// uses the longer siteStickyRecoveryAfter before a verified recovery trial.
-	siteStickyReclaimAfter    = 2 * time.Minute
-	siteStickyRecoveryAfter   = 5 * time.Minute
-	siteStickySlowBeforeProbe = 2
-	siteStickyMaxAltTries     = 2
+	siteStickyTTL                   = time.Hour
+	siteStickyMaxEntries            = 2048
+	siteStickyMinDwell              = 30 * time.Second
+	siteStickyHoldDown              = 60 * time.Second
+	siteStickyFallbackRecoverAfter  = 90 * time.Second
+	siteStickyUrlTestRefreshAfter   = 5 * time.Minute
+	siteStickyUrlTestRecheck        = 2 * time.Minute
+	siteStickyUrlTestMinMargin      = 50 * time.Millisecond
+	siteStickyTrialTimeout          = 30 * time.Second
+	siteStickyAbandonFlowCooldown   = 15 * time.Second
+	siteStickySiteSwitchCap         = 3
+	siteStickySiteSwitchWindow      = 15 * time.Minute
+	siteStickyMaxConcurrentTrials   = 4
+	siteStickyTrialMinInterval      = 250 * time.Millisecond
+	siteStickyDiagnosticWindow      = 30 * time.Minute
 )
 
-// siteStickyEntry remembers one site→leaf pin plus the anti-flap bookkeeping
-// that stops a recovered or slightly-better node from yanking the site back
-// within seconds.
+// stickyNetwork separates IPv4/IPv6 and TCP/UDP inside the single per-group
+// siteStickyTable so a TCP6 dial never evicts a TCP4 pin and UDP shares the
+// exact same lifecycle, recovery, and snapshot machinery as TCP.
+type stickyNetwork uint8
+
+const (
+	stickyNetUnset stickyNetwork = iota
+	stickyNetTCP4
+	stickyNetTCP6
+	stickyNetUDP4
+	stickyNetUDP6
+)
+
+func stickyNetworkFromType(nt *dialer.NetworkType) stickyNetwork {
+	if nt == nil {
+		return stickyNetTCP4
+	}
+	if nt.L4Proto == consts.L4ProtoStr_UDP {
+		if nt.IpVersion == consts.IpVersionStr_6 {
+			return stickyNetUDP6
+		}
+		return stickyNetUDP4
+	}
+	if nt.IpVersion == consts.IpVersionStr_6 {
+		return stickyNetTCP6
+	}
+	return stickyNetTCP4
+}
+
+func (n stickyNetwork) normalize() stickyNetwork {
+	if n < stickyNetTCP4 || n > stickyNetUDP6 {
+		return stickyNetTCP4
+	}
+	return n
+}
+
+func (n stickyNetwork) index() int {
+	return int(n.normalize()) - 1
+}
+
+func (n stickyNetwork) isUDP() bool {
+	return n == stickyNetUDP4 || n == stickyNetUDP6
+}
+
+func (n stickyNetwork) l4Name() string {
+	if n.isUDP() {
+		return "udp"
+	}
+	return "tcp"
+}
+
+func (n stickyNetwork) String() string {
+	switch n.normalize() {
+	case stickyNetTCP6:
+		return "tcp6"
+	case stickyNetUDP4:
+		return "udp4"
+	case stickyNetUDP6:
+		return "udp6"
+	default:
+		return "tcp4"
+	}
+}
+
+func (n stickyNetwork) matchesFilter(filter string) bool {
+	switch filter {
+	case "":
+		return true
+	case "tcp":
+		return !n.isUDP()
+	case "udp":
+		return n.isUDP()
+	default:
+		return n.String() == filter
+	}
+}
+
+type stickyKey struct {
+	net  stickyNetwork
+	site string
+}
+
+// siteStickyEntry remembers one (L4, IPVersion, site)→leaf pin plus the
+// anti-flap bookkeeping for verified canary trials.
 type siteStickyEntry struct {
-	nextRecovery     time.Time
-	recovery         *stickyRecovery
-	recoveryFailures int
-	recoverySwitches []time.Time
-	recoveryDwell    time.Time
-	leaf             *dialer.Dialer
-	pinnedAt         time.Time
-	lastSuccess      time.Time
-	consecutiveSlow  int
-	triedAlts        int
-	probeNext        bool
-	probeArmed       bool
-	converged        bool
-	holdDownUntil    map[*dialer.Dialer]time.Time
-	touchedAt        time.Time
-	lru              *list.Element
-	live             bool
+	leaf          *dialer.Dialer
+	pinnedAt      time.Time
+	lastSuccess   time.Time
+	touchedAt     time.Time
+	holdDownUntil map[*dialer.Dialer]time.Time
+
+	trial         *stickyTrial
+	nextTrialAt   time.Time
+	trialFailures int
+	trialTarget   *dialer.Dialer
+	switchTimes   []time.Time
+
+	lru  *list.Element
+	live bool
+}
+
+type stickyL4Stats struct {
+	diagnosticReasons map[string]uint64
+	lastProbeAt       time.Time
+	lastRecoveryAt    time.Time
+	switches          []time.Time
 }
 
 type siteStickyTable struct {
-	diagnosticReasons                       map[string]uint64
-	recoveryLogAt                           time.Time
-	recoveryLogCount, recoveryLogSuppressed int
-	lastRecoveryProbe                       time.Time
-	recoveryLog                             func(string, string, *stickyRecovery, time.Time)
-	recoverySwitches                        []time.Time
-	lastRecovery                            time.Time
-	mu                                      sync.Mutex
-	detached                                bool
-	entries                                 map[string]*siteStickyEntry
-	blockingKeys                            map[string]struct{}
-	kernelDirectBlocked                     bool
-	onKernelDirectChange                    func()
-	liveLRU                                 *list.List
-	deadLRU                                 *list.List
+	mu                  sync.Mutex
+	detached            bool
+	qualityEnforced     atomic.Bool
+	entries             map[stickyKey]*siteStickyEntry
+	blockingKeys        [4]map[stickyKey]struct{}
+	kernelDirectBlocked [4]bool
+	onKernelDirect      func()
+
+	activeTrials   int
+	lastTrialStart time.Time
+	l4Stats        [2]stickyL4Stats // 0 = tcp, 1 = udp
+
+	recoveryLogAt         time.Time
+	recoveryLogCount      int
+	recoveryLogSuppressed int
+	recoveryLog           func(reason string, key stickyKey, r *stickyTrial, next time.Time)
+
+	liveLRU *list.List
+	deadLRU *list.List
 }
 
 func newSiteStickyTable() *siteStickyTable {
 	return &siteStickyTable{
-		entries:      make(map[string]*siteStickyEntry),
-		blockingKeys: make(map[string]struct{}),
-		liveLRU:      list.New(),
-		deadLRU:      list.New(),
+		entries: make(map[stickyKey]*siteStickyEntry),
+		liveLRU: list.New(),
+		deadLRU: list.New(),
 	}
+}
+
+func l4StatsIndex(net stickyNetwork) int {
+	if net.isUDP() {
+		return 1
+	}
+	return 0
 }
 
 func (t *siteStickyTable) setKernelDirectChangeCallback(cb func()) {
@@ -88,7 +190,7 @@ func (t *siteStickyTable) setKernelDirectChangeCallback(cb func()) {
 	if t.detached {
 		return
 	}
-	t.onKernelDirectChange = cb
+	t.onKernelDirect = cb
 }
 
 func (t *siteStickyTable) detach() {
@@ -99,9 +201,13 @@ func (t *siteStickyTable) detach() {
 	defer t.mu.Unlock()
 	t.detached = true
 	t.entries = nil
-	t.blockingKeys = nil
-	t.kernelDirectBlocked = false
-	t.onKernelDirectChange = nil
+	for i := range t.blockingKeys {
+		t.blockingKeys[i] = nil
+		t.kernelDirectBlocked[i] = false
+	}
+	t.activeTrials = 0
+	t.onKernelDirect = nil
+	t.recoveryLog = nil
 	t.liveLRU = nil
 	t.deadLRU = nil
 }
@@ -134,12 +240,13 @@ type internedSelectPath struct {
 
 // SelectPath is the recorded nested member plus interned sticky tables for
 // one Select. Slow-handshake, PinSite snapshots, and admin identity must use
-// this path. The token is comparable (NestedMember plus interned pointer) so
-// snapshot caches key on WithoutRecovery(); the table slice lives once per unique table
-// sequence on the group, not per flow or per nested member, and is not
-// truncated.
+// this path. The token is comparable (NestedMember plus network plus interned
+// pointer) so snapshot caches key on WithoutRecovery(); the table slice lives
+// once per unique table sequence on the group, not per flow or per nested
+// member, and is not truncated.
 type SelectPath struct {
-	recovery     *stickyRecovery
+	trial        *stickyTrial
+	network      stickyNetwork
 	NestedMember string
 	p            *internedSelectPath
 }
@@ -153,7 +260,8 @@ const selectPathInlineCap = 8
 // inline so nested Select does not heap-allocate a slice per layer; extra
 // holds tables beyond the inline cap without truncating.
 type selectPathBuilder struct {
-	recovery     *stickyRecovery
+	trial        *stickyTrial
+	network      stickyNetwork
 	NestedMember string
 	n            int
 	inline       [selectPathInlineCap]*siteStickyTable
@@ -186,17 +294,18 @@ type nestedSelectMemoKey struct {
 }
 
 type nestedSelectMemoVal struct {
-	recovery     *stickyRecovery
-	d            *dialer.Dialer
-	latency      time.Duration
-	network      *dialer.NetworkType
-	stable       bool
-	err          error
-	nestedMember string
-	n            int
-	inline       [selectPathInlineCap]*siteStickyTable
-	extra        []*siteStickyTable
-	skip         []*dialer.Dialer
+	trial           *stickyTrial
+	selectedNetwork stickyNetwork
+	d               *dialer.Dialer
+	latency         time.Duration
+	network         *dialer.NetworkType
+	stable          bool
+	err             error
+	nestedMember    string
+	n               int
+	inline          [selectPathInlineCap]*siteStickyTable
+	extra           []*siteStickyTable
+	skip            []*dialer.Dialer
 }
 
 func (p SelectPath) HasSiteSticky() bool {
@@ -211,7 +320,10 @@ func (p SelectPath) stickyTables() []*siteStickyTable {
 }
 
 func internSelectPath(g *DialerGroup, b selectPathBuilder) (result SelectPath) {
-	defer func() { result.recovery = b.recovery }()
+	defer func() {
+		result.trial = b.trial
+		result.network = b.network
+	}()
 	if b.NestedMember == "" && b.n == 0 {
 		return SelectPath{}
 	}
@@ -312,7 +424,14 @@ func (p *selectPathBuilder) addSticky(g *DialerGroup, nt *dialer.NetworkType) {
 	if p == nil || g == nil || !g.usesSiteSticky() || g.siteSticky == nil {
 		return
 	}
-	p.addTable(g.stickyTable(nt))
+	p.addTable(g.siteSticky)
+}
+
+func (p *selectPathBuilder) setNetwork(nt *dialer.NetworkType) {
+	if p == nil {
+		return
+	}
+	p.network = stickyNetworkFromType(nt)
 }
 
 func (p *selectPathBuilder) adopt(member dialerGroupMember, sub *selectPathBuilder) {
@@ -329,7 +448,10 @@ func (p *selectPathBuilder) adopt(member dialerGroupMember, sub *selectPathBuild
 	if sub == nil {
 		return
 	}
-	p.recovery = sub.recovery
+	p.trial = sub.trial
+	if sub.network != stickyNetUnset {
+		p.network = sub.network
+	}
 	for i := 0; i < sub.n; i++ {
 		p.addTable(sub.tableAt(i))
 	}
@@ -359,6 +481,7 @@ func childSelectPath(parent *selectPathBuilder) selectPathBuilder {
 	var child selectPathBuilder
 	if parent != nil {
 		child.memo = parent.memo
+		child.network = parent.network
 	}
 	return child
 }
@@ -425,7 +548,8 @@ func (p *selectPathBuilder) restoreMemoPath(v nestedSelectMemoVal) {
 	if p == nil {
 		return
 	}
-	p.recovery = v.recovery
+	p.trial = v.trial
+	p.network = v.selectedNetwork
 	p.NestedMember = v.nestedMember
 	p.n = v.n
 	p.inline = v.inline
@@ -437,7 +561,8 @@ func (p *selectPathBuilder) captureMemo(d *dialer.Dialer, latency time.Duration,
 	if p == nil {
 		return v
 	}
-	v.recovery = p.recovery
+	v.trial = p.trial
+	v.selectedNetwork = p.network
 	v.nestedMember = p.NestedMember
 	v.n = p.n
 	v.inline = p.inline
@@ -521,7 +646,7 @@ func (g *DialerGroup) collectStickyTablesOnSelectedPath(d *dialer.Dialer, networ
 	}
 	var out []*siteStickyTable
 	if g.usesSiteSticky() && g.siteSticky != nil && (d == nil || g.hasConcreteMember(d)) {
-		out = append(out, g.stickyTable(networkType))
+		out = append(out, g.siteSticky)
 	}
 	if len(g.nestedMembers) == 0 {
 		return uniqueStickyTables(out)
@@ -556,19 +681,67 @@ func (g *DialerGroup) collectStickyTablesContainingSeen(d *dialer.Dialer, seen m
 	return out
 }
 
-// PinSite records a confirmed first-byte success for this site. Degraded does
-// not unpin; a later connection reuses the same leaf until Dead, this-site
-// failure, or a bounded site-unfriendly probe.
-func (g *DialerGroup) PinSite(site string, d *dialer.Dialer, slow bool) {
+func (t *siteStickyTable) keyFor(net stickyNetwork, site string) stickyKey {
+	net = net.normalize()
+	var s string
+	if !net.isUDP() && t != nil && t.qualityEnforced.Load() {
+		s = StickyKey(site)
+	} else {
+		s = SiteKey(site)
+	}
+	if s == "" {
+		return stickyKey{}
+	}
+	return stickyKey{net: net, site: s}
+}
+
+func (g *DialerGroup) stickyKeyFor(net stickyNetwork, site string) string {
+	net = net.normalize()
+	if !net.isUDP() && g != nil && g.qualityEnforced() {
+		return StickyKey(site)
+	}
+	return SiteKey(site)
+}
+
+func (g *DialerGroup) qualityEnforced() bool {
+	return g != nil && g.quality != nil && g.quality.options.Mode == "enforce"
+}
+
+func (g *DialerGroup) defaultStickyNetwork() stickyNetwork {
+	if g != nil && g.establishedSnapshot {
+		return g.snapshotNetwork.normalize()
+	}
+	return stickyNetTCP4
+}
+
+// PinSite records a confirmed first-byte success for this site. The slow
+// parameter is retained for call-site compatibility and ignored: origin TTFB
+// must never evict a working proxy leaf.
+func (g *DialerGroup) PinSite(site string, d *dialer.Dialer, _ bool) {
 	if g == nil || d == nil {
 		return
 	}
+	g.pinSiteForStickyNetwork(g.defaultStickyNetwork(), site, d)
+}
+
+// PinSiteForNetwork records a confirmed first-byte (or UDP reply) success for
+// the exact (L4, IPVersion, site) slot.
+func (g *DialerGroup) PinSiteForNetwork(nt *dialer.NetworkType, site string, d *dialer.Dialer) {
+	if g == nil || d == nil {
+		return
+	}
+	net := g.defaultStickyNetwork()
+	if nt != nil {
+		net = stickyNetworkFromType(nt)
+	}
+	g.pinSiteForStickyNetwork(net, site, d)
+}
+
+func (g *DialerGroup) pinSiteForStickyNetwork(net stickyNetwork, site string, d *dialer.Dialer) {
 	now := g.now()
 	stillMember := g.pinStillMember()
 	for _, table := range g.collectStickyTablesContaining(d) {
-		// Contention makes a slow sample inconclusive, but a confirmed
-		// first byte still updates the successful leaf after failover.
-		table.pin(site, d, now, slow && !d.LoadContext(now).DeferQuality(), stillMember)
+		table.pin(net, site, d, now, stillMember)
 	}
 }
 
@@ -587,31 +760,64 @@ func (g *DialerGroup) FailSite(site string, d *dialer.Dialer) {
 	if g == nil || d == nil {
 		return
 	}
+	g.failSiteForStickyNetwork(g.defaultStickyNetwork(), site, d)
+}
+
+// FailSiteForNetwork forgets the pin and hold-downs d for the exact
+// (L4, IPVersion, site) slot.
+func (g *DialerGroup) FailSiteForNetwork(nt *dialer.NetworkType, site string, d *dialer.Dialer) {
+	if g == nil || d == nil {
+		return
+	}
+	net := g.defaultStickyNetwork()
+	if nt != nil {
+		net = stickyNetworkFromType(nt)
+	}
+	g.failSiteForStickyNetwork(net, site, d)
+}
+
+func (g *DialerGroup) failSiteForStickyNetwork(net stickyNetwork, site string, d *dialer.Dialer) {
 	now := g.now()
 	for _, table := range g.collectStickyTablesContaining(d) {
-		table.fail(site, d, now)
+		table.fail(net, site, d, now)
+	}
+	if g.quality != nil && !net.isUDP() {
+		g.quality.onSiteFail(net, g.stickyKeyFor(net, site), d)
 	}
 }
 
-// FailSitePath is FailSite using the tables recorded by the original Select.
-// An empty path is a no-op: membership collection would hold-down unused
-// sticky siblings that share the failed leaf.
+// FailSitePath is FailSite using the tables and network recorded by the
+// original Select. An empty path is a no-op: membership collection would
+// hold-down unused sticky siblings that share the failed leaf.
 func (g *DialerGroup) FailSitePath(site string, d *dialer.Dialer, path SelectPath) {
 	if g == nil || d == nil || !path.HasSiteSticky() {
 		return
 	}
+	net := path.network.normalize()
 	now := g.now()
 	for _, table := range path.stickyTables() {
-		table.fail(site, d, now)
+		table.fail(net, site, d, now)
+	}
+	if !net.isUDP() {
+		g.notifyQualitySiteFail(path, net, site, d)
 	}
 }
 
-func (t *siteStickyTable) pin(site string, d *dialer.Dialer, now time.Time, slow bool, stillMember func(*dialer.Dialer) bool) {
-	if t == nil {
+func (g *DialerGroup) notifyQualitySiteFail(path SelectPath, net stickyNetwork, site string, d *dialer.Dialer) {
+	if g == nil || !g.hasQuality {
 		return
 	}
-	key := t.key(site)
-	if key == "" || d == nil {
+	if owner := g.qualityOwner(path); owner != nil && owner.quality != nil {
+		owner.quality.onSiteFail(net, owner.stickyKeyFor(net, site), d)
+	}
+}
+
+func (t *siteStickyTable) pin(net stickyNetwork, site string, d *dialer.Dialer, now time.Time, stillMember func(*dialer.Dialer) bool) {
+	if t == nil || d == nil {
+		return
+	}
+	key := t.keyFor(net, site)
+	if key.site == "" {
 		return
 	}
 	var notify func()
@@ -637,48 +843,80 @@ func (t *siteStickyTable) pin(site string, d *dialer.Dialer, now time.Time, slow
 	}
 	defer t.touchLocked(key, entry)
 	entry.touchedAt = now
-	if until, ok := entry.holdDownUntil[d]; ok && now.Before(until) && entry.leaf != nil && entry.leaf != d && !entry.probeArmed {
+	if until, ok := entry.holdDownUntil[d]; ok && now.Before(until) && entry.leaf != nil && entry.leaf != d {
 		return
 	}
 	if entry.leaf != nil && entry.leaf != d {
 		dwellLocked := (stillMember == nil || stillMember(entry.leaf)) && now.Before(entry.pinnedAt.Add(siteStickyMinDwell))
-		if dwellLocked && !entry.probeArmed {
+		if dwellLocked {
 			return
 		}
 		entry.holdDown(entry.leaf, now)
+		// Failure-driven migration replaced the pinned leaf; release any
+		// in-flight trial aimed from the old stable leaf.
+		t.clearTrialLocked(entry)
 	}
 	same := entry.leaf == d
 	entry.leaf = d
 	entry.lastSuccess = now
-	entry.probeArmed = false
-	entry.probeNext = false
 	if !same {
 		entry.pinnedAt = now
-		entry.nextRecovery = now.Add(siteStickyRecoveryAfter)
-		entry.consecutiveSlow = 0
-		if entry.triedAlts >= siteStickyMaxAltTries {
-			entry.converged = true
+		entry.nextTrialAt = now.Add(siteStickyFallbackRecoverAfter)
+		entry.trialFailures = 0
+		entry.trialTarget = nil
+	}
+	// When same == true we intentionally do NOT touch entry.trial so
+	// concurrent normal connections never clobber an in-flight canary trial.
+}
+
+// setQualityPin writes a pin chosen by the enforced qualityRuntime directly
+// into the unified table so Admin API, ClearSiteSticky, and KernelFastPathDirect
+// always share a single source of truth.
+func (t *siteStickyTable) setQualityPin(net stickyNetwork, hostKey string, d *dialer.Dialer, now time.Time) {
+	if t == nil || d == nil || hostKey == "" {
+		return
+	}
+	key := stickyKey{net: net.normalize(), site: hostKey}
+	var notify func()
+	t.mu.Lock()
+	defer func() {
+		t.mu.Unlock()
+		if notify != nil {
+			notify()
 		}
+	}()
+	if t.detached {
+		return
 	}
-	if slow {
-		entry.consecutiveSlow++
-	} else {
-		entry.consecutiveSlow = 0
+	defer func() {
+		t.syncBlockingKeyLocked(key, t.entries[key], now)
+		notify = t.finishMutationLocked()
+	}()
+	entry := t.lookupLocked(key, now)
+	if entry == nil {
+		t.evictLocked(now)
+		entry = &siteStickyEntry{holdDownUntil: make(map[*dialer.Dialer]time.Time), touchedAt: now}
+		t.entries[key] = entry
 	}
-	if !entry.converged && entry.recovery == nil && !now.Before(entry.recoveryDwell) && t.recoveryBudget(entry, now) &&
-		entry.consecutiveSlow >= siteStickySlowBeforeProbe &&
-		entry.triedAlts < siteStickyMaxAltTries &&
-		!now.Before(entry.pinnedAt.Add(siteStickyMinDwell)) {
-		entry.probeNext = true
+	defer t.touchLocked(key, entry)
+	entry.touchedAt = now
+	entry.lastSuccess = now
+	if entry.leaf != d {
+		entry.leaf = d
+		entry.pinnedAt = now
+		entry.nextTrialAt = now.Add(siteStickyFallbackRecoverAfter)
+		entry.trialFailures = 0
+		entry.trialTarget = nil
+		t.clearTrialLocked(entry)
 	}
 }
 
-func (t *siteStickyTable) fail(site string, d *dialer.Dialer, now time.Time) {
-	if t == nil {
+func (t *siteStickyTable) fail(net stickyNetwork, site string, d *dialer.Dialer, now time.Time) {
+	if t == nil || d == nil {
 		return
 	}
-	key := t.key(site)
-	if key == "" || d == nil {
+	key := t.keyFor(net, site)
+	if key.site == "" {
 		return
 	}
 	var notify func()
@@ -707,12 +945,9 @@ func (t *siteStickyTable) fail(site string, d *dialer.Dialer, now time.Time) {
 	entry.holdDown(d, now)
 	if entry.leaf == d {
 		entry.leaf = nil
-		entry.consecutiveSlow = 0
-		entry.probeNext = false
-		entry.probeArmed = false
-	}
-	if entry.triedAlts >= siteStickyMaxAltTries {
-		entry.converged = true
+		t.clearTrialLocked(entry)
+	} else if entry.trial != nil && entry.trial.candidate == d {
+		t.failTrialLocked(entry, entry.trial, now, "candidate_failed")
 	}
 }
 
@@ -770,66 +1005,86 @@ func (e *siteStickyEntry) blocksKernelDirect(now time.Time) bool {
 	return false
 }
 
-func (t *siteStickyTable) syncBlockingKeyLocked(key string, entry *siteStickyEntry, now time.Time) {
-	if t == nil || t.detached || key == "" {
+func (t *siteStickyTable) syncBlockingKeyLocked(key stickyKey, entry *siteStickyEntry, now time.Time) {
+	if t == nil || t.detached || key.site == "" {
 		return
 	}
+	idx := key.net.index()
 	if entry != nil && entry.blocksKernelDirect(now) {
-		if t.blockingKeys == nil {
-			t.blockingKeys = make(map[string]struct{})
+		if t.blockingKeys[idx] == nil {
+			t.blockingKeys[idx] = make(map[stickyKey]struct{})
 		}
-		t.blockingKeys[key] = struct{}{}
+		t.blockingKeys[idx][key] = struct{}{}
 		return
 	}
-	delete(t.blockingKeys, key)
+	if t.blockingKeys[idx] != nil {
+		delete(t.blockingKeys[idx], key)
+	}
 }
 
 func (t *siteStickyTable) finishMutationLocked() func() {
 	if t == nil || t.detached {
 		return nil
 	}
-	nowBlocked := len(t.blockingKeys) > 0
-	if nowBlocked == t.kernelDirectBlocked {
+	changed := false
+	for i := range t.blockingKeys {
+		nowBlocked := len(t.blockingKeys[i]) > 0
+		if nowBlocked != t.kernelDirectBlocked[i] {
+			t.kernelDirectBlocked[i] = nowBlocked
+			changed = true
+		}
+	}
+	if !changed {
 		return nil
 	}
-	t.kernelDirectBlocked = nowBlocked
-	return t.onKernelDirectChange
+	return t.onKernelDirect
 }
 
-func (t *siteStickyTable) hasBlockingKernelDirectEntry(now time.Time) bool {
+func (t *siteStickyTable) hasBlockingKernelDirectEntry(nt *dialer.NetworkType, now time.Time) bool {
 	if t == nil {
 		return false
 	}
+	idx := stickyNetworkFromType(nt).index()
 	t.mu.Lock()
-	if t.detached || len(t.blockingKeys) == 0 {
-		t.kernelDirectBlocked = false
+	if t.detached || len(t.blockingKeys[idx]) == 0 {
+		t.kernelDirectBlocked[idx] = false
 		t.mu.Unlock()
 		return false
 	}
-	for key := range t.blockingKeys {
+	for key := range t.blockingKeys[idx] {
 		entry := t.lookupLocked(key, now)
 		if entry != nil && entry.blocksKernelDirect(now) {
-			t.kernelDirectBlocked = true
+			t.kernelDirectBlocked[idx] = true
 			t.mu.Unlock()
 			return true
 		}
-		delete(t.blockingKeys, key)
+		delete(t.blockingKeys[idx], key)
 	}
-	t.kernelDirectBlocked = false
+	t.kernelDirectBlocked[idx] = false
 	t.mu.Unlock()
 	return false
 }
 
-func (t *siteStickyTable) lookupLocked(key string, now time.Time) *siteStickyEntry {
-	if t == nil || t.detached || t.entries == nil || key == "" {
+func (t *siteStickyTable) clearTrialLocked(entry *siteStickyEntry) {
+	if entry == nil || entry.trial == nil {
+		return
+	}
+	entry.trial = nil
+	if t.activeTrials > 0 {
+		t.activeTrials--
+	}
+}
+
+func (t *siteStickyTable) lookupLocked(key stickyKey, now time.Time) *siteStickyEntry {
+	if t == nil || t.detached || t.entries == nil || key.site == "" {
 		return nil
 	}
 	entry := t.entries[key]
 	if entry == nil {
 		return nil
 	}
-	if r := entry.recovery; r != nil && !now.Before(r.deadline) {
-		t.deferRecovery(entry, r, now, "expired")
+	if r := entry.trial; r != nil && !now.Before(r.deadline) {
+		t.failTrialLocked(entry, r, now, "expired")
 	}
 	stamp := entry.activityStamp()
 	if !stamp.IsZero() && now.Sub(stamp) > siteStickyTTL && !entry.hasActiveHoldDown(now) {
@@ -861,17 +1116,21 @@ func (t *siteStickyTable) unlinkLocked(entry *siteStickyEntry) {
 	entry.lru = nil
 }
 
-func (t *siteStickyTable) removeLocked(key string) {
+func (t *siteStickyTable) removeLocked(key stickyKey) {
 	entry := t.entries[key]
 	if entry != nil {
+		t.clearTrialLocked(entry)
 		t.unlinkLocked(entry)
 	}
 	delete(t.entries, key)
-	delete(t.blockingKeys, key)
+	idx := key.net.index()
+	if t.blockingKeys[idx] != nil {
+		delete(t.blockingKeys[idx], key)
+	}
 }
 
-func (t *siteStickyTable) touchLocked(key string, entry *siteStickyEntry) {
-	if t == nil || entry == nil || key == "" {
+func (t *siteStickyTable) touchLocked(key stickyKey, entry *siteStickyEntry) {
+	if t == nil || entry == nil || key.site == "" {
 		return
 	}
 	live := entry.leaf != nil
@@ -904,79 +1163,23 @@ func (t *siteStickyTable) evictLocked(now time.Time) {
 	}
 	if t.deadLRU != nil {
 		if back := t.deadLRU.Back(); back != nil {
-			t.removeLocked(back.Value.(string))
+			t.removeLocked(back.Value.(stickyKey))
 			return
 		}
 	}
 	if t.liveLRU != nil {
 		if back := t.liveLRU.Back(); back != nil {
-			t.removeLocked(back.Value.(string))
+			t.removeLocked(back.Value.(stickyKey))
 		}
 	}
 }
 
-func (t *siteStickyTable) pinMeta(site string, now time.Time) (pinnedAt time.Time, triedAlts int, converged bool, ok bool) {
-	if t == nil {
-		return time.Time{}, 0, false, false
-	}
-	key := t.key(site)
-	if key == "" {
-		return time.Time{}, 0, false, false
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	entry := t.lookupLocked(key, now)
-	if entry == nil || entry.leaf == nil {
-		return time.Time{}, 0, false, false
-	}
-	return entry.pinnedAt, entry.triedAlts, entry.converged, true
-}
-
-func (t *siteStickyTable) reclaim(site string, d *dialer.Dialer, now time.Time) {
-	if t == nil || d == nil {
-		return
-	}
-	key := t.key(site)
-	if key == "" {
-		return
-	}
-	var notify func()
-	t.mu.Lock()
-	defer func() {
-		t.mu.Unlock()
-		if notify != nil {
-			notify()
-		}
-	}()
-	if t.detached {
-		return
-	}
-	defer func() {
-		t.syncBlockingKeyLocked(key, t.entries[key], now)
-		notify = t.finishMutationLocked()
-	}()
-	entry := t.lookupLocked(key, now)
-	if entry == nil {
-		return
-	}
-	entry.touchedAt = now
-	if entry.leaf == d {
-		return
-	}
-	entry.leaf = d
-	entry.pinnedAt = now
-	entry.lastSuccess = now
-	entry.consecutiveSlow = 0
-	entry.probeNext = false
-	entry.probeArmed = false
-}
-
-func (t *siteStickyTable) hit(site string, excluded *dialer.Dialer, now time.Time, admit func(*dialer.Dialer) bool, member func(*dialer.Dialer) bool) (d *dialer.Dialer, extraExclude *dialer.Dialer, hit bool) {
+func (t *siteStickyTable) hit(net stickyNetwork, site string, excluded *dialer.Dialer, now time.Time, admit func(*dialer.Dialer) bool, member func(*dialer.Dialer) bool) (d *dialer.Dialer, extraExclude *dialer.Dialer, hit bool) {
 	if t == nil {
 		return nil, nil, false
 	}
-	key := t.key(site)
-	if key == "" {
+	key := t.keyFor(net, site)
+	if key.site == "" {
 		return nil, nil, false
 	}
 	var notify func()
@@ -1000,6 +1203,7 @@ func (t *siteStickyTable) hit(site string, excluded *dialer.Dialer, now time.Tim
 	}
 	if member != nil && !member(entry.leaf) {
 		entry.leaf = nil
+		t.clearTrialLocked(entry)
 		t.touchLocked(key, entry)
 		return nil, nil, false
 	}
@@ -1010,30 +1214,19 @@ func (t *siteStickyTable) hit(site string, excluded *dialer.Dialer, now time.Tim
 		entry.holdDown(entry.leaf, now)
 		failed := entry.leaf
 		entry.leaf = nil
-		entry.consecutiveSlow = 0
-		entry.probeNext = false
+		t.clearTrialLocked(entry)
 		t.touchLocked(key, entry)
 		return nil, failed, false
-	}
-	if entry.leaf.LoadContext(now).DeferQuality() {
-		entry.consecutiveSlow = 0
-		entry.probeNext = false
-	}
-	if entry.probeNext {
-		entry.probeNext = false
-		entry.probeArmed = true
-		entry.triedAlts++
-		return nil, entry.leaf, false
 	}
 	return entry.leaf, nil, true
 }
 
-func (t *siteStickyTable) holdDownActive(site string, d *dialer.Dialer, now time.Time) bool {
+func (t *siteStickyTable) holdDownActive(net stickyNetwork, site string, d *dialer.Dialer, now time.Time) bool {
 	if t == nil || d == nil {
 		return false
 	}
-	key := t.key(site)
-	if key == "" {
+	key := t.keyFor(net, site)
+	if key.site == "" {
 		return false
 	}
 	t.mu.Lock()
@@ -1046,12 +1239,12 @@ func (t *siteStickyTable) holdDownActive(site string, d *dialer.Dialer, now time
 	return ok && now.Before(until)
 }
 
-func (t *siteStickyTable) holdDownSet(site string, now time.Time) map[*dialer.Dialer]struct{} {
+func (t *siteStickyTable) holdDownSet(net stickyNetwork, site string, now time.Time) map[*dialer.Dialer]struct{} {
 	if t == nil {
 		return nil
 	}
-	key := t.key(site)
-	if key == "" {
+	key := t.keyFor(net, site)
+	if key.site == "" {
 		return nil
 	}
 	t.mu.Lock()
@@ -1094,65 +1287,158 @@ func (g *DialerGroup) stickyOverride(site string, networkType *dialer.NetworkTyp
 	if g == nil || !g.usesSiteSticky() || g.siteSticky == nil {
 		return nil, nil, false
 	}
+	net := stickyNetworkFromType(networkType)
+	table := g.siteSticky
+	if table.qualityEnforced.Load() && !net.isUDP() && StickyKey(site) != "" {
+		return nil, nil, false
+	}
 	now := g.now()
+	policy := g.GetSelectionPolicy()
 	admit := func(leaf *dialer.Dialer) bool {
+		if policy == consts.DialerSelectionPolicy_Fallback {
+			return g.leafSelectableFallback(leaf, networkType)
+		}
 		return g.leafSelectable(leaf, networkType)
 	}
-	table := g.stickyTable(networkType)
-	d, extraExclude, hit = table.hit(site, excluded, now, admit, g.hasConcreteMember)
+	d, extraExclude, hit = table.hit(net, site, excluded, now, admit, g.hasConcreteMember)
 	if !hit {
 		return d, extraExclude, false
 	}
-	if better := g.fallbackStickyReclaim(site, d, networkType, excluded); better != nil {
-		if networkType.L4Proto != consts.L4ProtoStr_TCP {
-			table.reclaim(site, better, now)
-			return better, extraExclude, true
-		}
-		// Resolve the trial's network type before the token is published so
-		// nothing writes to it once other goroutines can observe it.
-		if trial := table.startRecovery(site, d, better, now, preferAlternateSelectionNetworkType(better, networkType)); trial != nil {
-			path.recovery = trial
-			return better, extraExclude, true
+	path.network = net
+	if candidate, kind, candNet := g.stickyTrialCandidate(net, policy, site, d, networkType, excluded, now); candidate != nil {
+		if trial := table.startTrial(net, site, d, candidate, kind, now, candNet, g.nowFn); trial != nil {
+			path.trial = trial
+			return candidate, extraExclude, true
 		}
 	}
 	return d, extraExclude, true
 }
 
-// fallbackStickyReclaim returns an earlier fallback member that new connections
-// may move to after the pin has aged. It does not migrate established flows.
-// Historical slow probes do not permanently suppress recovery eligibility.
-func (g *DialerGroup) fallbackStickyReclaim(site string, pin *dialer.Dialer, networkType *dialer.NetworkType, excluded *dialer.Dialer) *dialer.Dialer {
-	if g != nil && g.quality != nil && g.quality.options.Mode == "enforce" && StickyKey(site) != "" && networkType != nil && networkType.L4Proto == consts.L4ProtoStr_TCP {
-		return nil
+func (g *DialerGroup) stickyTrialCandidate(net stickyNetwork, policy consts.DialerSelectionPolicy, site string, pin *dialer.Dialer, networkType *dialer.NetworkType, excluded *dialer.Dialer, now time.Time) (*dialer.Dialer, trialKind, *dialer.NetworkType) {
+	if g == nil || pin == nil || networkType == nil {
+		return nil, 0, nil
 	}
-	if g == nil || pin == nil || g.GetSelectionPolicy() != consts.DialerSelectionPolicy_Fallback {
-		return nil
+	switch policy {
+	case consts.DialerSelectionPolicy_Fallback:
+		eligible, backedOffTarget := g.siteSticky.trialEligible(net, site, pin, now, siteStickyFallbackRecoverAfter)
+		if !eligible {
+			return nil, 0, nil
+		}
+		skip := mergeDialerSkip(excluded, g.siteHoldDownSet(site, networkType))
+		preferred, _, prefNT, err := g.selectFallbackCandidate(networkType, skip)
+		if err != nil || preferred == nil || preferred == pin {
+			return nil, 0, nil
+		}
+		if backedOffTarget != nil && preferred == backedOffTarget {
+			return nil, 0, nil
+		}
+		if prefNT == nil {
+			prefNT = networkType
+		}
+		if g.nestedLeafFallbackAdmission(preferred, prefNT) != dialer.AdmissionAlive {
+			return nil, 0, nil
+		}
+		if g.fallbackRank(preferred) >= g.fallbackRank(pin) {
+			return nil, 0, nil
+		}
+		return preferred, trialKindFallbackRecovery, preferAlternateSelectionNetworkType(preferred, prefNT)
+
+	case consts.DialerSelectionPolicy_UrlTest:
+		eligible, backedOffTarget := g.siteSticky.trialEligible(net, site, pin, now, siteStickyUrlTestRefreshAfter)
+		if !eligible {
+			return nil, 0, nil
+		}
+		skip := mergeDialerSkip(excluded, g.siteHoldDownSet(site, networkType))
+		best, bestLat, bestNT, pinnedLat, ok := g.urlTestRefreshComparison(networkType, pin, skip)
+		if !ok || best == nil || best == pin {
+			g.siteSticky.deferRefreshCheck(net, site, pin, now, now.Add(siteStickyUrlTestRecheck))
+			return nil, 0, nil
+		}
+		if backedOffTarget != nil && best == backedOffTarget {
+			return nil, 0, nil
+		}
+		if bestNT == nil {
+			bestNT = networkType
+		}
+		pinnedAdm := g.nestedLeafAdmission(pin, networkType)
+		bestAdm := g.nestedLeafAdmission(best, bestNT)
+		margin := max(g.checkTolerance, siteStickyUrlTestMinMargin)
+		shouldRefresh := bestAdm == dialer.AdmissionAlive &&
+			(pinnedAdm == dialer.AdmissionDegraded || (pinnedLat > 0 && bestLat > 0 && pinnedLat-bestLat > margin))
+		if !shouldRefresh {
+			g.siteSticky.deferRefreshCheck(net, site, pin, now, now.Add(siteStickyUrlTestRecheck))
+			return nil, 0, nil
+		}
+		return best, trialKindUrlTestRefresh, preferAlternateSelectionNetworkType(best, bestNT)
+
+	default:
+		return nil, 0, nil
 	}
-	now := g.now()
-	table := g.stickyTable(networkType)
-	started, triedAlts, converged, ok := table.pinMeta(site, now)
-	minAge := siteStickyReclaimAfter
-	if networkType != nil && networkType.L4Proto == consts.L4ProtoStr_TCP {
-		minAge = siteStickyRecoveryAfter
-	} else if triedAlts > 0 || converged {
-		// Legacy UDP reclaim keeps its original behavior.
-		return nil
+}
+
+func (g *DialerGroup) selectFallbackCandidate(networkType *dialer.NetworkType, skip map[*dialer.Dialer]struct{}) (*dialer.Dialer, time.Duration, *dialer.NetworkType, error) {
+	if len(g.nestedMembers) == 0 {
+		d, lat, nt, _, err := g.selectFirstAdmitted(networkType, g.currentSelectionState(), skip, true)
+		return d, lat, nt, err
 	}
-	if !ok || now.Sub(started) < minAge {
-		return nil
+	var scratch selectPathBuilder
+	d, lat, nt, _, err := g.selectNested(networkType, g.currentSelectionState().policy, skip, true, "", false, &scratch)
+	scratch.abandonRecovery()
+	return d, lat, nt, err
+}
+
+func (g *DialerGroup) urlTestRefreshComparison(networkType *dialer.NetworkType, pin *dialer.Dialer, skip map[*dialer.Dialer]struct{}) (best *dialer.Dialer, bestLat time.Duration, bestNT *dialer.NetworkType, pinnedLat time.Duration, ok bool) {
+	if len(g.nestedMembers) == 0 {
+		state := g.currentSelectionState()
+		networkTypes, count := g.selectionNetworkTypes(networkType, state.policy)
+		for i := range count {
+			a := state.aliveDialerSets[networkTypes[i].Index()]
+			if a == nil {
+				continue
+			}
+			d, lat := a.PeekMinLatencySkipping(skip)
+			if d == nil {
+				continue
+			}
+			pLat := a.SortingLatency(pin)
+			if pLat >= dialer.Timeout {
+				pLat = 0
+			}
+			if lat >= dialer.Timeout {
+				lat = 0
+			}
+			return d, lat, preferAlternateSelectionNetworkType(d, &networkTypes[i]), pLat, true
+		}
+		return nil, 0, nil, 0, false
 	}
-	if networkType.L4Proto == consts.L4ProtoStr_TCP && !table.recoveryEligible(site, pin, now) {
-		return nil
+	var scratch selectPathBuilder
+	d, lat, nt, _, err := g.selectNested(networkType, g.currentSelectionState().policy, skip, false, "", false, &scratch)
+	scratch.abandonRecovery()
+	if err != nil || d == nil {
+		return nil, 0, nil, 0, false
 	}
-	skip := mergeDialerSkip(excluded, g.siteHoldDownSet(site, networkType))
-	preferred, _, _, _, err := g.selectFirstAdmitted(networkType, g.currentSelectionState(), skip, true)
-	if err != nil || preferred == nil || preferred == pin {
-		return nil
+	var pLat time.Duration
+	if view := g.parentHealthViewForConcrete(pin); view != nil {
+		set := g.MustGetAliveDialerSet(networkType)
+		if set != nil {
+			pLat = set.SortingLatency(view)
+		}
+	} else if nt != nil {
+		set := g.MustGetAliveDialerSet(nt)
+		if set != nil {
+			pLat = set.SortingLatency(pin)
+		}
 	}
-	if (networkType.L4Proto == consts.L4ProtoStr_TCP && preferred.AdmissionState(networkType) != dialer.AdmissionAlive) || g.fallbackRank(preferred) >= g.fallbackRank(pin) {
-		return nil
+	if errors.Is(err, ErrNoAliveDialer) {
+		return nil, 0, nil, 0, false
 	}
-	return preferred
+	if pLat >= dialer.Timeout {
+		pLat = 0
+	}
+	if lat >= dialer.Timeout {
+		lat = 0
+	}
+	return d, lat, nt, pLat, true
 }
 
 func (g *DialerGroup) fallbackRank(d *dialer.Dialer) int {
@@ -1174,6 +1460,20 @@ func (g *DialerGroup) leafSelectable(d *dialer.Dialer, networkType *dialer.Netwo
 	if d.AdmissionState(networkType) == dialer.AdmissionDead {
 		return false
 	}
+	return g.leafInAliveSet(d, networkType)
+}
+
+func (g *DialerGroup) leafSelectableFallback(d *dialer.Dialer, networkType *dialer.NetworkType) bool {
+	if g == nil || d == nil || networkType == nil {
+		return false
+	}
+	if d.FallbackAdmission(networkType) == dialer.AdmissionDead {
+		return false
+	}
+	return g.leafInAliveSet(d, networkType)
+}
+
+func (g *DialerGroup) leafInAliveSet(d *dialer.Dialer, networkType *dialer.NetworkType) bool {
 	set := g.MustGetAliveDialerSet(networkType)
 	admitted := d
 	if view := g.parentHealthViewForConcrete(d); view != nil {
@@ -1189,7 +1489,7 @@ func (g *DialerGroup) siteHoldDownActive(site string, d *dialer.Dialer) bool {
 	if g == nil || g.siteSticky == nil || !g.usesSiteSticky() {
 		return false
 	}
-	return g.siteSticky.holdDownActive(site, d, g.now())
+	return g.siteSticky.holdDownActive(g.defaultStickyNetwork(), site, d, g.now())
 }
 
 func (g *DialerGroup) siteHoldDownSet(site string, networks ...*dialer.NetworkType) map[*dialer.Dialer]struct{} {
@@ -1200,38 +1500,19 @@ func (g *DialerGroup) siteHoldDownSet(site string, networks ...*dialer.NetworkTy
 	if len(networks) > 0 {
 		nt = networks[0]
 	}
-	return g.stickyTable(nt).holdDownSet(site, g.now())
-}
-
-// key is the sticky table's site identity. It stays eTLD+1 for every
-// protocol and quality mode; the per-host StickyKey belongs only to the TCP
-// quality runtime, which has its own scope map.
-func (t *siteStickyTable) key(site string) string {
-	return SiteKey(site)
-}
-
-// TCP and UDP keep separate pins, hold-downs and recovery state. Snapshots
-// retain the table selected by their path, so late UDP callbacks cannot alter TCP.
-func (g *DialerGroup) stickyTable(nt *dialer.NetworkType) *siteStickyTable {
-	if nt != nil && nt.L4Proto == consts.L4ProtoStr_UDP {
-		return g.siteStickyUDP
-	}
-	return g.siteSticky
+	return g.siteSticky.holdDownSet(stickyNetworkFromType(nt), site, g.now())
 }
 
 // SiteStickyEntrySnapshot describes one active site-to-leaf pin for the admin API.
 type SiteStickyEntrySnapshot struct {
-	Site            string   `json:"site"`
-	Network         string   `json:"network"`
-	Leaf            string   `json:"leaf"`
-	PinnedAt        string   `json:"pinned_at,omitempty"`
-	LastSuccess     string   `json:"last_success,omitempty"`
-	TouchedAt       string   `json:"touched_at,omitempty"`
-	ConsecutiveSlow int      `json:"consecutive_slow,omitempty"`
-	TriedAlts       int      `json:"tried_alts,omitempty"`
-	Converged       bool     `json:"converged,omitempty"`
-	HoldDownLeaves  []string `json:"hold_down_leaves,omitempty"`
-	NextRecoveryAt  string   `json:"next_recovery_at,omitempty"`
+	Site           string   `json:"site"`
+	Network        string   `json:"network"`
+	Leaf           string   `json:"leaf"`
+	PinnedAt       string   `json:"pinned_at,omitempty"`
+	LastSuccess    string   `json:"last_success,omitempty"`
+	TouchedAt      string   `json:"touched_at,omitempty"`
+	HoldDownLeaves []string `json:"hold_down_leaves,omitempty"`
+	NextRecoveryAt string   `json:"next_recovery_at,omitempty"`
 }
 
 func formatStickyTime(ts time.Time) string {
@@ -1273,7 +1554,7 @@ type stickySnapshotItem struct {
 	stamp time.Time
 }
 
-func (t *siteStickyTable) appendSnapshot(dst []stickySnapshotItem, network, query string, now time.Time) ([]stickySnapshotItem, int) {
+func (t *siteStickyTable) appendSnapshot(dst []stickySnapshotItem, netFilter, query string, now time.Time) ([]stickySnapshotItem, int) {
 	if t == nil {
 		return dst, 0
 	}
@@ -1286,7 +1567,10 @@ func (t *siteStickyTable) appendSnapshot(dst []stickySnapshotItem, network, quer
 	}
 
 	matched := 0
-	for site, entry := range t.entries {
+	for key, entry := range t.entries {
+		if !key.net.matchesFilter(netFilter) {
+			continue
+		}
 		if entry == nil || entry.leaf == nil || entry.isExpiredAt(now) {
 			continue
 		}
@@ -1294,7 +1578,7 @@ func (t *siteStickyTable) appendSnapshot(dst []stickySnapshotItem, network, quer
 		if leaf == "" {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(site), q) && !strings.Contains(strings.ToLower(leaf), q) {
+		if q != "" && !strings.Contains(strings.ToLower(key.site), q) && !strings.Contains(strings.ToLower(leaf), q) {
 			continue
 		}
 		var holdDown []string
@@ -1311,17 +1595,14 @@ func (t *siteStickyTable) appendSnapshot(dst []stickySnapshotItem, network, quer
 		matched++
 		dst = append(dst, stickySnapshotItem{
 			snap: SiteStickyEntrySnapshot{
-				Site:            site,
-				Network:         network,
-				Leaf:            leaf,
-				PinnedAt:        formatStickyTime(entry.pinnedAt),
-				LastSuccess:     formatStickyTime(entry.lastSuccess),
-				TouchedAt:       formatStickyTime(entry.touchedAt),
-				ConsecutiveSlow: entry.consecutiveSlow,
-				TriedAlts:       entry.triedAlts,
-				Converged:       entry.converged,
-				HoldDownLeaves:  holdDown,
-				NextRecoveryAt:  formatStickyTime(entry.nextRecovery),
+				Site:           key.site,
+				Network:        key.net.String(),
+				Leaf:           leaf,
+				PinnedAt:       formatStickyTime(entry.pinnedAt),
+				LastSuccess:    formatStickyTime(entry.lastSuccess),
+				TouchedAt:      formatStickyTime(entry.touchedAt),
+				HoldDownLeaves: holdDown,
+				NextRecoveryAt: formatStickyTime(entry.nextTrialAt),
 			},
 			stamp: entry.activityStamp(),
 		})
@@ -1329,34 +1610,60 @@ func (t *siteStickyTable) appendSnapshot(dst []stickySnapshotItem, network, quer
 	return dst, matched
 }
 
-func (t *siteStickyTable) clearSite(site string, now time.Time) bool {
+func (t *siteStickyTable) clearSite(netFilter, site string, now time.Time) int {
 	if t == nil {
-		return false
+		return 0
 	}
 	trimmed := strings.TrimSpace(site)
 	if trimmed == "" {
-		return false
+		return 0
 	}
-	var keys []string
-	if k := t.key(trimmed); k != "" {
-		keys = append(keys, k)
+	var candidates [2]string
+	candCount := 0
+	addCandidate := func(s string) {
+		if s == "" {
+			return
+		}
+		for i := 0; i < candCount; i++ {
+			if candidates[i] == s {
+				return
+			}
+		}
+		if candCount < len(candidates) {
+			candidates[candCount] = s
+			candCount++
+		}
 	}
-	if len(keys) == 0 || keys[0] != trimmed {
-		keys = append(keys, trimmed)
-	}
+	addCandidate(SiteKey(trimmed))
+	addCandidate(StickyKey(trimmed))
 
 	var notify func()
-	clearedLive := false
+	clearedLive := 0
 	mutated := false
 	t.mu.Lock()
 	if !t.detached && len(t.entries) > 0 {
-		for _, k := range keys {
-			if entry, ok := t.entries[k]; ok {
-				if entry != nil && entry.leaf != nil && !entry.isExpiredAt(now) {
-					clearedLive = true
+		for _, net := range [4]stickyNetwork{stickyNetTCP4, stickyNetTCP6, stickyNetUDP4, stickyNetUDP6} {
+			if !net.matchesFilter(netFilter) {
+				continue
+			}
+			for i := 0; i < candCount; i++ {
+				k := stickyKey{net: net, site: candidates[i]}
+				if entry, ok := t.entries[k]; ok {
+					if entry != nil && entry.leaf != nil && !entry.isExpiredAt(now) {
+						clearedLive++
+					}
+					t.removeLocked(k)
+					t.syncBlockingKeyLocked(k, nil, now)
+					mutated = true
 				}
-				t.removeLocked(k)
-				t.syncBlockingKeyLocked(k, nil, now)
+			}
+			kRaw := stickyKey{net: net, site: trimmed}
+			if entry, ok := t.entries[kRaw]; ok {
+				if entry != nil && entry.leaf != nil && !entry.isExpiredAt(now) {
+					clearedLive++
+				}
+				t.removeLocked(kRaw)
+				t.syncBlockingKeyLocked(kRaw, nil, now)
 				mutated = true
 			}
 		}
@@ -1371,25 +1678,44 @@ func (t *siteStickyTable) clearSite(site string, now time.Time) bool {
 	return clearedLive
 }
 
-func (t *siteStickyTable) clearAll(now time.Time) int {
+func (t *siteStickyTable) clearAll(netFilter string, now time.Time) int {
 	if t == nil {
 		return 0
 	}
 	var notify func()
 	cleared := 0
 	t.mu.Lock()
-	if !t.detached {
-		for _, entry := range t.entries {
-			if entry != nil && entry.leaf != nil && !entry.isExpiredAt(now) {
-				cleared++
+	if !t.detached && len(t.entries) > 0 {
+		if netFilter == "" {
+			for _, entry := range t.entries {
+				if entry != nil && entry.leaf != nil && !entry.isExpiredAt(now) {
+					cleared++
+				}
 			}
-		}
-		if len(t.entries) > 0 || len(t.blockingKeys) > 0 {
-			t.entries = make(map[string]*siteStickyEntry)
-			t.blockingKeys = make(map[string]struct{})
+			t.entries = make(map[stickyKey]*siteStickyEntry)
+			for i := range t.blockingKeys {
+				t.blockingKeys[i] = nil
+			}
+			t.activeTrials = 0
 			t.liveLRU = list.New()
 			t.deadLRU = list.New()
 			notify = t.finishMutationLocked()
+		} else {
+			mutated := false
+			for key, entry := range t.entries {
+				if !key.net.matchesFilter(netFilter) {
+					continue
+				}
+				if entry != nil && entry.leaf != nil && !entry.isExpiredAt(now) {
+					cleared++
+				}
+				t.removeLocked(key)
+				t.syncBlockingKeyLocked(key, nil, now)
+				mutated = true
+			}
+			if mutated {
+				notify = t.finishMutationLocked()
+			}
 		}
 	}
 	t.mu.Unlock()
@@ -1399,16 +1725,17 @@ func (t *siteStickyTable) clearAll(now time.Time) int {
 	return cleared
 }
 
-// StickyCount returns the total number of active TCP + UDP site pins on this group.
+// StickyCount returns the total number of active site pins on this group
+// across TCP4, TCP6, UDP4, and UDP6.
 func (g *DialerGroup) StickyCount() int {
 	if g == nil || !g.usesSiteSticky() {
 		return 0
 	}
-	now := g.now()
-	return g.siteSticky.liveCount(now) + g.siteStickyUDP.liveCount(now)
+	return g.siteSticky.liveCount(g.now())
 }
 
-// SnapshotSiteSticky lists active TCP and/or UDP site pins for this group.
+// SnapshotSiteSticky lists active site pins matching network ("", "tcp", "udp",
+// "tcp4", "tcp6", "udp4", or "udp6") and query.
 func (g *DialerGroup) SnapshotSiteSticky(network, query string, limit int) ([]SiteStickyEntrySnapshot, int) {
 	if g == nil || !g.usesSiteSticky() {
 		return []SiteStickyEntrySnapshot{}, 0
@@ -1416,17 +1743,7 @@ func (g *DialerGroup) SnapshotSiteSticky(network, query string, limit int) ([]Si
 	now := g.now()
 	netFilter := strings.ToLower(strings.TrimSpace(network))
 	var items []stickySnapshotItem
-	total := 0
-	if netFilter == "" || netFilter == "tcp" {
-		var n int
-		items, n = g.siteSticky.appendSnapshot(items, "tcp", query, now)
-		total += n
-	}
-	if netFilter == "" || netFilter == "udp" {
-		var n int
-		items, n = g.siteStickyUDP.appendSnapshot(items, "udp", query, now)
-		total += n
-	}
+	items, total := g.siteSticky.appendSnapshot(items, netFilter, query, now)
 	sort.Slice(items, func(i, j int) bool {
 		if !items[i].stamp.Equal(items[j].stamp) {
 			return items[i].stamp.After(items[j].stamp)
@@ -1447,7 +1764,7 @@ func (g *DialerGroup) SnapshotSiteSticky(network, query string, limit int) ([]Si
 }
 
 // ClearSiteSticky clears either a single site (when site != "") or all site pins
-// in the requested network table(s) ("", "tcp", or "udp").
+// matching network ("", "tcp", "udp", "tcp4", "tcp6", "udp4", or "udp6").
 func (g *DialerGroup) ClearSiteSticky(site, network string) int {
 	if g == nil || !g.usesSiteSticky() {
 		return 0
@@ -1455,22 +1772,14 @@ func (g *DialerGroup) ClearSiteSticky(site, network string) int {
 	now := g.now()
 	netFilter := strings.ToLower(strings.TrimSpace(network))
 	site = strings.TrimSpace(site)
-	cleared := 0
-	clearTable := func(t *siteStickyTable) {
-		if t == nil {
-			return
-		}
-		if site == "" {
-			cleared += t.clearAll(now)
-		} else if t.clearSite(site, now) {
-			cleared++
-		}
+	var cleared int
+	if site == "" {
+		cleared = g.siteSticky.clearAll(netFilter, now)
+	} else {
+		cleared = g.siteSticky.clearSite(netFilter, site, now)
 	}
-	if netFilter == "" || netFilter == "tcp" {
-		clearTable(g.siteSticky)
-	}
-	if netFilter == "" || netFilter == "udp" {
-		clearTable(g.siteStickyUDP)
+	if g.quality != nil {
+		g.quality.resetForClear(site, netFilter)
 	}
 	return cleared
 }

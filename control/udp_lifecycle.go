@@ -16,6 +16,7 @@ import (
 )
 
 type udpLifecycleContext struct {
+	endpoint    *UdpEndpoint
 	dialer      *componentdialer.Dialer
 	networkType componentdialer.NetworkType
 	profile     UdpLifecycleProfile
@@ -70,6 +71,7 @@ func newUdpSessionLifecycleContext(ue *UdpEndpoint, fallbackIpVersion consts.IpV
 		return udpLifecycleContext{}, false
 	}
 	return udpLifecycleContext{
+		endpoint:    ue,
 		dialer:      ue.Dialer,
 		networkType: networkType,
 		profile:     profile,
@@ -117,6 +119,9 @@ func (c udpLifecycleContext) reportUnavailable(err error) {
 	if c.dialer == nil {
 		return
 	}
+	if c.endpoint != nil && !c.networkType.IsDns {
+		c.endpoint.reportStickyFailure("udp_transport_error")
+	}
 	if c.profile.Kind == UdpLifecycleKindDnsTransactional {
 		c.dialer.ReportUnavailableTransactional(&c.networkType, err)
 		return
@@ -127,6 +132,9 @@ func (c udpLifecycleContext) reportUnavailable(err error) {
 func (c udpLifecycleContext) reportUnavailableForced(err error) {
 	if c.dialer == nil {
 		return
+	}
+	if c.endpoint != nil && !c.networkType.IsDns {
+		c.endpoint.reportStickyFailure("udp_transport_error")
 	}
 	c.dialer.ReportUnavailableForced(&c.networkType, err)
 }

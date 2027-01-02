@@ -279,6 +279,7 @@ type FlowRuntime struct {
 	uploadBytes         atomic.Uint64
 	downloadBytes       atomic.Uint64
 	firstByte           atomic.Bool
+	transportErr        atomic.Bool
 	offloaded           atomic.Bool
 	everOffloaded       atomic.Bool
 	offloadMu           sync.Mutex // protects socket lifetime through final offload accounting
@@ -702,26 +703,22 @@ func (f *FlowRuntime) confirmFirstByte() {
 	f.reportFirstByte(false)
 }
 
-func (f *FlowRuntime) reportFirstByte(measured bool) {
+func (f *FlowRuntime) markTransportError() {
+	if f != nil {
+		f.transportErr.Store(true)
+	}
+}
+
+func (f *FlowRuntime) reportFirstByte(_ bool) {
 	if f == nil || f.firstByte.Load() {
 		return
 	}
 	binding := f.Binding()
 	if f.firstByte.CompareAndSwap(false, true) && binding.Egress.Dialer != nil && binding.Egress.NetworkType.L4Proto != "" {
-		slow := false
-		if measured {
-			dialStart := f.replayDialStartNano.Load()
-			if dialStart == 0 {
-				dialStart = f.startUnixNano
-			}
-			ttfb := time.Duration(time.Now().UnixNano() - dialStart)
-			nt := binding.Egress.NetworkType
-			slow = binding.Egress.Dialer.ObserveTTFB(&nt, ttfb)
-		}
-		binding.Egress.Quality.FirstByte(slow)
-		recoveryHandled := binding.Egress.SelectPath.RecoveryFirstByte(slow)
+		binding.Egress.Quality.FirstByte(false)
+		recoveryHandled := binding.Egress.SelectPath.RecoveryFirstByte(false)
 		if g := binding.Egress.Outbound; g != nil && !recoveryHandled && !binding.Egress.Quality.ControlsPin() {
-			g.PinSite(pinSiteSubject(binding.Egress.StickySite, binding.Egress.SniffedDomain), binding.Egress.Dialer, slow)
+			g.PinSiteForNetwork(&binding.Egress.NetworkType, pinSiteSubject(binding.Egress.StickySite, binding.Egress.SniffedDomain), binding.Egress.Dialer)
 		}
 	}
 }
@@ -744,11 +741,9 @@ func addUDPFlowDownload(ue *UdpEndpoint, n int) {
 		rt.binding.Egress.Dialer.LoadBytes(0, uint64(n))
 		rt.downloadBytes.Add(uint64(n))
 		if rt.firstByte.CompareAndSwap(false, true) && rt.binding.Egress.Dialer != nil && rt.binding.Egress.NetworkType.L4Proto != "" {
-			ttfb := time.Duration(time.Now().UnixNano() - rt.startUnixNano)
-			nt := rt.binding.Egress.NetworkType
-			slow := rt.binding.Egress.Dialer.ObserveTTFB(&nt, ttfb)
-			if g := rt.binding.Egress.Outbound; g != nil {
-				g.PinSite(pinSiteSubject(rt.binding.Egress.StickySite, rt.binding.Egress.SniffedDomain), rt.binding.Egress.Dialer, slow)
+			recoveryHandled := rt.binding.Egress.SelectPath.RecoveryFirstByte(false)
+			if g := rt.binding.Egress.Outbound; g != nil && !recoveryHandled {
+				g.PinSiteForNetwork(&rt.binding.Egress.NetworkType, pinSiteSubject(rt.binding.Egress.StickySite, rt.binding.Egress.SniffedDomain), rt.binding.Egress.Dialer)
 			}
 		}
 	}
@@ -859,7 +854,13 @@ func (f *FlowRuntime) finish() {
 		}
 		binding.Egress.Dialer.LoadFinish()
 		binding.Egress.Quality.Finish()
-		binding.Egress.SelectPath.RecoveryFinish()
+		if !f.firstByte.Load() {
+			if f.transportErr.Load() {
+				binding.Egress.SelectPath.RecoveryFail("relay_error")
+			} else {
+				binding.Egress.SelectPath.RecoveryAbandonFlow()
+			}
+		}
 		if d := binding.Egress.Dialer; d != nil && binding.Egress.NetworkType.L4Proto != "" {
 			elapsed := time.Duration(time.Now().UnixNano() - f.startUnixNano)
 			nt := binding.Egress.NetworkType
@@ -1136,6 +1137,7 @@ func (f *UDPFlowRuntime) finish() {
 	}
 	f.finishOnce.Do(func() {
 		f.binding.Egress.Dialer.LoadFinish()
+		f.binding.Egress.SelectPath.RecoveryAbandonFlow()
 		if d := f.binding.Egress.Dialer; d != nil && f.binding.Egress.NetworkType.L4Proto != "" {
 			elapsed := time.Duration(time.Now().UnixNano() - f.startUnixNano)
 			nt := f.binding.Egress.NetworkType

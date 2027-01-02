@@ -116,6 +116,7 @@ func (t *establishedTCPTask) run() (err error) {
 		}
 		outcome = "offload_error"
 		facts.Class, facts.Stage = observation.ErrorClass(offloadErr), "offload"
+		t.flow.markTransportError()
 		return fmt.Errorf("handleTCP offloaded relay error: %w", offloadErr)
 	}
 	if t.log != nil && t.log.IsLevelEnabled(logrus.DebugLevel) {
@@ -140,6 +141,7 @@ func (t *establishedTCPTask) run() (err error) {
 	facts.Class = observation.ErrorClass(err)
 	if err != nil {
 		outcome = "relay_error"
+		t.flow.markTransportError()
 	}
 	return err
 }

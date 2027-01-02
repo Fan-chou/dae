@@ -50,7 +50,7 @@ func copyRecoveryCounts(in map[string]uint64) map[string]uint64 {
 func countRecentRecoverySwitches(times []time.Time, now time.Time) int {
 	n := 0
 	for _, t := range times {
-		if now.Sub(t) < 30*time.Minute {
+		if now.Sub(t) < siteStickyDiagnosticWindow {
 			n++
 		}
 	}
@@ -60,7 +60,14 @@ func countRecentRecoverySwitches(times []time.Time, now time.Time) int {
 // RecoveryDiagnostics is a read-only view. It never prunes budget slices,
 // advances a retry deadline, expires a probe or changes node admission.
 func (g *DialerGroup) RecoveryDiagnostics(now time.Time) RecoveryDiagnostics {
-	s := RecoveryDiagnostics{Group: g.Name, QualityMode: "off", QualityReasons: map[string]uint64{}, SiteRecovery: []SiteRecoveryDiagnostics{}, QualitySwitchLimit: 10, QualityWindowMS: (30 * time.Minute).Milliseconds()}
+	s := RecoveryDiagnostics{
+		Group:              g.Name,
+		QualityMode:        "off",
+		QualityReasons:     map[string]uint64{},
+		SiteRecovery:       []SiteRecoveryDiagnostics{},
+		QualitySwitchLimit: 10,
+		QualityWindowMS:    siteStickyDiagnosticWindow.Milliseconds(),
+	}
 	if q := g.quality; q != nil {
 		q.mu.Lock()
 		s.QualityMode = q.options.Mode
@@ -68,23 +75,28 @@ func (g *DialerGroup) RecoveryDiagnostics(now time.Time) RecoveryDiagnostics {
 		s.QualitySwitches = countRecentRecoverySwitches(q.switches, now)
 		q.mu.Unlock()
 	}
-	for i, t := range []*siteStickyTable{g.siteSticky, g.siteStickyUDP} {
-		if t == nil {
-			continue
-		}
-		network := "tcp"
-		if i == 1 {
-			network = "udp"
-		}
+	if t := g.siteSticky; t != nil {
 		t.mu.Lock()
-		r := SiteRecoveryDiagnostics{Network: network, Reasons: copyRecoveryCounts(t.diagnosticReasons), Switches: countRecentRecoverySwitches(t.recoverySwitches, now), SwitchLimit: 10, WindowMS: (30 * time.Minute).Milliseconds(), LastProbeAt: t.lastRecoveryProbe, LastRecoveryAt: t.lastRecovery}
-		for _, e := range t.entries {
-			if e.recovery != nil {
-				r.InFlight++
+		var inFlight [2]int
+		for key, e := range t.entries {
+			if e != nil && e.trial != nil {
+				inFlight[l4StatsIndex(key.net)]++
 			}
 		}
+		for i, network := range [2]string{"tcp", "udp"} {
+			stats := &t.l4Stats[i]
+			s.SiteRecovery = append(s.SiteRecovery, SiteRecoveryDiagnostics{
+				Network:        network,
+				Reasons:        copyRecoveryCounts(stats.diagnosticReasons),
+				Switches:       countRecentRecoverySwitches(stats.switches, now),
+				SwitchLimit:    siteStickySiteSwitchCap,
+				WindowMS:       siteStickySiteSwitchWindow.Milliseconds(),
+				InFlight:       inFlight[i],
+				LastProbeAt:    stats.lastProbeAt,
+				LastRecoveryAt: stats.lastRecoveryAt,
+			})
+		}
 		t.mu.Unlock()
-		s.SiteRecovery = append(s.SiteRecovery, r)
 	}
 	return s
 }

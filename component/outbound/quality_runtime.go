@@ -36,6 +36,8 @@ type qualityScope struct {
 	network dialer.NetworkType
 }
 type qualityRecord struct {
+	sticky                *siteStickyTable
+	policy                consts.DialerSelectionPolicy
 	stable                *dialer.Dialer
 	path                  SelectPath
 	pinned, next, touched time.Time
@@ -224,6 +226,50 @@ func (q *qualityRuntime) reset() {
 	clear(q.flows)
 	q.rateCount = 0
 }
+func (q *qualityRuntime) resetForClear(site, netFilter string) {
+	if q == nil {
+		return
+	}
+	host := StickyKey(site)
+	q.mu.Lock()
+	defer q.unlock()
+	for k, e := range q.entries {
+		if !stickyNetworkFromType(&k.network).matchesFilter(netFilter) {
+			continue
+		}
+		if site != "" && k.host != host && k.host != site {
+			continue
+		}
+		e.generation++
+		e.probe = nil
+		q.rateCount = max(0, q.rateCount-len(e.rates))
+		delete(q.entries, k)
+	}
+	for f := range q.flows {
+		if q.entries[f.key] != f.record {
+			delete(q.flows, f)
+		}
+	}
+}
+func (q *qualityRuntime) onSiteFail(net stickyNetwork, hostKey string, d *dialer.Dialer) {
+	if q == nil || d == nil || hostKey == "" {
+		return
+	}
+	q.mu.Lock()
+	defer q.unlock()
+	for k, e := range q.entries {
+		if stickyNetworkFromType(&k.network) != net || k.host != hostKey {
+			continue
+		}
+		if e.stable == d {
+			e.stable = nil
+			e.probe = nil
+			e.generation++
+		} else if e.probe != nil && e.probe.node == d {
+			q.backoff(e, time.Now())
+		}
+	}
+}
 func (q *qualityRuntime) entry(key qualityScope, now time.Time) *qualityRecord {
 	e := q.entries[key]
 	if e != nil {
@@ -326,7 +372,14 @@ func (q *qualityRuntime) recordContention(f *QualityFlow, othersBusy bool, now t
 // The stable leaf's load cannot invalidate the candidate's positive evidence.
 func (q *qualityRuntime) commit(f *QualityFlow, now time.Time, reason string, candidateDeferred bool) bool {
 	e := f.record
-	if f.node == nil || candidateDeferred || f.node.AdmissionState(&f.key.network) == dialer.AdmissionDead {
+	if f.node == nil || candidateDeferred {
+		return false
+	}
+	if reason == "preferred_recovery" && e.policy == consts.DialerSelectionPolicy_Fallback {
+		if f.node.FallbackAdmission(&f.key.network) != dialer.AdmissionAlive {
+			return false
+		}
+	} else if f.node.AdmissionState(&f.key.network) == dialer.AdmissionDead {
 		return false
 	}
 	if q.options.Mode != "enforce" || q.closed || q.entries[f.key] != e || e.generation != f.generation || e.probe != f || !now.Before(f.deadline) {
@@ -349,6 +402,9 @@ func (q *qualityRuntime) commit(f *QualityFlow, now time.Time, reason string, ca
 	e.failures = 0
 	e.probe = nil
 	e.generation++
+	if e.sticky != nil {
+		e.sticky.setQualityPin(stickyNetworkFromType(&f.key.network), f.key.host, f.node, now)
+	}
 	q.event(f.key, reason, logrus.Fields{"old_leaf": qualityNode(old), "candidate": qualityNode(f.node), "probe_id": f.id, "generation": e.generation, "next_probe_at": e.next})
 	return true
 }
@@ -406,6 +462,9 @@ func (g *DialerGroup) SelectWithSkipQuality(nt *dialer.NetworkType, strict bool,
 	if e == nil {
 		return d, lat, selected, path, nil, err
 	}
+	stickyNet := stickyNetworkFromType(selected)
+	e.sticky = owner.siteSticky
+	e.policy = owner.GetSelectionPolicy()
 	if e.probe != nil && !now.Before(e.probe.deadline) {
 		q.event(key, "probe_expired", logrus.Fields{"probe_id": e.probe.id})
 		q.backoff(e, now)
@@ -416,7 +475,7 @@ func (g *DialerGroup) SelectWithSkipQuality(nt *dialer.NetworkType, strict bool,
 	if q.options.Mode == "enforce" && e.stable != nil && e.stable != excluded && !dialerSkipped(e.stable, hardSkip) {
 		stable, generation := e.stable, e.generation
 		q.unlock()
-		skip := mergeSkipMaps(hardSkip, owner.siteHoldDownSet(site))
+		skip := mergeSkipMaps(hardSkip, owner.siteHoldDownSet(site, selected))
 		if skip == nil {
 			skip = make(map[*dialer.Dialer]struct{})
 		}
@@ -445,6 +504,9 @@ func (g *DialerGroup) SelectWithSkipQuality(nt *dialer.NetworkType, strict bool,
 			e.stable = nil
 			e.generation++
 			e.probe = nil
+			if e.sticky != nil {
+				e.sticky.clearSite(stickyNet.String(), key.host, now)
+			}
 		}
 	}
 	if e.stable == nil || (q.options.Mode == "observe" && e.stable != d) {
@@ -453,6 +515,9 @@ func (g *DialerGroup) SelectWithSkipQuality(nt *dialer.NetworkType, strict bool,
 		e.pinned = now
 		e.next = now.Add(2 * time.Minute)
 		e.generation++
+		if q.options.Mode == "enforce" && e.sticky != nil {
+			e.sticky.setQualityPin(stickyNet, key.host, d, now)
+		}
 	}
 	q.serial++
 	f := &QualityFlow{runtime: q, key: key, record: e, generation: e.generation, id: q.serial, node: d, path: path, started: now, windowStart: now}
@@ -464,7 +529,7 @@ func (g *DialerGroup) SelectWithSkipQuality(nt *dialer.NetworkType, strict bool,
 		stable, generation := e.stable, e.generation
 		q.unlock()
 		var b selectPathBuilder
-		skip := owner.siteHoldDownSet(site)
+		skip := owner.siteHoldDownSet(site, selected)
 		if skip == nil {
 			skip = make(map[*dialer.Dialer]struct{})
 		}
@@ -474,7 +539,9 @@ func (g *DialerGroup) SelectWithSkipQuality(nt *dialer.NetworkType, strict bool,
 			}
 		}
 		alt, al, an, _, ae := g.selectWithSkip(selected, true, stable, skip, true, site, false, false, &b)
-		preferred := owner.GetSelectionPolicy() == consts.DialerSelectionPolicy_Fallback && owner.fallbackRank(alt) < owner.fallbackRank(stable)
+		preferred := owner.GetSelectionPolicy() == consts.DialerSelectionPolicy_Fallback &&
+			owner.fallbackRank(alt) < owner.fallbackRank(stable) &&
+			alt != nil && an != nil && owner.nestedLeafFallbackAdmission(alt, an) == dialer.AdmissionAlive
 		altPath := internSelectPath(g, b)
 		valid := ae == nil && alt != nil && an != nil && *an == *selected && g.qualityOwner(altPath) == owner && (bad || preferred)
 		q.mu.Lock()
@@ -526,14 +593,14 @@ func (g *DialerGroup) qualityOwner(path SelectPath) *DialerGroup {
 	}
 	return nil
 }
-func (f *QualityFlow) FirstByte(slow bool) {
+func (f *QualityFlow) FirstByte(_ bool) {
 	if f == nil || !f.first.CompareAndSwap(false, true) {
 		return
 	}
 	q := f.runtime
 	q.mu.Lock()
 	defer q.unlock()
-	if f.probe && !f.qualityProbe && !slow {
+	if f.probe && !f.qualityProbe {
 		now := time.Now()
 		q.commit(f, now, "preferred_recovery", false)
 	}
@@ -884,6 +951,9 @@ func (f *QualityFlow) Fail() {
 	if !q.closed && q.entries[f.key] == f.record && f.record.generation == f.generation && f.record.stable == f.node && !f.probe {
 		f.record.stable = nil
 		f.record.generation++
+		if f.record.sticky != nil {
+			f.record.sticky.clearSite(stickyNetworkFromType(&f.key.network).String(), f.key.host, time.Now())
+		}
 		q.event(f.key, "connection_failed", logrus.Fields{"leaf": qualityNode(f.node)})
 	}
 	q.unlock()

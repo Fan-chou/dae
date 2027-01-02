@@ -179,8 +179,9 @@ type UdpEndpoint struct {
 
 	log *logrus.Logger
 
-	dead   atomic.Bool
-	failed atomic.Bool
+	dead         atomic.Bool
+	failed       atomic.Bool
+	stickyFailed atomic.Bool
 
 	softErrorCount      int
 	writeSoftErrorCount atomic.Int32
@@ -848,8 +849,12 @@ func (p *UdpEndpointPool) createEndpoint(key UdpEndpointKey, createOption *UdpEn
 	udpDialWait.finish(dialStarted)
 	if err != nil {
 		transientClosed := stderrors.Is(err, net.ErrClosed) && (baseCtx == nil || baseCtx.Err() == nil)
-		if !parentExhausted() && !transientClosed {
+		if parentExhausted() || stderrors.Is(err, context.Canceled) {
+			dialOption.SelectPath.RecoveryAbandon()
+		} else if !transientClosed {
 			reportUdpEndpointDialCreateFailure(key, dialOption, err)
+		} else {
+			dialOption.SelectPath.RecoveryAbandon()
 		}
 		if !parentExhausted() && (shouldForceMarkUnavailableOnProxyDialError(err) || transientClosed) &&
 			retryRemaining() >= udpEndpointRetryMinRemaining {
@@ -865,7 +870,9 @@ func (p *UdpEndpointPool) createEndpoint(key UdpEndpointKey, createOption *UdpEn
 				if err == nil {
 					goto dialSuccess
 				}
-				if !parentExhausted() {
+				if parentExhausted() || stderrors.Is(err, context.Canceled) {
+					dialOption.SelectPath.RecoveryAbandon()
+				} else {
 					reportUdpEndpointDialCreateFailure(key, dialOption, err)
 				}
 			} else {
@@ -880,6 +887,7 @@ func (p *UdpEndpointPool) createEndpoint(key UdpEndpointKey, createOption *UdpEn
 dialSuccess:
 	packetConn, ok := udpConn.(netproxy.PacketConn)
 	if !ok {
+		dialOption.SelectPath.RecoveryAbandon()
 		_ = udpConn.Close()
 		return nil, fmt.Errorf("protocol does not support udp")
 	}
@@ -892,6 +900,7 @@ dialSuccess:
 		ue.rebuildLineage = rebound.lineageID
 		ue.rebuildRevision = rebound.owner.Load().revision + 1
 		if !ue.installRebuildPeer(rebound.peer, rebound) {
+			dialOption.SelectPath.RecoveryAbandon()
 			_ = ue.Close()
 			return nil, errUdpEndpointAdmissionClosed
 		}
@@ -901,6 +910,7 @@ dialSuccess:
 			ue.resolveDNSState.store = &createOption.sessionManager.resolveDNSRecovery
 		}
 		if _, err := createOption.sessionManager.adoptUDP(ue, dialOption.Binding, createOption.egressRuntime); err != nil {
+			dialOption.SelectPath.RecoveryAbandon()
 			_ = packetConn.Close()
 			return nil, err
 		}
@@ -1027,10 +1037,18 @@ func reportUdpEndpointDialCreateFailure(key UdpEndpointKey, dialOption *DialOpti
 		return
 	}
 	if stderrors.Is(err, context.Canceled) {
+		dialOption.SelectPath.RecoveryAbandon()
 		return
 	}
 	if isTransientLocalUdpDialCreateError(err) {
+		dialOption.SelectPath.RecoveryAbandon()
 		return
+	}
+	if dialOption.NetworkType == nil || !dialOption.NetworkType.IsDns {
+		dialOption.SelectPath.RecoveryFail("udp_dial_failed")
+		if dialOption.Outbound != nil {
+			dialOption.Outbound.FailSitePath(pinSiteSubject(dialOption.StickySite, dialOption.SniffedDomain), dialOption.Dialer, dialOption.SelectPath)
+		}
 	}
 
 	lifecycle, ok := newUdpDialOptionLifecycleContext(dialOption, key.Src)

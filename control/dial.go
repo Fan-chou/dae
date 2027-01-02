@@ -7,6 +7,7 @@ package control
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/daeuniverse/dae/component/observation"
 	"net/netip"
@@ -446,8 +447,8 @@ func (c *ControlPlane) routeDial(ctx context.Context, p *proxyDialParam) (netpro
 		c.captureStage(p, res, "selection_resolution", captureSelectStart, err)
 		if err != nil {
 			if res != nil {
-				res.Quality.Finish()
-				res.SelectPath.RecoveryFinish()
+				res.Quality.Abandon()
+				res.SelectPath.RecoveryAbandon()
 			}
 			return nil, res, err
 		}
@@ -464,14 +465,16 @@ func (c *ControlPlane) routeDial(ctx context.Context, p *proxyDialParam) (netpro
 			return conn, res, nil
 		}
 		lastErr = err
-		res.SelectPath.RecoveryFinish()
-		if !commonerrors.IsCanceledOrClosed(err) {
-			res.Quality.Fail()
+		canceled := commonerrors.IsCanceledOrClosed(err) || (errors.Is(err, context.Canceled) && ctx.Err() != nil)
+		if canceled {
+			res.SelectPath.RecoveryAbandon()
+			res.Quality.Abandon()
 		} else {
-			res.Quality.Finish()
-		}
-		if res.Outbound != nil && !commonerrors.IsCanceledOrClosed(err) {
-			res.Outbound.FailSitePath(siteFailDomain(res, p.Domain), res.Dialer, res.SelectPath)
+			res.SelectPath.RecoveryFail("dial_failed")
+			res.Quality.Fail()
+			if res.Outbound != nil {
+				res.Outbound.FailSitePath(siteFailDomain(res, p.Domain), res.Dialer, res.SelectPath)
+			}
 		}
 		if attempt > 0 || !shouldForceMarkUnavailableOnProxyDialError(err) {
 			l4proto := consts.L4ProtoStr(p.Network)

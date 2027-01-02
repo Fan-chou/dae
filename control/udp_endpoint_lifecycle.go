@@ -77,6 +77,27 @@ func (ue *UdpEndpoint) setFlowBinding(binding UdpFlowBinding) {
 	ue.flowBindingSet = true
 }
 
+func (ue *UdpEndpoint) reportStickyFailure(reason string) {
+	if ue == nil || !ue.stickyFailed.CompareAndSwap(false, true) {
+		return
+	}
+	if rt := ue.sessionRuntime; rt != nil {
+		selectPath := rt.binding.Egress.SelectPath
+		selectPath.RecoveryFail(reason)
+		if rt.binding.Egress.Outbound != nil && rt.binding.Egress.Dialer != nil {
+			rt.binding.Egress.Outbound.FailSitePath(
+				pinSiteSubject(rt.binding.Egress.StickySite, rt.binding.Egress.SniffedDomain),
+				rt.binding.Egress.Dialer,
+				selectPath,
+			)
+		}
+		return
+	}
+	if ue.Outbound != nil && ue.Dialer != nil && ue.SniffedDomain != "" {
+		ue.Outbound.FailSiteForNetwork(&ue.endpointNetworkType, ue.SniffedDomain, ue.Dialer)
+	}
+}
+
 func (ue *UdpEndpoint) TrackUdpConnStateTuplePair(src, dst netip.AddrPort) {
 	if ue == nil || !src.IsValid() || !dst.IsValid() {
 		return

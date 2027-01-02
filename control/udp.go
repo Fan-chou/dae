@@ -1216,12 +1216,15 @@ getNew:
 						return nil, err
 					}
 					if c.shouldRejectProxiedQuic(res.Dialer, quicIdentified) {
+						res.SelectPath.RecoveryAbandon()
 						return nil, ErrQuicAdministrativelyProhibited
 					}
 					if isBuiltinBlockUdpSelection(res) {
+						res.SelectPath.RecoveryAbandon()
 						return nil, errUdpBlocked
 					}
 					if shouldRejectNewUdpDialSelection(res) {
+						res.SelectPath.RecoveryAbandon()
 						if res.Outbound != nil {
 							res.Outbound.HandleNoAliveDialer(
 								res.OrigNetworkType,

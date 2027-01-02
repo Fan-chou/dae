@@ -26,19 +26,19 @@ func TestRecoveryDiagnosticsIncludesSuppressedDecisionsAndPreservesBudgets(t *te
 	q.mu.Unlock()
 	sticky := newSiteStickyTable()
 	sticky.mu.Lock()
-	sticky.recoverySwitches = []time.Time{now.Add(-31 * time.Minute), now.Add(-time.Minute)}
-	sticky.recoveryEvent("probe_started", "test", nil, now)
-	sticky.recoveryEvent("slow_first_byte", "test", nil, now)
+	sticky.l4Stats[0].switches = []time.Time{now.Add(-31 * time.Minute), now.Add(-time.Minute)}
+	sticky.recordTrialEventLocked(stickyNetTCP4, "probe_started", stickyKey{net: stickyNetTCP4, site: "test"}, nil, now)
+	sticky.recordTrialEventLocked(stickyNetTCP4, "abandoned_flow", stickyKey{net: stickyNetTCP4, site: "test"}, nil, now)
 	sticky.mu.Unlock()
-	g := &DialerGroup{Name: "proxy", quality: q, siteSticky: sticky, siteStickyUDP: newSiteStickyTable()}
+	g := &DialerGroup{Name: "proxy", quality: q, siteSticky: sticky}
 	s := g.RecoveryDiagnostics(now)
 	if s.QualityReasons["relative_speed_collapse"] != 25 || s.QualitySwitches != 1 || len(s.SiteRecovery) != 2 {
 		t.Fatalf("missing diagnostics: %+v", s)
 	}
-	if s.SiteRecovery[0].Reasons["probe_started"] != 1 || s.SiteRecovery[0].Reasons["slow_first_byte"] != 1 || s.SiteRecovery[0].Switches != 1 {
+	if s.SiteRecovery[0].Reasons["probe_started"] != 1 || s.SiteRecovery[0].Reasons["abandoned_flow"] != 1 || s.SiteRecovery[0].Switches != 1 {
 		t.Fatalf("sticky budget: %+v", s.SiteRecovery)
 	}
-	if len(sticky.recoverySwitches) != 2 || len(q.switches) != 2 || !sticky.lastRecovery.IsZero() || !sticky.lastRecoveryProbe.IsZero() {
+	if len(sticky.l4Stats[0].switches) != 2 || len(q.switches) != 2 || !sticky.l4Stats[0].lastRecoveryAt.IsZero() || !sticky.l4Stats[0].lastProbeAt.IsZero() {
 		t.Fatal("read advanced/pruned a budget")
 	}
 	s.QualityReasons["relative_speed_collapse"] = 0

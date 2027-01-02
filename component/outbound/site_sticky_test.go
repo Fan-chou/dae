@@ -167,7 +167,7 @@ func TestDialerGroup_FallbackStickyReclaimsHigherPriority(t *testing.T) {
 		t.Fatalf("selected %p before reclaim, want pin %p", selected, dialers[1])
 	}
 
-	now = now.Add(siteStickyRecoveryAfter - time.Second)
+	now = now.Add(siteStickyFallbackRecoverAfter - time.Second)
 	selected, _, _, err = g.SelectWithExclusionResultForSite(TestNetworkType, true, nil, "youtube.com")
 	if err != nil {
 		t.Fatalf("SelectForSite() just before reclaim error = %v", err)
@@ -186,7 +186,7 @@ func TestDialerGroup_FallbackStickyReclaimsHigherPriority(t *testing.T) {
 	}
 }
 
-func TestDialerGroup_FallbackStickyRecoveryAfterSlowProbe(t *testing.T) {
+func TestDialerGroup_FallbackStickyIgnoresSlowOriginTTFB(t *testing.T) {
 	g, dialers := newTestGroupForSelection(DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fallback})
 	defer g.Close()
 	for _, d := range dialers {
@@ -198,19 +198,29 @@ func TestDialerGroup_FallbackStickyRecoveryAfterSlowProbe(t *testing.T) {
 
 	g.PinSite("youtube.com", dialers[0], false)
 	now = now.Add(siteStickyMinDwell + time.Second)
+	// Repeated slow origin TTFB samples must never evict a healthy primary leaf.
+	g.PinSite("youtube.com", dialers[0], true)
 	g.PinSite("youtube.com", dialers[0], true)
 	g.PinSite("youtube.com", dialers[0], true)
 
 	selected, _, _, err := g.SelectWithExclusionResultForSite(TestNetworkType, true, nil, "youtube.com")
 	if err != nil {
-		t.Fatalf("SelectForSite() after slow probe error = %v", err)
+		t.Fatalf("SelectForSite() after slow samples error = %v", err)
 	}
-	if selected != dialers[1] {
-		t.Fatalf("selected %p after slow probe, want alt %p", selected, dialers[1])
+	if selected != dialers[0] {
+		t.Fatalf("selected %p after slow origin TTFB samples, want pinned primary %p", selected, dialers[0])
+	}
+
+	// Failure-driven failover still moves traffic to fallback, and recovery
+	// reclaims the primary after the dwell window.
+	g.FailSite("youtube.com", dialers[0])
+	selected, _, _, err = g.SelectWithExclusionResultForSite(TestNetworkType, true, nil, "youtube.com")
+	if err != nil || selected != dialers[1] {
+		t.Fatalf("selected %p after failover (err=%v), want fallback %p", selected, err, dialers[1])
 	}
 	g.PinSite("youtube.com", selected, false)
 
-	now = now.Add(siteStickyRecoveryAfter + time.Second)
+	now = now.Add(siteStickyFallbackRecoverAfter + time.Second)
 	selected, _, _, err = g.SelectWithExclusionResultForSite(TestNetworkType, true, nil, "youtube.com")
 	if err != nil {
 		t.Fatalf("SelectForSite() after reclaim window error = %v", err)
@@ -643,7 +653,7 @@ func TestDialerGroup_FailureOnlyStickyExpiresAfterHoldDown(t *testing.T) {
 
 	g.FailSite("youtube.com", dialers[0])
 	g.siteSticky.mu.Lock()
-	if _, ok := g.siteSticky.entries[SiteKey("youtube.com")]; !ok {
+	if _, ok := g.siteSticky.entries[stickyKey{net: stickyNetTCP4, site: SiteKey("youtube.com")}]; !ok {
 		g.siteSticky.mu.Unlock()
 		t.Fatal("FailSite should insert a hold-down entry")
 	}
@@ -654,7 +664,7 @@ func TestDialerGroup_FailureOnlyStickyExpiresAfterHoldDown(t *testing.T) {
 		t.Fatal("hold-down should have expired")
 	}
 	g.siteSticky.mu.Lock()
-	_, ok := g.siteSticky.entries[SiteKey("youtube.com")]
+	_, ok := g.siteSticky.entries[stickyKey{net: stickyNetTCP4, site: SiteKey("youtube.com")}]
 	g.siteSticky.mu.Unlock()
 	if ok {
 		t.Fatal("failure-only sticky entry should be deleted once hold-down expires")
@@ -667,18 +677,18 @@ func TestSiteStickyEvictsFailureOnlyBeforeLivePins(t *testing.T) {
 	leaf := &dialer.Dialer{}
 	still := func(*dialer.Dialer) bool { return true }
 	for i := 0; i < siteStickyMaxEntries-1; i++ {
-		table.pin(fmt.Sprintf("n%d.com", i), leaf, now, false, still)
+		table.pin(stickyNetTCP4, fmt.Sprintf("n%d.com", i), leaf, now, still)
 	}
 	other := &dialer.Dialer{}
-	table.fail("oldfail.com", other, now.Add(-time.Minute))
+	table.fail(stickyNetTCP4, "oldfail.com", other, now.Add(-time.Minute))
 	if len(table.entries) != siteStickyMaxEntries {
 		t.Fatalf("entries = %d, want %d before evict", len(table.entries), siteStickyMaxEntries)
 	}
-	table.pin("newest.com", leaf, now, false, still)
-	if _, ok := table.entries[SiteKey("oldfail.com")]; ok {
+	table.pin(stickyNetTCP4, "newest.com", leaf, now, still)
+	if _, ok := table.entries[stickyKey{net: stickyNetTCP4, site: SiteKey("oldfail.com")}]; ok {
 		t.Fatal("failure-only entry should be evicted before a live pin")
 	}
-	if _, ok := table.entries[SiteKey("newest.com")]; !ok {
+	if _, ok := table.entries[stickyKey{net: stickyNetTCP4, site: SiteKey("newest.com")}]; !ok {
 		t.Fatal("newest pin should survive eviction")
 	}
 }
@@ -749,19 +759,16 @@ func TestDialerGroup_SharedChildStickyTableDedupesPin(t *testing.T) {
 	parent.PinSite("youtube.com", a, true)
 
 	auto.siteSticky.mu.Lock()
-	entry := auto.siteSticky.entries[SiteKey("youtube.com")]
-	slow := 0
-	armed := false
+	entry := auto.siteSticky.entries[stickyKey{net: stickyNetTCP4, site: SiteKey("youtube.com")}]
+	leaf := (*dialer.Dialer)(nil)
+	var trial *stickyTrial
 	if entry != nil {
-		slow = entry.consecutiveSlow
-		armed = entry.probeNext
+		leaf = entry.leaf
+		trial = entry.trial
 	}
 	auto.siteSticky.mu.Unlock()
-	if slow != 1 {
-		t.Fatalf("consecutiveSlow = %d, want 1 after a single slow pin through a diamond", slow)
-	}
-	if armed {
-		t.Fatal("one slow sample must not arm the site-unfriendly probe")
+	if leaf != a || trial != nil {
+		t.Fatalf("shared diamond pin = (leaf=%p, trial=%v), want (%p, nil)", leaf, trial, a)
 	}
 }
 
@@ -790,7 +797,7 @@ func TestDialerGroupCloseDetachesStickyFromSnapshots(t *testing.T) {
 	}
 	snap.FailSite("youtube.com", dialers[0])
 	snap.PinSite("other.com", dialers[0], false)
-	if g.siteSticky.holdDownActive("youtube.com", dialers[0], time.Now()) {
+	if g.siteSticky.holdDownActive(stickyNetTCP4, "youtube.com", dialers[0], time.Now()) {
 		t.Fatal("detached sticky table must ignore FailSite from an established-flow snapshot")
 	}
 }
@@ -1215,17 +1222,17 @@ func TestSiteStickyDeadHitEvictedBeforeLivePins(t *testing.T) {
 	live := &dialer.Dialer{}
 	still := func(*dialer.Dialer) bool { return true }
 	for i := 0; i < siteStickyMaxEntries; i++ {
-		table.pin(fmt.Sprintf("n%d.com", i), live, now, false, still)
+		table.pin(stickyNetTCP4, fmt.Sprintf("n%d.com", i), live, now, still)
 	}
-	d, extra, hit := table.hit("n0.com", nil, now, nil, func(*dialer.Dialer) bool { return false })
+	d, extra, hit := table.hit(stickyNetTCP4, "n0.com", nil, now, nil, func(*dialer.Dialer) bool { return false })
 	if hit || d != nil || extra != nil {
 		t.Fatalf("member-false hit = (%v,%v,%v), want miss that clears the pin", d, extra, hit)
 	}
-	table.pin("newest.com", live, now, false, still)
-	if _, ok := table.entries[SiteKey("n0.com")]; ok {
+	table.pin(stickyNetTCP4, "newest.com", live, now, still)
+	if _, ok := table.entries[stickyKey{net: stickyNetTCP4, site: SiteKey("n0.com")}]; ok {
 		t.Fatal("cleared sticky hit should be evicted before live pins")
 	}
-	if _, ok := table.entries[SiteKey("newest.com")]; !ok {
+	if _, ok := table.entries[stickyKey{net: stickyNetTCP4, site: SiteKey("newest.com")}]; !ok {
 		t.Fatal("newest pin should survive eviction")
 	}
 }
@@ -1236,17 +1243,17 @@ func TestSiteStickyDeadAdmitEvictedBeforeLivePins(t *testing.T) {
 	live := &dialer.Dialer{}
 	still := func(*dialer.Dialer) bool { return true }
 	for i := 0; i < siteStickyMaxEntries; i++ {
-		table.pin(fmt.Sprintf("n%d.com", i), live, now, false, still)
+		table.pin(stickyNetTCP4, fmt.Sprintf("n%d.com", i), live, now, still)
 	}
-	d, extra, hit := table.hit("n0.com", nil, now, func(*dialer.Dialer) bool { return false }, still)
+	d, extra, hit := table.hit(stickyNetTCP4, "n0.com", nil, now, func(*dialer.Dialer) bool { return false }, still)
 	if hit || d != nil || extra != live {
 		t.Fatalf("admit-false hit = (%v,%v,%v), want cleared pin as extra exclude", d, extra, hit)
 	}
-	table.pin("newest.com", live, now, false, still)
-	if _, ok := table.entries[SiteKey("n0.com")]; ok {
+	table.pin(stickyNetTCP4, "newest.com", live, now, still)
+	if _, ok := table.entries[stickyKey{net: stickyNetTCP4, site: SiteKey("n0.com")}]; ok {
 		t.Fatal("admit-cleared sticky hit should be evicted before live pins")
 	}
-	if _, ok := table.entries[SiteKey("newest.com")]; !ok {
+	if _, ok := table.entries[stickyKey{net: stickyNetTCP4, site: SiteKey("newest.com")}]; !ok {
 		t.Fatal("newest pin should survive eviction")
 	}
 }
@@ -1456,13 +1463,13 @@ func TestSiteStickySnapshotAndClear(t *testing.T) {
 
 	fb.PinSite("a.youtube.com", p1, false)
 	fb.PinSite("github.com", p2, false)
-	fb.siteStickyUDP.pin("discord.com", p2, now, false, nil)
+	fb.siteSticky.pin(stickyNetUDP4, "discord.com", p2, now, nil)
 
 	if got := fb.StickyCount(); got != 3 {
 		t.Fatalf("StickyCount = %d, want 3", got)
 	}
 	entries, total := fb.SnapshotSiteSticky("", "you", 10)
-	if total != 1 || len(entries) != 1 || entries[0].Site != "youtube.com" || entries[0].Leaf != "p1" || entries[0].Network != "tcp" {
+	if total != 1 || len(entries) != 1 || entries[0].Site != "youtube.com" || entries[0].Leaf != "p1" || entries[0].Network != "tcp4" {
 		t.Fatalf("SnapshotSiteSticky = total:%d entries:%+v", total, entries)
 	}
 	if cleared := fb.ClearSiteSticky("youtube.com", "tcp"); cleared != 1 {
@@ -1499,8 +1506,8 @@ func TestSiteStickyExpiredClearCountsAndNanosecondSort(t *testing.T) {
 	fb.nowFn = func() time.Time { return cur }
 
 	// Pin two sites within the same RFC3339 second but different nanoseconds.
-	fb.siteSticky.pin("older.com", p1, base.Add(100*time.Millisecond), false, nil)
-	fb.siteSticky.pin("newer.com", p2, base.Add(500*time.Millisecond), false, nil)
+	fb.siteSticky.pin(stickyNetTCP4, "older.com", p1, base.Add(100*time.Millisecond), nil)
+	fb.siteSticky.pin(stickyNetTCP4, "newer.com", p2, base.Add(500*time.Millisecond), nil)
 
 	cur = base.Add(time.Second)
 	entries, total := fb.SnapshotSiteSticky("", "", 10)

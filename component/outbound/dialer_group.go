@@ -144,9 +144,9 @@ type DialerGroup struct {
 	// siteSticky is userspace-only per-site memory for fallback/url_test.
 	// Snapshots share the table so first-byte pin still lands on the live map
 	// without retaining the full group on established flows.
-	siteSticky     *siteStickyTable
-	siteStickyUDP  *siteStickyTable
-	siteStickyTree []*siteStickyTable
+	siteSticky      *siteStickyTable
+	siteStickyTree  []*siteStickyTable
+	snapshotNetwork stickyNetwork
 	// establishedSnapshot is set on SnapshotForEstablishedFlow views so Close
 	// does not detach the live sticky table, and PinSite uses siteStickyTree
 	// even when that slice is empty (no sticky on the recorded path).
@@ -243,7 +243,6 @@ func NewDialerGroupWithRuntimeOptions(
 		healthCheckEnabled: runtimeOptions.HealthCheckEnabled,
 		lazyCheck:          runtimeOptions.Lazy,
 		siteSticky:         newSiteStickyTable(),
-		siteStickyUDP:      newSiteStickyTable(),
 	}
 	group.fallbackDirectGen.Store(1)
 	groupWeak := weak.Make(group)
@@ -253,10 +252,12 @@ func NewDialerGroupWithRuntimeOptions(
 		}
 	}
 	group.siteSticky.setKernelDirectChangeCallback(notifyKernelDirect)
-	group.siteStickyUDP.setKernelDirectChangeCallback(notifyKernelDirect)
 	group.initStickyRecoveryLog()
 	group.quality = newQualityRuntime(name, runtimeOptions.Quality, log)
 	group.hasQuality = group.quality != nil
+	if group.qualityEnforced() {
+		group.siteSticky.qualityEnforced.Store(true)
+	}
 	group.installAlivePublisher(aliveChangeCallback)
 	state := group.buildSelectionState(p, true)
 	group.registerAliveDialerSets(state.aliveDialerSets)
@@ -696,7 +697,6 @@ func (g *DialerGroup) Close() error {
 		// the replacement group. Established-flow snapshots must not detach.
 		if !g.establishedSnapshot && g.siteSticky != nil {
 			g.siteSticky.detach()
-			g.siteStickyUDP.detach()
 		}
 	})
 	return nil
@@ -713,7 +713,7 @@ func (g *DialerGroup) SnapshotForEstablishedFlow(selected *dialer.Dialer) *Diale
 	// One-arg snapshots keep membership collection for flat groups and tests.
 	// Nested production flows must use SnapshotForEstablishedFlowPath so an
 	// unused sticky sibling that shares the leaf is not pinned.
-	return g.snapshotForEstablishedFlow(selected, g.collectStickyTablesContaining(selected))
+	return g.snapshotForEstablishedFlow(selected, g.collectStickyTablesContaining(selected), stickyNetTCP4)
 }
 
 // SnapshotForEstablishedFlowPath is SnapshotForEstablishedFlow using the sticky
@@ -723,18 +723,18 @@ func (g *DialerGroup) SnapshotForEstablishedFlowPath(selected *dialer.Dialer, pa
 	if g == nil {
 		return nil
 	}
-	return g.snapshotForEstablishedFlow(selected, path.stickyTables())
+	return g.snapshotForEstablishedFlow(selected, path.stickyTables(), path.network.normalize())
 }
 
-func (g *DialerGroup) snapshotForEstablishedFlow(selected *dialer.Dialer, tables []*siteStickyTable) *DialerGroup {
+func (g *DialerGroup) snapshotForEstablishedFlow(selected *dialer.Dialer, tables []*siteStickyTable, net stickyNetwork) *DialerGroup {
 	view := &DialerGroup{
 		log:                    g.log,
 		Name:                   g.Name,
 		IsolateTransport:       g.IsolateTransport,
 		cachedMinCheckInterval: g.cachedMinCheckInterval,
 		siteSticky:             g.siteSticky,
-		siteStickyUDP:          g.siteStickyUDP,
 		siteStickyTree:         uniqueStickyTables(append([]*siteStickyTable(nil), tables...)),
+		snapshotNetwork:        net.normalize(),
 		establishedSnapshot:    true,
 		nowFn:                  g.nowFn,
 	}
@@ -884,7 +884,7 @@ func (g *DialerGroup) stickySubtreeBlocksKernelDirect(selected *dialer.Dialer, n
 		if !g.fallbackDirectIsUnconditionalPrimary(selected, networkType) {
 			return true
 		}
-		if g.stickyTable(networkType).hasBlockingKernelDirectEntry(g.now()) {
+		if g.siteSticky.hasBlockingKernelDirectEntry(networkType, g.now()) {
 			return true
 		}
 	}
@@ -1623,11 +1623,14 @@ func (g *DialerGroup) selectWithSkip(networkType *dialer.NetworkType, strictIpVe
 		g.activateLazyCheck()
 	}
 	path.addSticky(g, networkType)
+	path.setNetwork(networkType)
 	combined := mergeDialerSkip(excluded, skip)
-	if applyHoldDown && !(g.quality != nil && g.quality.options.Mode == "enforce" && StickyKey(site) != "" && networkType != nil && networkType.L4Proto == consts.L4ProtoStr_TCP) {
+	if applyHoldDown && !(g.qualityEnforced() && StickyKey(site) != "" && networkType != nil && networkType.L4Proto == consts.L4ProtoStr_TCP) {
 		if pinned, extra, hit := g.stickyOverride(site, networkType, excluded, path); hit {
 			if !dialerSkipped(pinned, combined) {
-				return pinned, 0, preferAlternateSelectionNetworkType(pinned, networkType), true, nil
+				selected := preferAlternateSelectionNetworkType(pinned, networkType)
+				path.setNetwork(selected)
+				return pinned, 0, selected, true, nil
 			}
 			// A parent-level skip rejected the trial candidate before any
 			// connection was made; that is not evidence against the node.
@@ -1639,6 +1642,9 @@ func (g *DialerGroup) selectWithSkip(networkType *dialer.NetworkType, strictIpVe
 	d, latency, selectedNetworkType, stable, err = g.selectWithExclusionResultCore(networkType, strictIpVersion, combined, activateLazy, site, applyHoldDown, path)
 	if allowLastResort && errors.Is(err, ErrNoAliveDialer) && skipBeyondExcluded(combined, excluded) {
 		d, latency, selectedNetworkType, stable, err = g.selectWithExclusionResultCore(networkType, strictIpVersion, mergeDialerSkip(excluded, nil), activateLazy, site, false, path)
+	}
+	if err == nil && selectedNetworkType != nil {
+		path.setNetwork(selectedNetworkType)
 	}
 	return d, latency, selectedNetworkType, stable, err
 }
@@ -1823,7 +1829,7 @@ func (g *DialerGroup) selectNestedForNetworkType(networkType *dialer.NetworkType
 		if needPicks {
 			best = g.preferNestedIncumbent(networkType, skip, picks, best)
 			for i := range picks {
-				if picks[i].path.recovery != best.path.recovery {
+				if picks[i].path.trial != best.path.trial {
 					picks[i].path.abandonRecovery()
 				}
 			}
